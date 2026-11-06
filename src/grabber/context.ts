@@ -49,16 +49,17 @@ export interface ContextDeps {
   memory: Memory;
   /**
    * How this context waits on something another one started — an ask of
-   * `remember`'s — without holding a slot meanwhile: a parse lends its
-   * `localWork` slot, as `paced` does, and a stream holds none. Absent where
-   * the context holds one it cannot lend, a request its site's queue slot, so
-   * it asks for itself rather than wait.
+   * `remember`'s — without holding a slot meanwhile, as `paced` does: a parse
+   * lets its `localWork` slot go and takes one back, a request its slot of
+   * the site's queue, and a stream holds none. Absent where
+   * nothing would wait on the slot held, so it asks for itself rather than
+   * wait.
    */
   away?: Away;
 }
 
 /** What every request context carries, whichever shape the rest of it takes. */
-export function baseContext(request: Request, deps: ContextDeps): BaseRequestContext {
+export function baseContext(request: Request, deps: PacedDeps): BaseRequestContext {
   return {
     channelDays: request.pairs.map(({ channel, day, cached }) => ({
       channel,
@@ -72,6 +73,7 @@ export function baseContext(request: Request, deps: ContextDeps): BaseRequestCon
     ...(deps.signal ? { signal: deps.signal } : {}),
     timeZone: deps.timeZone,
     dayZone: deps.dayZone,
+    paced: deps.paced,
     remember: remembering(deps),
   };
 }
@@ -133,7 +135,7 @@ export function manyDays(
 export function requestContext(
   request: Request,
   batching: ResolvedBatching,
-  deps: ContextDeps,
+  deps: PacedDeps,
 ): RequestContextFor<BatchMode> {
   const context = {
     ...baseContext(request, deps),
@@ -166,18 +168,18 @@ export function streamContext(request: Request, deps: PacedDeps): StreamContext 
     ...baseContext(request, deps),
     ...manyDays(request, deps),
     channels: request.channels,
-    paced: deps.paced,
   };
 }
 
 /** What a context that may make a request of its own needs. */
 export interface PacedDeps extends ContextDeps {
   /**
-   * How a request made *from inside* a parse or a pass is paced.
+   * How a request made *from inside* a request, a parse or a pass is paced.
    *
    * A run puts it on the site's own queue ahead of the planned ones, so a
-   * channel-day in hand is finished rather than joined by another. Anything
-   * with no queue to speak of runs the task.
+   * channel-day in hand is finished rather than joined by another — and a
+   * request asking gives its own slot of that queue up while it waits. Anything with no
+   * queue to speak of runs the task.
    */
   paced: PacedRequest;
 }

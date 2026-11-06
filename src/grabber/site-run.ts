@@ -8,8 +8,10 @@
  * fit together is the thing to know first:
  *
  * - **`requests`** (per site, from its {@link SiteSession}) paces the source. A task in it
- *   is one request and nothing else, which is what lets a parse — or a pass —
- *   ask for one of its own through `paced`.
+ *   is one request's turn at the source and nothing else: a planned request
+ *   lets its slot go while it waits on one of its own, as a parse does its
+ *   `localWork` slot — see `LocalSlot` — which is what lets a request, a parse
+ *   or a pass ask for one of its own through `paced`.
  * - **`pipelines`** (per site) bounds how many responses this site has in hand
  *   at once: fetched, and not yet written.
  * - **`localWork`** (per run) bounds what never leaves the machine — the
@@ -29,20 +31,33 @@ import { ProgrammeBuilder } from '../xmltv/builder.js';
 import type { XmltvProgramme } from '../xmltv/types.js';
 import { resolveChannels } from './channels.js';
 import type { SiteClock, TimeSink } from './clock.js';
-import { parseContext, requestContext, streamContext, type ContextDeps } from './context.js';
+import {
+  parseContext,
+  requestContext,
+  streamContext,
+  type ContextDeps,
+  type PacedDeps,
+} from './context.js';
 import { LocalSlot } from './local-slot.js';
 import { planRequests, type Pair, type Request } from './planner.js';
-import { Memory } from './remember.js';
+import { Memory, type Away } from './remember.js';
 import {
   forget,
   isUnchanged,
   pruneValidators,
   revalidation,
+  unrevalidated,
   type Revalidation,
   type Validator,
 } from './revalidate.js';
 import { LABELS } from './labels.js';
-import { openSession, siteDone, type RequestSink, type SiteSession } from './session.js';
+import {
+  openSession,
+  siteDone,
+  type RequestSink,
+  type RequestTurn,
+  type SiteSession,
+} from './session.js';
 import { pacedLabels, resolveSite, type ResolvedSite } from './site.js';
 import { StateKey, TrackedMap, type SiteStateHandle } from './state.js';
 import type {
@@ -289,8 +304,9 @@ export class SiteRun {
    * see {@link SiteSession.send}.
    *
    * The queue is the one place every request passes through — the channel list,
-   * a batch, a stream's pass, and whatever a parse asks for through
-   * `ctx.paced`. Counting the `request:started` events instead would miss the
+   * a stream's fetches, and whatever a request, a parse or a pass asks for
+   * through `ctx.paced`; a planned request goes through
+   * {@link SiteSession.request}, which counts it the same way. Counting the `request:started` events instead would miss the
    * last of those and report a streamed site as having made one request for a
    * document it fetched a hundred times.
    */
@@ -593,6 +609,36 @@ export class SiteRun {
   }
 
   /**
+   * A context's `paced` and `away`, by how it waits: what it holds is let go of
+   * meanwhile, by `away` — a parse its `localWork` slot, a request its slot of
+   * the site's queue — and a `paced` call with no label is counted as
+   * `fallback`. What it asks for goes ahead of the planned requests, so a
+   * channel-day in hand is finished rather than joined by another.
+   */
+  #pacedThrough(away: Away, fallback: string): Pick<PacedDeps, 'paced' | 'away'> {
+    return {
+      paced: (task, options) => {
+        // Asked before anything is let go of, so a label that is none throws here.
+        const label = this.#pacedLabel(options, fallback);
+
+        return away(() => this.#sending(task, { priority: 1, label }));
+      },
+      away,
+    };
+  }
+
+  /**
+   * How a request waits on something of its own — a request it asked for, or
+   * another's ask of `remember`: its slot let go of meanwhile — see
+   * {@link SiteSession.request} — and outside its own revalidation, which is
+   * about the channel-days the request is for: a 304 to what it waits on
+   * would say nothing of them.
+   */
+  #waiting(turn: RequestTurn): Away {
+    return this.#revalidates ? (wait) => turn.away(() => unrevalidated(wait)) : turn.away;
+  }
+
+  /**
    * Put one channel-day in the cache, and account for it.
    *
    * Not queued: this is the inside of a `localWork` task, which is what makes a
@@ -748,13 +794,7 @@ export class SiteRun {
           // A request of the parse's own goes through the site's queue, like
           // the request being parsed did — ahead of the planned ones, so a
           // channel-day in hand is finished rather than joined by another.
-          paced: (task, options) => {
-            // Asked before the slot is, so a label that is none throws here.
-            const label = this.#pacedLabel(options, LABELS.paced);
-
-            return slot.away(() => this.#sending(task, { priority: 1, label }));
-          },
-          away: (wait) => slot.away(wait),
+          ...this.#pacedThrough((wait) => slot.away(wait), LABELS.paced),
         }),
       );
 
@@ -920,20 +960,21 @@ export class SiteRun {
     let span: { channels: string[]; days: string[] } | undefined;
 
     try {
-      // The request queue's slot covers this and nothing else, so a parse below is
-      // free to ask for one of its own. What the request is handed is that task's
-      // signal, not the run's — what governs the slot governs the work in it.
+      // The request holds a slot of the site's queue for its own fetches, and
+      // lets it go while it waits on one of its own or another's ask, as a parse
+      // does its `localWork` slot; a parse below is free to ask for one of its
+      // own. What it is handed is the run's signal: a cancel drops its slot,
+      // still waited for, and stopping the work is ours to do — see below.
       //
-      // The ambient store goes *inside* the task, not around `enqueue`: a task
-      // that has to wait for a slot is started later by the queue's own drain
-      // loop, in a context this one never reached — so wrapping the `add` would
-      // work for the first request of a site and silently for none of the rest.
-      // Around the site's call and nothing else, which is also what keeps a
-      // request made later from inside `parseDay` out of it.
-      payload = await this.#sending(
-        ({ signal: taskSignal }) => {
-          // Timed from inside the task, so what is reported is the request rather
-          // than the wait for a slot — a site paced to one request a second would
+      // The ambient store goes *inside* the work, not around the queue: a slot
+      // that has to be waited for is handed out later by the queue's own drain
+      // loop, in a context this one never reached. Around the site's call and
+      // nothing else, which is also what keeps a request made later from inside
+      // `parseDay` out of it.
+      payload = await this.#session.request(
+        (turn) => {
+          // Said once it has its slot, so what is reported is the request rather
+          // than the wait for one — a site paced to one request a second would
           // otherwise report every request as having taken a second.
           if (this.#run.emit.hears.has('request:started')) {
             this.#run.emit({
@@ -950,7 +991,10 @@ export class SiteRun {
           // cost for a `none`-batched site with one request per channel-day.
           const fetch = (): Promise<unknown> =>
             config.request(
-              requestContext(request, this.#resolved.batching, this.#deps(taskSignal)),
+              requestContext(request, this.#resolved.batching, {
+                ...this.#deps(turn.signal),
+                ...this.#pacedThrough(this.#waiting(turn), LABELS.paced),
+              }),
             );
 
           return (this.#revalidates ? revalidation.run(asking, fetch) : fetch()).then((raw) => {
@@ -969,9 +1013,9 @@ export class SiteRun {
         { label: this.#resolved.requestLabel },
       );
       // The run's own, and a different question: was this cancelled while it was
-      // in flight? p-queue's task signal governs the slot, not the work in it, so
-      // stopping is ours to do — and what it stops here is a response already paid
-      // for, which is news.
+      // in flight? The run's signal drops a slot still waited for, not the work
+      // under way, so stopping is ours to do — and what it stops here is a
+      // response already paid for, which is news.
       signal?.throwIfAborted();
     } catch (error) {
       if (isUnchanged(error)) {
@@ -1068,13 +1112,8 @@ export class SiteRun {
               ...this.#deps(signal),
               // As a parse's is, and ahead of the planned ones for the same
               // reason: a pass under way is finished rather than joined.
-              paced: (task, options) =>
-                this.#sending(task, {
-                  priority: 1,
-                  label: this.#pacedLabel(options, this.#resolved.requestLabel),
-                }),
               // A pass holds no slot while it runs, so it waits as it is.
-              away: (wait) => wait(),
+              ...this.#pacedThrough((wait) => wait(), this.#resolved.requestLabel),
             }),
           )) {
             // Between emissions, which is as often as this has anything to

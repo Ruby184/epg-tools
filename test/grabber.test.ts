@@ -166,6 +166,25 @@ function programme(start: string, channel = 'raw.source'): XmltvProgramme {
   return { channel, start: new Date(start), title: [{ value: `p-${start}` }] };
 }
 
+/** A real server for a site's requests, so ky's hooks are in play — and what it was asked. */
+async function server(
+  handler: (request: IncomingMessage, response: ServerResponse) => void,
+): Promise<{ url: string; close: () => Promise<void>; asked: IncomingMessage[] }> {
+  const asked: IncomingMessage[] = [];
+  const instance = createServer((request, response) => {
+    asked.push(request);
+    handler(request, response);
+  });
+
+  await new Promise<void>((resolve) => instance.listen(0, '127.0.0.1', resolve));
+
+  return {
+    asked,
+    url: `http://127.0.0.1:${(instance.address() as AddressInfo).port}/`,
+    close: () => new Promise<void>((resolve) => instance.close(() => resolve())),
+  };
+}
+
 function channel(id: string): GrabberChannel {
   return { xmltvId: id, siteId: `site-${id}` };
 }
@@ -3307,25 +3326,6 @@ describe('a site that streams its whole window', () => {
 });
 
 describe('asking whether anything has changed', () => {
-  /** A site whose requests go to a real server, so ky's hooks are in play. */
-  async function server(
-    handler: (request: IncomingMessage, response: ServerResponse) => void,
-  ): Promise<{ url: string; close: () => Promise<void>; asked: IncomingMessage[] }> {
-    const asked: IncomingMessage[] = [];
-    const instance = createServer((request, response) => {
-      asked.push(request);
-      handler(request, response);
-    });
-
-    await new Promise<void>((resolve) => instance.listen(0, '127.0.0.1', resolve));
-
-    return {
-      asked,
-      url: `http://127.0.0.1:${(instance.address() as AddressInfo).port}/`,
-      close: () => new Promise<void>((resolve) => instance.close(() => resolve())),
-    };
-  }
-
   /** A site that fetches one channel-day, from `url`, and says what it got. */
   function conditional(url: string, overrides: Partial<SiteConfig<unknown>> = {}) {
     return makeConfig({
@@ -3391,6 +3391,104 @@ describe('asking whether anything has changed', () => {
       expect(second.unchanged).toBe(1);
       expect(second.fetched).toBe(0);
       expect(second.failed).toBe(0);
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('asks a token every request shares outright, whichever request asks first', async () => {
+    const source = await server((request, response) => {
+      if (
+        request.headers['if-none-match'] !== undefined ||
+        request.headers['if-modified-since'] !== undefined
+      ) {
+        response.writeHead(304);
+        response.end();
+        return;
+      }
+
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"ok":true}');
+    });
+
+    try {
+      const report = collect();
+      // One channel cached, so its request may ask conditionally, and one not.
+      const summary = await grab(
+        [
+          conditional(source.url, {
+            concurrency: 2,
+            channels: [channel('one.example'), channel('two.example')],
+            async request({ channel, http, remember }) {
+              // The cached one asks first; the other waits on its ask.
+              if (channel.xmltvId === 'two.example') {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+              }
+
+              await remember('token', { until: NOW.getTime() + 86_400_000 }, () =>
+                http.get('token').json(),
+              );
+
+              return http.get('guide').json();
+            },
+          }),
+        ],
+        { cache: cacheWithEntry(), now: NOW, reporter: report.reporter },
+      );
+
+      const tokens = source.asked.filter((request) => request.url === '/token');
+
+      expect(tokens).toHaveLength(1);
+      expect(tokens[0]!.headers['if-modified-since']).toBeUndefined();
+      // The cached one is asked conditionally, and kept; the other fetched.
+      expect(summary).toMatchObject({ unchanged: 1, fetched: 1, failed: 0 });
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('asks a request’s own outright, whatever its request may ask conditionally', async () => {
+    const source = await server((request, response) => {
+      if (
+        request.headers['if-none-match'] !== undefined ||
+        request.headers['if-modified-since'] !== undefined
+      ) {
+        response.writeHead(304, { etag: 'W/"v1"' });
+        response.end();
+        return;
+      }
+
+      response.writeHead(200, { etag: 'W/"v1"', 'content-type': 'application/json' });
+      response.end('{"ok":true}');
+    });
+
+    try {
+      const cache = cacheWithEntry();
+      const config = conditional(source.url, {
+        async request({ http, paced }) {
+          await paced(({ signal }) => http.get('detail', { signal }).json());
+
+          return http.get('guide').json();
+        },
+      });
+
+      // Twice: the first stores what a second would ask with.
+      await grab([config], { cache, now: NOW });
+      const second = await grab([config], { cache, now: NOW });
+
+      // The guide was asked conditionally, and kept; its detail never was.
+      const details = source.asked.filter((request) => request.url === '/detail');
+
+      expect(details).toHaveLength(2);
+      expect(details.map((request) => request.headers['if-none-match'])).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(details.map((request) => request.headers['if-modified-since'])).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(second.unchanged).toBe(1);
     } finally {
       await source.close();
     }
@@ -4632,6 +4730,422 @@ describe('what a run makes of what its reporter does not want', () => {
       expect(some.has(type), type).toBe(false);
       expect(some).toContain('site:done');
     }
+  });
+});
+
+describe('a request that asks for one of its own', () => {
+  const UNTIL = NOW.getTime() + 86_400_000;
+  /** A moment's wait, so what overlaps can be seen to. */
+  const moment = (ms = 5): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('sends it through the site’s queue, waiting on nothing that waits on it', async () => {
+    const report = collect();
+
+    // At the default concurrency of 1: the request's slot is the only one.
+    const summary = await grab(
+      [
+        makeConfig({
+          async request({ paced }) {
+            return paced(async () => ({ canned: true }), { label: 'channel' });
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(summary.fetched).toBe(1);
+    expect(report.of('site:done')[0]!.requestsBy).toMatchObject({
+      request: { requests: 1 },
+      channel: { requests: 1 },
+    });
+  });
+
+  it('ends at once on a cancel, though its own work is not listening', async () => {
+    const stop = new AbortController();
+    const began = Date.now();
+    let doneAt: number | undefined;
+    const report = collect();
+    const reporter = (event: EpgEvent): void => {
+      if (event.type === 'site:done') {
+        doneAt = Date.now();
+      }
+
+      report.reporter(event);
+    };
+
+    await grab(
+      [
+        makeConfig({
+          async request() {
+            // Cancelled under way, with work that hears nothing of it.
+            stop.abort(new Error('run cancelled'));
+            await moment(500);
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, signal: stop.signal, reporter },
+    );
+
+    // The site said it was done once the cancel came, not once its work was.
+    expect(report.of('site:done')).toHaveLength(1);
+    expect(doneAt! - began).toBeLessThan(300);
+  });
+
+  it('keeps to the site’s concurrency, however many it asks for at once', async () => {
+    let out = 0;
+    let most = 0;
+
+    await grab(
+      [
+        makeConfig({
+          days: 2,
+          async request({ paced }) {
+            await Promise.all(
+              Array.from({ length: 5 }, () =>
+                paced(async () => {
+                  most = Math.max(most, ++out);
+                  await moment();
+                  out--;
+                }),
+              ),
+            );
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(most).toBe(1);
+  });
+
+  it('keeps to it after the request is done, with what it asked for still on its way', async () => {
+    let out = 0;
+    let most = 0;
+    /** What each request asked for, which outlives a request that fails part way. */
+    const asked: Promise<unknown>[] = [];
+    /** Something under way in the queue: a request's own fetch, or one it asked for. */
+    const counting = async (work: () => Promise<void>): Promise<void> => {
+      most = Math.max(most, ++out);
+
+      try {
+        await work();
+      } finally {
+        out--;
+      }
+    };
+
+    await grab(
+      [
+        makeConfig({
+          days: 2,
+          async request({ paced }) {
+            await counting(() => moment());
+            // The first refused at once: the request fails with the rest out.
+            const these = [0, 1, 2, 3].map((index) =>
+              paced(() =>
+                counting(async () => {
+                  if (index === 0) {
+                    throw new Error('404');
+                  }
+
+                  await moment(20);
+                }),
+              ),
+            );
+
+            asked.push(...these);
+            await Promise.all(these);
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+    // Its last ones still out as the run ends: watched to the end.
+    await Promise.allSettled(asked);
+
+    expect(asked).toHaveLength(8);
+    expect(most).toBe(1);
+  });
+
+  it('waits on no request of its own’s slot, slowed down while several are under way', async () => {
+    // The first answer a 429: two requests at once, taken down to one, each
+    // asking for one of its own.
+    let answered = 0;
+    const source = await server((_request, response) => {
+      response.writeHead(answered++ === 0 ? 429 : 200, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+
+    try {
+      const summary = await grab(
+        [
+          makeConfig({
+            concurrency: 2,
+            channels: [channel('one.example'), channel('two.example')],
+            backoff: { fallbackMs: 10 },
+            ky: { prefix: source.url, retry: 0, throwHttpErrors: false },
+            async request({ http, paced }) {
+              await http.get('listing');
+
+              return paced(({ signal }) => http.get('detail', { signal }).json());
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW },
+      );
+
+      expect(summary.fetched).toBe(2);
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('gives its own fetch to the source, and the waits of what it asks for to them', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          rateLimit: { requests: 1, perMs: 100 },
+          async request({ paced }) {
+            // Three of its own, each spaced a window apart by the rateLimit.
+            for (let index = 0; index < 3; index++) {
+              await paced(async () => {});
+            }
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    const { msBy } = report.of('site:done')[0]!;
+
+    expect(msBy.rateLimit).toBeGreaterThanOrEqual(200);
+    expect(msBy.source).toBeLessThan(100);
+  });
+
+  /** A server answering each request a moment later — a 404 for `missing` — counting how many it has at once. */
+  async function counted(): Promise<{
+    url: string;
+    close: () => Promise<void>;
+    most: () => number;
+  }> {
+    let out = 0;
+    let most = 0;
+    const source = await server((request, response) => {
+      most = Math.max(most, ++out);
+      setTimeout(() => {
+        out--;
+        response.writeHead(request.url!.includes('missing') ? 404 : 200, {
+          'content-type': 'application/json',
+        });
+        response.end('{}');
+      }, 20);
+    });
+
+    return { ...source, most: () => most };
+  }
+
+  it('takes its slot back as the wait ends, its next fetch paced — at one more start of the rate', async () => {
+    const began = Date.now();
+    const at: Record<string, number> = {};
+    const source = await server((request, response) => {
+      at[request.url!] = Date.now() - began;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+
+    try {
+      await grab(
+        [
+          makeConfig({
+            rateLimit: { requests: 1, perMs: 200 },
+            ky: { prefix: source.url, retry: 0 },
+            async request({ http, paced }) {
+              await paced(({ signal }) => http.get('detail', { signal }).json());
+
+              return http.get('listing').json();
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW },
+      );
+
+      // Its own slot at once, its detail the next window, and the slot back
+      // for its listing the window after: a fetch after a wait is paced.
+      expect(at['/detail']).toBeGreaterThanOrEqual(150);
+      expect(at['/listing']).toBeGreaterThanOrEqual(350);
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('counts a failure of its own request’s once, under the label it was asked with', async () => {
+    const source = await counted();
+    const report = collect();
+
+    try {
+      await grab(
+        [
+          makeConfig({
+            ky: { prefix: source.url, retry: 0 },
+            async request({ http, paced }) {
+              await http.get('listing').json();
+
+              return paced(({ signal }) => http.get('missing', { signal }).json(), {
+                label: 'detail',
+              });
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+      );
+
+      const { requestsBy } = report.of('site:done')[0]!;
+
+      expect(requestsBy.request!.failed).toEqual({});
+      expect(requestsBy.detail!.failed).toEqual({ 404: 1 });
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('counts a failure of its own request’s once, though the request throws one of its own for it', async () => {
+    const source = await counted();
+    const report = collect();
+
+    try {
+      await grab(
+        [
+          makeConfig({
+            ky: { prefix: source.url, retry: 0 },
+            async request({ http, paced }) {
+              try {
+                return await paced(({ signal }) => http.get('missing', { signal }).json(), {
+                  label: 'detail',
+                });
+              } catch (error) {
+                throw new Error('its channel is missing', { cause: error });
+              }
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+      );
+
+      const { requestsBy } = report.of('site:done')[0]!;
+
+      expect(requestsBy.request!.failed).toEqual({});
+      expect(requestsBy.detail!.failed).toEqual({ 404: 1 });
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('counts each request that throws what another’s own failed with, as it failed each', async () => {
+    const report = collect();
+    let token: Promise<string> | undefined;
+
+    await grab(
+      [
+        makeConfig({
+          channels: [channel('one.example'), channel('two.example'), channel('three.example')],
+          async request({ paced }) {
+            // Asked by the first, and refused; the rest throw what it did.
+            await (token ??= paced(async () => {
+              throw new Error('the token was refused');
+            }));
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    const { requestsBy } = report.of('site:done')[0]!;
+
+    expect(requestsBy.paced!.failed).toEqual({ error: 1 });
+    expect(requestsBy.request!.failed).toEqual({ error: 2 });
+  });
+
+  it('counts each request a cached failure of its own fails, as it failed each', async () => {
+    const report = collect();
+    const refused = new Error('the token was refused');
+
+    await grab(
+      [
+        makeConfig({
+          channels: [channel('one.example'), channel('two.example'), channel('three.example')],
+          async request() {
+            throw refused;
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({ error: 3 });
+  });
+
+  it('says when it was answered, its own waits included, and how long it held its slot', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          rateLimit: { requests: 1, perMs: 100 },
+          async request({ paced }) {
+            for (let index = 0; index < 3; index++) {
+              await paced(async () => {});
+            }
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    // Answered after its own, each a window apart; its slot held for none of that.
+    expect(report.of('request:done')[0]!.ms).toBeGreaterThanOrEqual(250);
+    expect(report.of('site:done')[0]!.requestsBy.request!.requestMs).toBeLessThan(100);
+  });
+
+  it('waits on another request’s ask of remember, rather than asking again', async () => {
+    let asked = 0;
+
+    const summary = await grab(
+      [
+        makeConfig({
+          // Both requests under way at once, and both asking for one thing.
+          concurrency: 2,
+          channels: [channel('one.example'), channel('two.example')],
+          async request({ remember, paced }) {
+            return remember('token', { until: UNTIL }, () =>
+              paced(async () => {
+                asked++;
+                await moment();
+
+                return 'token';
+              }),
+            );
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(summary.fetched).toBe(2);
+    expect(asked).toBe(1);
   });
 });
 

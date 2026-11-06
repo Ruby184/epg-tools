@@ -594,6 +594,34 @@ export const labelled = defineSiteConfig<{ items: { id: string; start: string; t
   },
 );
 
+// --- docs/site-config.md: A request that needs another ----------------------
+export const batchWithFollowUps = defineSiteConfig({
+  site: 'example.tv',
+  channels: [],
+  batching: 'channels',
+  async request({ channels, day, http, paced }) {
+    const batch = await http.get('epg', { searchParams: { day } }).json<Record<string, unknown>>();
+
+    const missing = channels.filter((channel) => !(channel.siteId in batch));
+    const found = await Promise.all(
+      missing.map((channel) =>
+        paced(
+          ({ signal }) =>
+            http.get(`epg/${channel.siteId}`, { searchParams: { day }, signal }).json(),
+          { label: 'channel' },
+        ),
+      ),
+    );
+
+    missing.forEach((channel, index) => {
+      batch[channel.siteId] = found[index];
+    });
+
+    return batch;
+  },
+  parseDay: () => [],
+});
+
 // The mode decides which caps are accepted, and the shape of the context.
 export const wrongCap = defineSiteConfig({
   site: 'example.tv',

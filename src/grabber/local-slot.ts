@@ -1,5 +1,7 @@
 /**
- * A `localWork` slot that its work lets go of while it waits on the network.
+ * A slot of a queue that its work lets go of while it waits on the network — a
+ * parse's of `localWork`, and a planned request's of its site's queue, which
+ * `SiteSession.request` holds through one of these as well.
  *
  * `localWork` bounds what never leaves the machine — a parse, and the write it
  * is for — because that is what holds open files and live programme lists. A

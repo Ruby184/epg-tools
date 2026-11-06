@@ -408,8 +408,8 @@ export async function tryChannelDay(
     state: await state.bag(),
     says,
     ...(options.signal ? { signal: options.signal } : {}),
-    // A request a pass or a parse makes of its own simply runs: there is no
-    // queue to pace it against, since this is the only thing happening. Its
+    // What a request, a pass or a parse asks for of its own simply runs: there
+    // is no queue to pace it against, since this is the only thing happening. Its
     // label is checked as a run checks it, so what works here works there,
     // though nothing here counts by it.
     paced: <T>(

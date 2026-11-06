@@ -12,6 +12,7 @@
 
 import type { Says } from '../core/events.js';
 import { unplain } from '../core/plain.js';
+import { unrevalidated } from './revalidate.js';
 import { StateKey, type SiteStateHandle, type TrackedMap } from './state.js';
 
 /**
@@ -36,8 +37,8 @@ type Outcome = { value: unknown } | { error: unknown; refused?: true };
 
 /**
  * How a caller waits on an ask somebody else started without holding a slot
- * meanwhile — a parse's `localWork` slot, which the ask it is waiting on may
- * need back before it can finish.
+ * meanwhile — a parse's `localWork` slot, or a request's slot of its site's
+ * queue — which the ask it is waiting on may need before it can finish.
  */
 export type Away = <T>(wait: () => Promise<T>) => Promise<T>;
 
@@ -98,9 +99,9 @@ export class Memory {
    * What the site kept under `key`, or the task's answer, kept until the
    * options' `until` — a context's `remember`.
    *
-   * `away` is how this caller waits on an ask another one started; a caller
-   * without one holds something it cannot let go of meanwhile — a request, its
-   * site's queue slot — and runs a task of its own instead of waiting.
+   * `away` is how this caller waits on an ask another one started, holding no
+   * slot meanwhile; a caller without one runs a task of its own instead of
+   * waiting — `epg try`, where nothing else is under way to wait on.
    */
   async remember(
     key: string,
@@ -235,7 +236,9 @@ export class Memory {
     let value: unknown;
 
     try {
-      value = await task();
+      // Outside whatever request asked first: the answer is every asker's,
+      // so it may not be asked conditionally on behalf of one of them.
+      value = await unrevalidated(task);
     } catch (error) {
       // An answer that says "none" — a 404 for a programme with no details —
       // is as much worth keeping as one with something in it. Anything else

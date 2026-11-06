@@ -228,9 +228,10 @@ waiting on the source — not of `ms`, which is the site's wall clock.
 `waitedMs` is how long its requests sat in the site's queue before each was
 sent: for the source to stop holding them, for the site's `rateLimit`, or for
 one of its `concurrency` slots. Both are each request's own time added up, so
-four in flight together for a second each are four seconds. A parse's `paced`
-calls go ahead of the planned requests, so where both wait it is the planned
-ones whose `waitedMs` grows — and a planned request is asked for only once the
+four in flight together for a second each are four seconds. A request that
+asks for one of its own through `paced` lets its slot go while it waits, and
+its `requestMs` is the time it held one; taking it back is in `waitedMs`. A request's or a parse's `paced` calls go ahead of the planned
+requests, so where both wait it is the planned ones whose `waitedMs` grows — and a planned request is asked for only once the
 response before it has been parsed and written, so that wait is in `msBy`,
 not here.
 
@@ -250,8 +251,8 @@ meant for the request, and is said once as a warning of the site's, past a
 a site whose requests come under more than 64 labels is warned once, and every
 one is still counted.
 
-Without one, a request site's planned requests are `request`, a parse's `paced`
-calls are `paced`, and a stream's fetches are `stream`. A channel list that was
+Without one, a request site's planned requests are `request`, a request's or a
+parse's `paced` calls are `paced`, and a stream's fetches are `stream`. A channel list that was
 fetched is `channels`, the calls of Schedules Direct's lineup among it, and
 Schedules Direct names the rest of its own: `md5`, `schedules` and `programs`.
 They come in the order each was first sent.

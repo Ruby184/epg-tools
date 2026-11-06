@@ -27,6 +27,8 @@ import {
 } from '../core/events.js';
 import { SiteClock, timeSpent, type TimeSink } from './clock.js';
 import { sitePacing, type SitePacing } from './pacing.js';
+import { LocalSlot } from './local-slot.js';
+import type { Away } from './remember.js';
 import { isUnchanged } from './revalidate.js';
 import { SiteStateHandle } from './state.js';
 import type { AnySiteConfig } from './types.js';
@@ -48,9 +50,10 @@ export interface SiteSession {
   /** What the site remembers, read once and saved by whoever is done with it. */
   readonly state: SiteStateHandle;
   /**
-   * Requests sent through {@link send}, the list fetch included, and how long
-   * they spent waiting on the source, pacing not included — by `label`, with
-   * what failed them: a copy, for `site:done`. {@link totalOf} adds them up.
+   * Requests sent through {@link send} and {@link request}, the list fetch
+   * included, and how long they spent waiting on the source, pacing not
+   * included — by `label`, with what failed them: a copy, for `site:done`.
+   * {@link totalOf} adds them up.
    */
   readonly requestsBy: Record<string, RequestCounts>;
   /**
@@ -82,6 +85,15 @@ export interface SiteSession {
     options: { label: string; priority?: number },
   ): Promise<T>;
   /**
+   * One of the site's planned requests, counted and timed as {@link send}
+   * counts one — but its slot of the queue let go of while it waits on
+   * something of its own, and taken back, ahead of the planned requests, as
+   * the wait ends, as a parse's `localWork` slot is: see `LocalSlot`. Its
+   * time out to the source is the time it held one, and a failure one of its
+   * own `paced` calls was counted with is not counted again as its.
+   */
+  request<T>(task: (turn: RequestTurn) => Promise<T>, options: { label: string }): Promise<T>;
+  /**
    * Be part of `run` from here: its `requested` told what has been counted so
    * far, and of every request after, and its `emit` what the session says —
    * for a session opened before the run it reports to, as one settling a
@@ -89,6 +101,31 @@ export interface SiteSession {
    * the site is done.
    */
   joinRun(run: { requested: RequestSink; emit: Emit }): void;
+}
+
+/**
+ * `promise`, or the reason `signal` aborts with, whichever comes first — and
+ * nothing left listening to the signal once one has.
+ */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const aborted = (): void => reject(signal.reason);
+
+    signal.addEventListener('abort', aborted, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
+  });
+}
+
+/** What a planned request is handed by {@link SiteSession.request}. */
+export interface RequestTurn {
+  /** The run's. */
+  signal?: AbortSignal | undefined;
+  /** Wait on what is not a fetch of its own, its slot let go of meanwhile — see `LocalSlot.away`. */
+  away: Away;
 }
 
 /**
@@ -251,6 +288,89 @@ export function openSession(
   /** Whoever is told what the session says: the run's, once it has joined one. */
   let say = options.emit;
   const clock = new SiteClock(options.spent);
+  /**
+   * What a {@link send} failed with, counted under its label: a planned
+   * request that one of its own waits fails with it, and throws it on, was
+   * failed by that request — and is not counted again under its own label.
+   * Only through its own waits: one request throwing what another failed
+   * with, cached, failed as much as that one.
+   */
+  const sentFailures = new WeakSet<object>();
+
+  /**
+   * `task` in a slot of the site's queue, counted under `label` as a request
+   * sent is: its wait for the slot, its time with it, and the turn on the
+   * clock between — a whole `send`, or one stretch a planned request holds
+   * its slot for. `sent` says whether it counts as a request, and `failing`
+   * whether what it throws is counted with it.
+   */
+  const stretch = <T>(
+    label: string,
+    task: (slot: { signal?: AbortSignal | undefined }) => Promise<T>,
+    sending: { priority?: number },
+    told: { sent: boolean; failing: boolean },
+  ): Promise<T> => {
+    const queued = Date.now();
+    // Waiting its turn — and outside a turn, what puts the site on the clock
+    // until it is settled.
+    const counted = clock.ask();
+
+    asked ??= queued;
+
+    // The run's signal on every task, as the run's own queues have it: a
+    // waiting request is dropped on a cancel rather than started.
+    const sent = pacing.queue.add(
+      async (slot) => {
+        const began = Date.now();
+
+        // Sent now — and so listed in the order each label was first sent,
+        // with how long it waited for its turn.
+        count(label, {
+          requests: told.sent ? 1 : 0,
+          requestMs: 0,
+          waitedMs: began - queued,
+          failed: {},
+        });
+        clock.sent();
+
+        let failure: string | undefined;
+
+        try {
+          return await task(slot);
+        } catch (error) {
+          if (told.failing) {
+            failure = failureFor(error, options.signal);
+
+            if (failure !== undefined && typeof error === 'object' && error !== null) {
+              sentFailures.add(error);
+            }
+          }
+
+          throw error;
+        } finally {
+          clock.answered();
+          answered = Date.now();
+          count(label, {
+            requests: 0,
+            requestMs: answered - began,
+            waitedMs: 0,
+            failed: failure === undefined ? {} : { [failure]: 1 },
+          });
+        }
+      },
+      { ...sending, ...(options.signal ? { signal: options.signal } : {}) },
+    );
+
+    if (counted) {
+      // Settled however it went — answered, or dropped by a cancel before
+      // its turn — and no longer keeping the site on the clock.
+      const settled = (): void => clock.settled();
+
+      void sent.then(settled, settled);
+    }
+
+    return sent;
+  };
   const pacing = sitePacing(config, {
     ...(options.signal ? { signal: options.signal } : {}),
     // To whoever is told now, and wanting what they want.
@@ -300,55 +420,66 @@ export function openSession(
       sink = run.requested;
       say = run.emit;
     },
-    send: (task, { label, ...sending }) => {
-      const queued = Date.now();
-      // Waiting its turn — and outside a turn, what puts the site on the clock
-      // until it is settled.
-      const counted = clock.ask();
+    send: (task, { label, ...sending }) =>
+      stretch(label, task, sending, { sent: true, failing: true }),
+    request: (task, { label }) => {
+      let first = true;
+      /** What its own waits failed with — see {@link sentFailures}. */
+      let waitedFailures: WeakSet<object> | undefined;
+      const slot = new LocalSlot(
+        pacing.queue,
+        // Each stretch it holds the slot counted as a request sent is, the
+        // first counted as the request.
+        (_queue, held, sending = {}) => {
+          const sent = first;
 
-      asked ??= queued;
+          first = false;
 
-      // The run's signal on every task, as the run's own queues have it: a
-      // waiting request is dropped on a cancel rather than started.
-      const sent = pacing.queue.add(
-        async (slot) => {
-          const began = Date.now();
-
-          // Sent now — and so listed in the order each label was first sent,
-          // with how long it waited for its turn.
-          count(label, { requests: 1, requestMs: 0, waitedMs: began - queued, failed: {} });
-          clock.sent();
-
-          let failure: string | undefined;
-
-          try {
-            return await task(slot);
-          } catch (error) {
-            failure = failureFor(error, options.signal);
-
-            throw error;
-          } finally {
-            clock.answered();
-            answered = Date.now();
-            count(label, {
-              requests: 0,
-              requestMs: answered - began,
-              waitedMs: 0,
-              failed: failure === undefined ? {} : { [failure]: 1 },
-            });
-          }
+          return stretch(label, held, sending, { sent, failing: false });
         },
-        { ...sending, ...(options.signal ? { signal: options.signal } : {}) },
+        0,
       );
-      if (counted) {
-        // Settled however it went — answered, or dropped by a cancel before
-        // its turn — and no longer keeping the site on the clock.
-        const settled = (): void => clock.settled();
 
-        void sent.then(settled, settled);
-      }
+      const held = slot.hold(async () => {
+        try {
+          return await task({
+            ...(options.signal ? { signal: options.signal } : {}),
+            away: async (wait) => {
+              try {
+                return await slot.away(wait);
+              } catch (error) {
+                if (typeof error === 'object' && error !== null) {
+                  (waitedFailures ??= new WeakSet()).add(error);
+                }
 
-      return sent;
+                throw error;
+              }
+            },
+          });
+        } catch (error) {
+          // A failure of one of its own `paced` calls, thrown on — as it is,
+          // or as the cause of one of its own — was counted as that call's.
+          const counted = [...causes(error)].some(
+            (link) =>
+              typeof link === 'object' &&
+              link !== null &&
+              waitedFailures?.has(link) === true &&
+              sentFailures.has(link),
+          );
+          const failure = counted ? undefined : failureFor(error, options.signal);
+
+          if (failure !== undefined) {
+            count(label, { requests: 0, requestMs: 0, waitedMs: 0, failed: { [failure]: 1 } });
+          }
+
+          throw error;
+        }
+      });
+
+      // A cancel ends the request at once, as it ended one `send` held: its
+      // work, which may not be listening, runs on off the books, and lets its
+      // slot go when it is done.
+      return options.signal === undefined ? held : untilAborted(held, options.signal);
     },
   };
 }

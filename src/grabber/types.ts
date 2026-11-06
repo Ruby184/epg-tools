@@ -231,6 +231,40 @@ export interface BaseRequestContext<TData = unknown> extends Says, SiteZones {
   state: SiteState;
   /** Something kept between runs, with a time to forget it — see {@link ParseContext.remember}. */
   remember: Remember;
+  /**
+   * Make a request of the request's own through the site's queue — one a
+   * batch left out, a page after the first — so the site's `concurrency`
+   * counts it, its `rateLimit` spaces it, and a `429` anywhere holds it with
+   * everything else, as {@link ParseContext.paced} does for a parse:
+   *
+   * ```ts
+   * async request({ channels, day, http, paced }) {
+   *   const batch = await http.get('epg', { searchParams: { day } }).json<Batch>();
+   *   const missing = channels.filter((channel) => !(channel.siteId in batch));
+   *   // Asked together: one wait, so the slot is taken back once.
+   *   const found = await Promise.all(missing.map((channel) =>
+   *     paced(({ signal }) => http.get(`epg/${channel.siteId}`, { signal }).json(), {
+   *       label: 'channel',
+   *     })));
+   *
+   *   missing.forEach((channel, index) => (batch[channel.siteId] = found[index]));
+   *
+   *   return batch;
+   * }
+   * ```
+   *
+   * The request lets its own slot of the queue go while it waits, as a parse
+   * does its slot of local work, so a site at `concurrency: 1` is not waiting
+   * on itself, and takes one back, ahead of the planned requests, as the wait
+   * ends — one more start of the site's `rateLimit` — so a fetch it makes
+   * after is paced as its first was. One of its own still on its way through
+   * {@link http} when it starts to wait runs beside what it waits on: await
+   * it first. What it asks for goes ahead of the planned requests, is counted
+   * under its own `label`, or `'paced'`, and is never asked conditionally as
+   * the request is — see {@link BaseSiteConfig.conditionalGet}. A `remember`
+   * that waits on another's ask lets the slot go the same way.
+   */
+  paced: PacedRequest;
 }
 
 /**
@@ -521,8 +555,9 @@ export type PacedRequest = <T>(
 export interface PacedOptions {
   /**
    * What the request is for, as `site:done`'s `requestsBy` counts it —
-   * `'detail'`, `'episodes'`. When not given, `'paced'` from a parse, and
-   * from a stream its site's `requestLabel` — `'stream'` without one. A name
+   * `'detail'`, `'episodes'`. When not given, `'paced'` from a request or a
+   * parse, and from a stream its site's `requestLabel` — `'stream'` without
+   * one. A name
    * of the site's, not a URL's: one label per kind of request, not per
    * channel — a word with a letter in it, or words joined by `.`, `_`, `/` or
    * `-`, and never `channels`. One that is not throws where `paced` is
@@ -958,8 +993,8 @@ export type StreamedChannelDay<TData = unknown> =
 
 /**
  * What a stream is given: everything a `both`-batched request gets — every
- * channel and day it is being asked about at once, and somewhere to say what it
- * noticed on the way through — plus {@link StreamContext.paced}.
+ * channel and day it is being asked about at once, somewhere to say what it
+ * noticed on the way through, and {@link StreamContext.paced}.
  */
 export interface StreamContext<TData = unknown> extends ChannelsDaysRequestContext<TData> {
   /**
@@ -968,8 +1003,9 @@ export interface StreamContext<TData = unknown> extends ChannelsDaysRequestConte
    * and a `429` anywhere holds it with everything else.
    *
    * A pass is one task of the run, not one request, so — unlike a
-   * {@link SiteConfig.request}, whose single fetch *is* the task — nothing here
-   * is paced unless it is sent through this. A source answered in one document
+   * {@link SiteConfig.request}, whose own fetch is the queue's task until it
+   * asks for one of its own — nothing here is paced unless it is sent through
+   * this. A source answered in one document
    * has one fetch and little to gain; one that pages, or asks per batch, has
    * everything:
    *

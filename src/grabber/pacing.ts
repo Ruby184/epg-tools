@@ -66,10 +66,11 @@ export interface SitePacing {
   /**
    * The site's request queue: its concurrency, spacing and rate limit.
    *
-   * A task of it is one request and no more — not the work the response is
-   * for. Anything a site does with a response holds nothing here, which is
-   * what lets a `parseDay` ask for a request of its own without waiting on the
-   * slot its own response arrived through.
+   * A task of it is one request's turn at the source and no more — not the
+   * work the response is for, nor a planned request's wait on one of its own,
+   * which lets its slot go meanwhile. Anything a site does with a response
+   * holds nothing here, which is what lets a `parseDay` ask for a request of
+   * its own without waiting on the slot its own response arrived through.
    */
   queue: PQueue;
   /** Its HTTP client, which reports a slow-down to the queue. */

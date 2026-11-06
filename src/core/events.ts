@@ -246,8 +246,8 @@ export interface UnmatchedProgramme {
  *
  * A label is what the request was for: a site's `requestLabel` for its planned
  * requests, `'request'` without one; what a `ctx.paced` call names — without a
- * name, `'paced'` from a parse, and from a stream its site's `requestLabel`, or
- * `'stream'` without one; and `'channels'` for the channel list. Named by the
+ * name, `'paced'` from a request or a parse, and from a stream its site's
+ * `requestLabel`, or `'stream'` without one; and `'channels'` for the channel list. Named by the
  * site rather than read off a URL, whose ids would make a label of every
  * channel.
  *
@@ -271,9 +271,9 @@ export interface RequestCounts {
   /**
    * How long they waited in the site's queue before each was sent: for the
    * source to stop holding them, for its `rateLimit`, or for one of its
-   * `concurrency` slots — added up as `requestMs` is. A parse's `paced` calls go
-   * ahead of the planned requests, so where both are waiting it is the planned
-   * ones whose `waitedMs` grows.
+   * `concurrency` slots — added up as `requestMs` is. A request's or a parse's
+   * `paced` calls go ahead of the planned requests, so where both are waiting
+   * it is the planned ones whose `waitedMs` grows.
    */
   waitedMs: number;
   /**
@@ -357,8 +357,8 @@ export type EpgEventInput =
    *
    * The cost is three numbers because they answer three questions and are
    * routinely confused: `requests` is how many times the source was asked —
-   * every slot the site's queue gave out, a `ctx.paced` fetch inside a parse
-   * included; `ms` is how long the site took, which is the one a nightly run is
+   * each planned request once, however often it took its slot back after a
+   * wait, and each `ctx.paced` fetch inside a request or a parse; `ms` is how long the site took, which is the one a nightly run is
    * long by; and `requestMs` is how long those requests spent waiting on the
    * source, which is less than `ms` where a site waits on its own pacing, and
    * more than it where a site runs several at once.
@@ -404,7 +404,12 @@ export type EpgEventInput =
    * never what moving it bought.
    */
   | { type: 'request:started'; site: string; channels: string[]; days: string[] }
-  /** It came back. `ms` is wall time, the queue wait not included. */
+  /**
+   * It came back. `ms` is the time since its `request:started`: the wait for
+   * its first slot of the site's queue not included, and what it waited on of
+   * its own — a request it asked for through `ctx.paced` — included. How long
+   * it held a slot is its share of `requestMs`.
+   */
   | { type: 'request:done'; site: string; channels: string[]; days: string[]; ms: number }
   /**
    * A request failed, and took every channel-day it covered with it.

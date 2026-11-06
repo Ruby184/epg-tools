@@ -88,6 +88,16 @@ export interface Revalidation {
 export const revalidation = new AsyncLocalStorage<Revalidation>();
 
 /**
+ * `task` with no planned request's revalidation around it: a request of a
+ * request's own, or a task several contexts share, is not that request's to
+ * ask conditionally — a 304 to it would say nothing of the channel-days the
+ * request is for, and nothing at all to another context sharing the answer.
+ */
+export function unrevalidated<T>(task: () => T): T {
+  return revalidation.exit(task);
+}
+
+/**
  * How many urls' worth of validators a site keeps.
  *
  * A whole-document source needs one. A per-channel-day source's urls carry dates

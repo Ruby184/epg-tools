@@ -1246,10 +1246,15 @@ describe('a site in a thread', () => {
       clock.turn(true);
       clock.queued();
       clock.started();
+
+      // What the work itself waited for its slot here: a moment, longer on a
+      // cold first run, and none of the call's.
+      const waitedHere = clock.spent().queued;
+
       await cache.getMeta({ site: 'a.tv', channelId: 'one', day: DAY });
 
       // Its work's time, less the 25 it waited — which is now waiting for a slot.
-      expect(clock.spent().queued).toBeCloseTo(25, 1);
+      expect(clock.spent().queued - waitedHere).toBeCloseTo(25, 1);
       expect(clock.spent().working).toBeGreaterThanOrEqual(10);
 
       // And a state call, answered on the run's thread with no slot: nothing
