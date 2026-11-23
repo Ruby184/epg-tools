@@ -219,7 +219,27 @@ export interface BaseRequestContext<TData = unknown> extends Says, SiteZones {
    * rewritten either way.
    */
   channelDays: ChannelDay<TData>[];
-  /** ky instance created from the config's `ky` options. */
+  /**
+   * ky instance created from the config's `ky` options.
+   *
+   * Every call through it waits for a turn of the site's queue — its
+   * `concurrency`, its `rateLimit`, a `429` anywhere holding it — and is
+   * counted in `site:done`'s `requestsBy` once, its retries folded in, under
+   * the site's {@link BaseSiteConfig.requestLabel}. A call names a label of
+   * its own as `paced` does, in ky's `context`:
+   * `http.get(url, { context: { label: 'detail' } })` — save inside a `paced`
+   * task, whose calls are its one request, counted under its label; a label
+   * that is no label is refused there all the same. A call given a `fetch` of
+   * its own is the site's own business: neither paced nor counted, though a
+   * `429` it is answered with holds the site.
+   *
+   * ky's hooks can take a call out of the site's hands. A `beforeRetry` that
+   * gives a retry a `timeout` or a `fetch` of its own leaves that retry to ky:
+   * timed by it, wait for its turn included, or sent unpaced. A call whose
+   * hooks are replaced with `replaceOption` is counted attempt by attempt, a
+   * failing status not among its failures, and one whose `beforeRetry`
+   * throws is not counted as failed.
+   */
   http: KyInstance;
   /**
    * Abort signal from GrabOptions, already applied to {@link http} — anything
@@ -232,16 +252,16 @@ export interface BaseRequestContext<TData = unknown> extends Says, SiteZones {
   /** Something kept between runs, with a time to forget it — see {@link ParseContext.remember}. */
   remember: Remember;
   /**
-   * Make a request of the request's own through the site's queue — one a
-   * batch left out, a page after the first — so the site's `concurrency`
-   * counts it, its `rateLimit` spaces it, and a `429` anywhere holds it with
-   * everything else, as {@link ParseContext.paced} does for a parse:
+   * Make a request of the request's own — one a batch left out, a page after
+   * the first — as one turn of the site's queue, as {@link ParseContext.paced}
+   * does for a parse, and never asked conditionally as the request's own calls
+   * are: a `304` to it would say nothing of the channel-days the request is
+   * for — see {@link BaseSiteConfig.conditionalGet}.
    *
    * ```ts
    * async request({ channels, day, http, paced }) {
    *   const batch = await http.get('epg', { searchParams: { day } }).json<Batch>();
    *   const missing = channels.filter((channel) => !(channel.siteId in batch));
-   *   // Asked together: one wait, so the slot is taken back once.
    *   const found = await Promise.all(missing.map((channel) =>
    *     paced(({ signal }) => http.get(`epg/${channel.siteId}`, { signal }).json(), {
    *       label: 'channel',
@@ -253,16 +273,10 @@ export interface BaseRequestContext<TData = unknown> extends Says, SiteZones {
    * }
    * ```
    *
-   * The request lets its own slot of the queue go while it waits, as a parse
-   * does its slot of local work, so a site at `concurrency: 1` is not waiting
-   * on itself, and takes one back, ahead of the planned requests, as the wait
-   * ends — one more start of the site's `rateLimit` — so a fetch it makes
-   * after is paced as its first was. One of its own still on its way through
-   * {@link http} when it starts to wait runs beside what it waits on: await
-   * it first. What it asks for goes ahead of the planned requests, is counted
-   * under its own `label`, or `'paced'`, and is never asked conditionally as
-   * the request is — see {@link BaseSiteConfig.conditionalGet}. A `remember`
-   * that waits on another's ask lets the slot go the same way.
+   * What it asks for goes ahead of the planned requests, and is counted under
+   * its own `label`, or `'paced'`. It is also how a request paces a fetch that
+   * does not go through {@link http} — its own client, plain `fetch` — which
+   * nothing else does.
    */
   paced: PacedRequest;
 }
@@ -537,14 +551,19 @@ export interface SiteBackoff {
 }
 
 /**
- * Run one request through the site's own queue — what {@link ParseContext.paced}
+ * Run a task as one turn of the site's own queue — what {@link ParseContext.paced}
  * hands a parse that needs a second request.
  *
  * The callback is the request, not its result: the queue has to own the *making*
  * of it for the site's `concurrency`, `rateLimit` and backoff to mean anything.
- * Which is also why the wait is out here rather than inside the client — a
- * request that sat out a rate-limit window inside `ky` would be counted against
- * its `timeout` and aborted for taking a turn it was told to wait for.
+ * Calls through the site's `http` inside it are made under its turn, and
+ * counted as one request.
+ *
+ * Await only its own calls inside it. A task waiting on something that needs
+ * a turn of the queue — a token another request is fetching — holds its own
+ * turn meanwhile, and at the site's `concurrency` may wait on it for ever. A
+ * `remember` asked inside one is asked for itself, rather than waited on, for
+ * that reason.
  */
 export type PacedRequest = <T>(
   task: (options: { signal?: AbortSignal | undefined }) => Promise<T>,
@@ -657,8 +676,10 @@ export interface ParseContext<TRaw, TData = unknown> extends Says, SiteZones {
    *
    * A parse that needs a second request — a detail page per programme, a
    * synopsis behind its own endpoint — asks for it here instead of building a
-   * client of its own. Send it through {@link paced} to have the site's queue
-   * pace it.
+   * client of its own. Every call through it waits for a turn of the site's
+   * queue, ahead of the planned requests, and is counted under `'paced'`, or
+   * the label in its ky `context` — see {@link BaseRequestContext.http}. The
+   * parse lets its slot of local work go while it waits.
    */
   http: KyInstance;
   /**
@@ -667,9 +688,13 @@ export interface ParseContext<TRaw, TData = unknown> extends Says, SiteZones {
    */
   signal?: AbortSignal;
   /**
-   * Make a request through the site's request queue, so a parse is as polite as
-   * the grab around it: the site's `concurrency` counts it, its `rateLimit`
-   * spaces it, and a `429` anywhere holds it with everything else.
+   * Make a request through the site's request queue, as one turn of it: the
+   * site's `concurrency` counts it, its `rateLimit` spaces it, and a `429`
+   * anywhere holds it with everything else.
+   *
+   * A call through {@link http} is paced already. This is for a turn of
+   * several calls — a token and the call it unlocks, counted as one — and for
+   * a fetch that does not go through `http`, which nothing else paces:
    *
    * ```ts
    * async parseDay({ payload, programme, http, paced }) {
@@ -685,9 +710,7 @@ export interface ParseContext<TRaw, TData = unknown> extends Says, SiteZones {
    * ```
    *
    * Called with a signal of the queued task's own, following the run's, for
-   * anything inside that does not go through {@link http}. Requests made
-   * straight through `http` still work and still abort with the run — they are
-   * simply not queued, so nothing spaces them.
+   * anything inside that does not go through {@link http}.
    */
   paced: PacedRequest;
   /**
@@ -729,9 +752,10 @@ export interface BaseSiteConfig<TData = unknown> {
   site: string;
   /**
    * What the site's own requests are counted as in `site:done`'s
-   * `requestsBy`: a `request`'s, `'request'` unless given — and a stream's,
-   * which has no planned requests and asks through `paced`, those `paced`
-   * calls that give no label of their own, `'stream'` unless given.
+   * `requestsBy`: a `request`'s calls through `http`, `'request'` unless
+   * given — and a stream's, which has no planned requests, its calls through
+   * `http` or `paced` that give no label of their own, `'stream'` unless
+   * given.
    *
    * A site that makes requests of more than one kind names each, so its
    * summary says which kind cost what: `requestLabel: 'listings'` beside a
@@ -791,13 +815,22 @@ export interface BaseSiteConfig<TData = unknown> {
    * is not a zone fails this site alone.
    */
   dayZone?: XmltvDayZone;
-  /** Max concurrent requests for this site. Defaults to 1. */
+  /**
+   * Max concurrent requests for this site: calls through its `http`, each
+   * until it is answered — its body is read outside it — and `paced` turns,
+   * each for all it does. A download big enough to count belongs in `paced`.
+   * Defaults to 1.
+   */
   concurrency?: number;
   /**
    * How often this site may be asked — what the source says it allows. "20
    * requests a minute" is `{ requests: 20, perMs: 60_000 }`, and plain spacing
    * between single requests is `{ requests: 1, perMs: 250 }`. Unset, requests
    * go out as fast as `concurrency` allows.
+   *
+   * Each attempt of a call through the site's `http` is one request here, a
+   * retry included, and a `paced` turn one, whatever it sends. A fetch made
+   * any other way is paced only inside `paced`.
    *
    * The window slides unless you set `strict: false`. A fixed window is
    * cheaper, but with more than one request per window it lets a burst straddle
@@ -809,6 +842,10 @@ export interface BaseSiteConfig<TData = unknown> {
   /**
    * What to do when the source says slow down — see {@link SiteBackoff}. On by
    * default; `false` turns it off and leaves the reaction to `ky`'s own retry.
+   *
+   * Read off what the source answered, as it answered it — before the site's
+   * own `afterResponse` hooks, which have no say in it: the queue is held
+   * while the answer still holds its turn, before the next call can take it.
    */
   backoff?: false | SiteBackoff;
   /**
@@ -823,6 +860,13 @@ export interface BaseSiteConfig<TData = unknown> {
    * extended rather than replaced, so what this site needs on top (the run's
    * abort signal, conditional requests, a proxy) is added to what the instance
    * already carries instead of taking its place.
+   *
+   * Its `timeout` is each attempt's, from when the site's queue gives it its
+   * turn until it is answered, so a wait for a `rateLimit` window is not
+   * counted against it; so is one given to a single call, `false` included.
+   * A read of the body is given up once it has waited as long on the source
+   * for any more of it. A `totalTimeout` is the call's whole budget, and
+   * counts the wait for its turn.
    */
   ky?: KyOptions | KyInstance;
   /**
@@ -1002,15 +1046,13 @@ export interface StreamContext<TData = unknown> extends ChannelsDaysRequestConte
    * around it: the site's `concurrency` counts it, its `rateLimit` spaces it,
    * and a `429` anywhere holds it with everything else.
    *
-   * A pass is one task of the run, not one request, so — unlike a
-   * {@link SiteConfig.request}, whose own fetch is the queue's task until it
-   * asks for one of its own — nothing here is paced unless it is sent through
-   * this. A source answered in one document
-   * has one fetch and little to gain; one that pages, or asks per batch, has
-   * everything:
+   * A pass is one task of the run, not one request, and holds no turn of the
+   * queue: each call it makes through {@link BaseRequestContext.http} waits
+   * for its own. This is for a turn of several calls, and for a fetch that
+   * does not go through `http`:
    *
    * ```ts
-   * const page = await paced(({ signal }) => http.get('schedules', { signal }).json());
+   * const page = await paced(({ signal }) => fetch(`${base}/schedules`, { signal }));
    * ```
    *
    * Called with a signal of the queued task's own, following the run's, for

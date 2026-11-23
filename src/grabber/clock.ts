@@ -134,6 +134,12 @@ export class SiteClock {
     this.#moved();
   }
 
+  /** A request that was waiting, given up as its turn came: never sent. */
+  dropped(): void {
+    this.#waiting--;
+    this.#moved();
+  }
+
   /** A request that was waiting, sent. */
   sent(): void {
     this.#waiting--;

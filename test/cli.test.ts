@@ -2399,7 +2399,12 @@ describe('--explain', () => {
           { xmltvId: 'one.example.tv', siteId: '1', name: 'One' },
           { xmltvId: 'two.example.tv', siteId: '2', name: 'Two' },
         ],
-        async request({ day }) { return { day }; },
+        // A source answering at once, from no network: each call is counted.
+        ky: { retry: 0, fetch: async () => new Response('{}') },
+        async request({ day, http }) {
+          await http.get('http://source.invalid/epg');
+          return { day };
+        },
         parseDay: ({ channel, day }) => channel.siteId === '2' ? [] : [{
           channel: channel.xmltvId,
           start: new Date(day + 'T06:00:00.000Z'),

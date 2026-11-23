@@ -600,7 +600,7 @@ export async function resolveSessions(
           const channels = await resolveChannels(site, {
             ...(session
               ? {
-                  http: session.pacing.http,
+                  http: session.http,
                   paced: (fetch) => session.send(fetch, { label: LABELS.channels }),
                 }
               : {}),

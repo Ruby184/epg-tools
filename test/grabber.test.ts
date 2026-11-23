@@ -3,7 +3,13 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { HTTPError, NetworkError } from 'ky';
+import {
+  HTTPError,
+  NetworkError,
+  replaceOption,
+  type KyInstance,
+  type Options as KyOptions,
+} from 'ky';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import type {
   CacheEntryMeta,
@@ -189,13 +195,35 @@ function channel(id: string): GrabberChannel {
   return { xmltvId: id, siteId: `site-${id}` };
 }
 
+/** Where {@link answering} answers from. */
+const ANSWERING = 'http://example.invalid/';
+
+/**
+ * ky options answering a call to {@link ANSWERING} at once, with `status` and
+ * `body`, from no network — so a site's calls through `http` are made, paced
+ * and counted — and sending any other where it was meant to go.
+ */
+function answering(status = 200, body = '{"canned":true}'): KyOptions {
+  return {
+    retry: 0,
+    fetch: async (input, init) =>
+      (input instanceof Request ? input.url : String(input)).startsWith(ANSWERING)
+        ? new Response(status === 304 ? null : body, {
+            status,
+            headers: { 'content-type': 'application/json' },
+          })
+        : globalThis.fetch(input, init),
+  };
+}
+
 function makeConfig(overrides: Partial<SiteConfig<unknown>> = {}): SiteConfig<unknown> {
   return {
     site: 'example.com',
     channels: [channel('one.example')],
     days: 1,
-    async request() {
-      return { canned: true };
+    ky: answering(),
+    async request({ http }) {
+      return http.get(`${ANSWERING}epg`).json();
     },
     parseDay({ day }) {
       return [programme(`${day}T06:00:00.000Z`)];
@@ -717,9 +745,9 @@ describe('grab', () => {
         at.push('channels');
         return [channel('one')];
       },
-      async request({ day }) {
+      async request({ day, http }) {
         at.push(`request ${day}`);
-        return {};
+        return http.get(`${ANSWERING}epg`).json();
       },
     });
 
@@ -1668,9 +1696,6 @@ describe('grab', () => {
 
     const config = makeConfig({
       days: 2,
-      async request() {
-        return {};
-      },
       async parseDay({ day, paced }) {
         await paced(async () => {
           await new Promise((resolve) => setTimeout(resolve, 5));
@@ -1945,85 +1970,93 @@ describe('grab', () => {
     expect(cache.max).toBe(3);
   });
 
-  it('lets another site parse while one waits on requests its parses made', async () => {
-    // The starvation this ends: a parse that fetches details through `paced`
-    // held its `localWork` slot for the whole wait, so a site making detail
-    // calls for a wide response filled every slot in the run, and another
-    // site's parses — however cheap — queued behind its pacing. A consumer
-    // measured a site with two sub-second requests finishing after 170s.
-    //
-    // Ordered rather than timed: the detail calls wait on a gate that only
-    // the other site finishing opens. Holding the slots through the wait, that
-    // is a deadlock, which the fallback breaks so the order can say so.
-    class CountingCache extends MemoryCache {
-      writing = 0;
-      maxWriting = 0;
+  it.each(['paced', 'http'] as const)(
+    'lets another site parse while one waits on requests its parses made, through %s',
+    async (through) => {
+      // The starvation this ends: a parse that fetches details through `paced`
+      // held its `localWork` slot for the whole wait, so a site making detail
+      // calls for a wide response filled every slot in the run, and another
+      // site's parses — however cheap — queued behind its pacing. A consumer
+      // measured a site with two sub-second requests finishing after 170s.
+      //
+      // Ordered rather than timed: the detail calls wait on a gate that only
+      // the other site finishing opens. Holding the slots through the wait, that
+      // is a deadlock, which the fallback breaks so the order can say so.
+      class CountingCache extends MemoryCache {
+        writing = 0;
+        maxWriting = 0;
 
-      override async write(key: ChannelDayKey, programmes: XmltvProgramme[]): Promise<void> {
-        this.writing++;
-        this.maxWriting = Math.max(this.maxWriting, this.writing);
-        await new Promise((resolve) => setTimeout(resolve, 1));
-        this.writing--;
+        override async write(key: ChannelDayKey, programmes: XmltvProgramme[]): Promise<void> {
+          this.writing++;
+          this.maxWriting = Math.max(this.maxWriting, this.writing);
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          this.writing--;
 
-        return super.write(key, programmes);
-      }
-    }
-
-    const cache = new CountingCache();
-    const order: string[] = [];
-    let open: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      open = resolve;
-    });
-    const fallback = setTimeout(() => {
-      order.push('fallback');
-      open();
-    }, 2000);
-
-    const detailed = makeBatchConfig({
-      site: 'detailed.example',
-      concurrency: 4,
-      channels: ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map(channel),
-      async parseDay({ day, paced }) {
-        await Promise.all([paced(() => gate), paced(() => gate)]);
-
-        return [programme(`${day}T06:00:00.000Z`)];
-      },
-    });
-    const plain = makeBatchConfig({
-      site: 'plain.example',
-      // After the detailed site's parses have taken the slots, which is the
-      // case that matters: not first in the queue, but behind the waiting.
-      async request({ channels }) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-
-        return { items: channels.map((c) => ({ id: c.siteId })) } satisfies BatchData;
-      },
-    });
-
-    const summary = await grab([detailed, plain], {
-      cache,
-      now: NOW,
-      localConcurrency: 4,
-      reporter: (event) => {
-        if (event.type === 'site:done') {
-          order.push(event.site);
-
-          if (event.site === 'plain.example') {
-            open();
-          }
+          return super.write(key, programmes);
         }
-      },
-    });
+      }
 
-    clearTimeout(fallback);
+      const cache = new CountingCache();
+      const order: string[] = [];
+      let open: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const fallback = setTimeout(() => {
+        order.push('fallback');
+        open();
+      }, 2000);
 
-    expect(summary.fetched).toBe(11);
-    expect(order).toEqual(['plain.example', 'detailed.example']);
-    // Every detailed parse came back from its wait at once, and each took a
-    // slot back before writing: the bound on files still holds.
-    expect(cache.maxWriting).toBeLessThanOrEqual(4);
-  });
+      const detailed = makeBatchConfig({
+        site: 'detailed.example',
+        concurrency: 4,
+        channels: ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map(channel),
+        ky: { retry: 0, fetch: async () => gate.then(() => new Response('{}')) },
+        async parseDay({ day, paced, http }) {
+          await Promise.all(
+            through === 'paced'
+              ? [paced(() => gate), paced(() => gate)]
+              : [http.get(`${ANSWERING}detail/1`), http.get(`${ANSWERING}detail/2`)],
+          );
+
+          return [programme(`${day}T06:00:00.000Z`)];
+        },
+      });
+      const plain = makeBatchConfig({
+        site: 'plain.example',
+        // After the detailed site's parses have taken the slots, which is the
+        // case that matters: not first in the queue, but behind the waiting.
+        async request({ channels }) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+
+          return { items: channels.map((c) => ({ id: c.siteId })) } satisfies BatchData;
+        },
+      });
+
+      const summary = await grab([detailed, plain], {
+        cache,
+        now: NOW,
+        localConcurrency: 4,
+        reporter: (event) => {
+          if (event.type === 'site:done') {
+            order.push(event.site);
+
+            if (event.site === 'plain.example') {
+              open();
+            }
+          }
+        },
+      });
+
+      clearTimeout(fallback);
+
+      expect(summary.fetched).toBe(11);
+      expect(order).toEqual(['plain.example', 'detailed.example']);
+      // Every detailed parse came back from its wait at once, and each took a
+      // slot back before writing: the bound on files still holds.
+      expect(cache.maxWriting).toBeLessThanOrEqual(4);
+    },
+  );
 
   it('runs two sites in parallel under the site queue', async () => {
     const cache = new MemoryCache();
@@ -3755,6 +3788,72 @@ describe('asking whether anything has changed', () => {
     }
   });
 
+  it('never revalidates a parse’s request that waited behind another request’s calls', async () => {
+    // Started by the queue as one of the other request's calls ends — in that
+    // call's context, were p-queue not to run each task in its own `add`'s.
+    const source = await server((request, response) => {
+      const answer = (): void => {
+        response.writeHead(200, { etag: 'W/"v1"', 'content-type': 'application/json' });
+        response.end('{}');
+      };
+
+      if (request.url!.startsWith('/guide/two')) {
+        setTimeout(answer, 150);
+      } else {
+        answer();
+      }
+    });
+
+    try {
+      const cache = cacheWithEntry();
+
+      cache.seed(
+        { site: 'example.com', channelId: 'two.example', day: TODAY },
+        { grabbedAt: NOW.toISOString(), programmeCount: 1 },
+        [programme(`${TODAY}T20:00:00.000Z`, 'two.example')],
+      );
+      cache.seedState('example.com', 'validators', [
+        [`${source.url}detail`, { etag: 'W/"d1"', seenAt: NOW.toISOString(), lastDay: TODAY }],
+      ]);
+
+      await grab(
+        [
+          conditional(source.url, {
+            channels: [channel('one'), channel('two')].map((one) => ({
+              ...one,
+              xmltvId: `${one.xmltvId}.example`,
+            })),
+            concurrency: 2,
+            async request({ channel: asked, http }) {
+              return asked.xmltvId === 'one.example'
+                ? http.get('guide/one').json()
+                : Promise.all([http.get('guide/two/a').json(), http.get('guide/two/b').json()]);
+            },
+            async parseDay({ channel: parsed, http, paced, day }) {
+              if (parsed.xmltvId === 'one.example') {
+                await paced(({ signal }) =>
+                  http.get('detail', { ...(signal ? { signal } : {}) }).json(),
+                );
+              }
+
+              return [programme(`${day}T06:00:00.000Z`, parsed.xmltvId)];
+            },
+          }),
+        ],
+        { cache, now: NOW },
+      );
+
+      const order = source.asked.map((request) => request.url);
+      const detail = source.asked.find((request) => request.url === '/detail');
+
+      // Asked once both of the other request's calls were under way.
+      expect(order.indexOf('/detail')).toBeGreaterThan(order.indexOf('/guide/two/b'));
+      expect(detail!.headers['if-none-match']).toBeUndefined();
+    } finally {
+      await source.close();
+    }
+  });
+
   it('lets one request opt out while the site is asking on the rest', async () => {
     const source = await server((request, response) => {
       response.writeHead(200, {
@@ -4741,11 +4840,13 @@ describe('a request that asks for one of its own', () => {
   it('sends it through the site’s queue, waiting on nothing that waits on it', async () => {
     const report = collect();
 
-    // At the default concurrency of 1: the request's slot is the only one.
+    // At the default concurrency of 1: a call of its own, then one it asks for.
     const summary = await grab(
       [
         makeConfig({
-          async request({ paced }) {
+          async request({ http, paced }) {
+            await http.get(`${ANSWERING}listing`).json();
+
             return paced(async () => ({ canned: true }), { label: 'channel' });
           },
         }),
@@ -4827,33 +4928,32 @@ describe('a request that asks for one of its own', () => {
     let most = 0;
     /** What each request asked for, which outlives a request that fails part way. */
     const asked: Promise<unknown>[] = [];
-    /** Something under way in the queue: a request's own fetch, or one it asked for. */
-    const counting = async (work: () => Promise<void>): Promise<void> => {
-      most = Math.max(most, ++out);
-
-      try {
-        await work();
-      } finally {
-        out--;
-      }
-    };
 
     await grab(
       [
         makeConfig({
           days: 2,
-          async request({ paced }) {
-            await counting(() => moment());
-            // The first refused at once: the request fails with the rest out.
-            const these = [0, 1, 2, 3].map((index) =>
-              paced(() =>
-                counting(async () => {
-                  if (index === 0) {
-                    throw new Error('404');
-                  }
+          // A source answering after 20ms — a 404 for what is missing —
+          // counting how many calls it has at once.
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              most = Math.max(most, ++out);
+              await moment(20);
+              out--;
 
-                  await moment(20);
-                }),
+              return new Response('{}', {
+                status: (input as Request).url.includes('missing') ? 404 : 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            },
+          },
+          async request({ http, paced }) {
+            await http.get(`${ANSWERING}listing`).json();
+            // The first refused: the request fails with the rest out.
+            const these = [0, 1, 2, 3].map((index) =>
+              paced(({ signal }) =>
+                http.get(`${ANSWERING}${index === 0 ? 'missing' : 'detail'}`, { signal }).json(),
               ),
             );
 
@@ -4928,7 +5028,8 @@ describe('a request that asks for one of its own', () => {
 
     const { msBy } = report.of('site:done')[0]!;
 
-    expect(msBy.rateLimit).toBeGreaterThanOrEqual(200);
+    // Its own spaced two windows apart from the first, by the rateLimit.
+    expect(msBy.rateLimit).toBeGreaterThanOrEqual(150);
     expect(msBy.source).toBeLessThan(100);
   });
 
@@ -4954,7 +5055,7 @@ describe('a request that asks for one of its own', () => {
     return { ...source, most: () => most };
   }
 
-  it('takes its slot back as the wait ends, its next fetch paced — at one more start of the rate', async () => {
+  it('paces each call it makes, before a wait and after, one start of the rate each', async () => {
     const began = Date.now();
     const at: Record<string, number> = {};
     const source = await server((request, response) => {
@@ -4979,10 +5080,9 @@ describe('a request that asks for one of its own', () => {
         { cache: new MemoryCache(), now: NOW },
       );
 
-      // Its own slot at once, its detail the next window, and the slot back
-      // for its listing the window after: a fetch after a wait is paced.
-      expect(at['/detail']).toBeGreaterThanOrEqual(150);
-      expect(at['/listing']).toBeGreaterThanOrEqual(350);
+      // Its detail at once, and its listing the window after.
+      expect(at['/detail']).toBeLessThan(100);
+      expect(at['/listing']).toBeGreaterThanOrEqual(150);
     } finally {
       await source.close();
     }
@@ -5043,14 +5143,15 @@ describe('a request that asks for one of its own', () => {
 
       const { requestsBy } = report.of('site:done')[0]!;
 
-      expect(requestsBy.request!.failed).toEqual({});
+      // It made no call of its own: what failed was its detail.
+      expect(requestsBy.request).toBeUndefined();
       expect(requestsBy.detail!.failed).toEqual({ 404: 1 });
     } finally {
       await source.close();
     }
   });
 
-  it('counts each request that throws what another’s own failed with, as it failed each', async () => {
+  it('counts a call that failed once, however many requests throw what it failed with', async () => {
     const report = collect();
     let token: Promise<string> | undefined;
 
@@ -5074,29 +5175,29 @@ describe('a request that asks for one of its own', () => {
     const { requestsBy } = report.of('site:done')[0]!;
 
     expect(requestsBy.paced!.failed).toEqual({ error: 1 });
-    expect(requestsBy.request!.failed).toEqual({ error: 2 });
+    expect(requestsBy.request).toBeUndefined();
+    expect(report.of('request:failed')).toHaveLength(3);
   });
 
-  it('counts each request a cached failure of its own fails, as it failed each', async () => {
+  it('counts only what is asked of the source: a request that throws, asking nothing, counts none', async () => {
     const report = collect();
-    const refused = new Error('the token was refused');
 
     await grab(
       [
         makeConfig({
-          channels: [channel('one.example'), channel('two.example'), channel('three.example')],
           async request() {
-            throw refused;
+            throw new Error('nothing to ask with');
           },
         }),
       ],
       { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
     );
 
-    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({ error: 3 });
+    expect(report.of('site:done')[0]!.requestsBy).toEqual({});
+    expect(report.of('request:failed')).toHaveLength(1);
   });
 
-  it('says when it was answered, its own waits included, and how long it held its slot', async () => {
+  it('says when it was answered, the waits of what it asked for included', async () => {
     const report = collect();
 
     await grab(
@@ -5115,9 +5216,8 @@ describe('a request that asks for one of its own', () => {
       { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
     );
 
-    // Answered after its own, each a window apart; its slot held for none of that.
-    expect(report.of('request:done')[0]!.ms).toBeGreaterThanOrEqual(250);
-    expect(report.of('site:done')[0]!.requestsBy.request!.requestMs).toBeLessThan(100);
+    // Answered after its own, each a window apart.
+    expect(report.of('request:done')[0]!.ms).toBeGreaterThanOrEqual(150);
   });
 
   it('waits on another request’s ask of remember, rather than asking again', async () => {
@@ -5146,6 +5246,1152 @@ describe('a request that asks for one of its own', () => {
 
     expect(summary.fetched).toBe(2);
     expect(asked).toBe(1);
+  });
+});
+
+describe('every call through a site’s client', () => {
+  const moment = (ms = 5): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const json = { 'content-type': 'application/json' };
+
+  it('paces a parse’s own call, as one of its paced, ahead of the planned requests', async () => {
+    const report = collect();
+    const order: string[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          days: 2,
+          concurrency: 2,
+          rateLimit: { requests: 1, perMs: 50 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              order.push(new URL((input as Request).url).pathname);
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async request({ http, day }) {
+            return http.get(`${ANSWERING}epg/${day}`).json();
+          },
+          async parseDay({ http, day }) {
+            await http.get(`${ANSWERING}detail/${day}`).json();
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    const { requestsBy } = report.of('site:done')[0]!;
+
+    expect(requestsBy.request!.requests).toBe(2);
+    expect(requestsBy.paced!.requests).toBe(2);
+    // The first day's detail ahead of the second day's listing, one a window.
+    expect(order.indexOf(`/detail/${TODAY}`)).toBeLessThan(order.indexOf(`/epg/${TOMORROW}`));
+  });
+
+  it('names a call by ky’s context.label, as a paced one is named', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          async parseDay({ http, day }) {
+            await http.get(`${ANSWERING}detail`, { context: { label: 'detail' } }).json();
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(Object.keys(report.of('site:done')[0]!.requestsBy)).toEqual(['request', 'detail']);
+  });
+
+  it('keeps a call’s label and its retries apart, whatever Request a hook hands ky', async () => {
+    const report = collect();
+    const failedOnce = new Set<string>();
+    // A token refreshed as a call is retried, the way ky's own docs do it.
+    const copying = {
+      hooks: {
+        beforeRequest: [({ request }: { request: Request }) => new Request(request)],
+        beforeRetry: [({ request }: { request: Request }) => new Request(request)],
+      },
+    };
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: { limit: 1, delay: () => 0 },
+            fetch: async (input) => {
+              const { pathname } = new URL((input as Request).url);
+
+              if (pathname !== '/epg' && !failedOnce.has(pathname)) {
+                failedOnce.add(pathname);
+
+                return new Response('{}', { status: 500 });
+              }
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async parseDay({ http, day }) {
+            await http
+              .get(`${ANSWERING}detail`, { ...copying, context: { label: 'detail' } })
+              .json();
+            await http.extend({ context: { label: 'episodes' } }).get(`${ANSWERING}episodes`);
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    const { requestsBy } = report.of('site:done')[0]!;
+
+    expect(failedOnce.size).toBe(2);
+    expect(Object.keys(requestsBy)).toEqual(['request', 'detail', 'episodes']);
+    expect(requestsBy.detail!.requests).toBe(1);
+    expect(requestsBy.episodes!.requests).toBe(1);
+  });
+
+  it('counts nothing of a call its own hook gave up before it was sent', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          async parseDay({ http, day }) {
+            await http
+              .get(`${ANSWERING}detail`, {
+                context: { label: 'detail' },
+                hooks: {
+                  beforeRequest: [
+                    () => {
+                      throw new Error('no token to sign it with');
+                    },
+                  ],
+                },
+              })
+              .json()
+              .catch(() => undefined);
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(Object.keys(report.of('site:done')[0]!.requestsBy)).toEqual(['request']);
+  });
+
+  it('fails a call whose label is no label, and says so once', async () => {
+    const report = collect();
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          async parseDay({ http, day }) {
+            for (const id of ['1', '2']) {
+              await http
+                .get(`${ANSWERING}detail/${id}`, { context: { label: '404' } })
+                .json()
+                .catch((error: unknown) => caught.push(error));
+            }
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(caught).toHaveLength(2);
+    expect(caught[0]).toBeInstanceOf(TypeError);
+    expect(report.of('site:warning')).toHaveLength(1);
+    // Nothing sent with it, so nothing counted under it.
+    expect(Object.keys(report.of('site:done')[0]!.requestsBy)).toEqual(['request']);
+  });
+
+  it('counts a call once, its retries each spending the rate as the source sees them', async () => {
+    const report = collect();
+    let attempts = 0;
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: { limit: 1, delay: () => 0 },
+            fetch: async () =>
+              new Response('{}', { status: attempts++ === 0 ? 500 : 200, headers: json }),
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(attempts).toBe(2);
+    expect(report.of('site:done')[0]!.requestsBy.request).toMatchObject({
+      requests: 1,
+      failed: {},
+    });
+  });
+
+  it('times a call out from its turn, never from its wait for one', async () => {
+    const summary = await grab(
+      [
+        makeConfig({
+          // A timeout shorter than the wait the rateLimit makes the second.
+          rateLimit: { requests: 1, perMs: 200 },
+          ky: { ...answering(), timeout: 100 },
+          async request({ http }) {
+            return Promise.all([
+              http.get(`${ANSWERING}first`).json(),
+              http.get(`${ANSWERING}second`).json(),
+            ]);
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(summary).toMatchObject({ fetched: 1, failed: 0 });
+  });
+
+  it('times a call out by its own timeout, from its turn, and not at all by false', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          // The site's is shorter than either call takes.
+          rateLimit: { requests: 1, perMs: 200 },
+          ky: {
+            ...answering(),
+            timeout: 50,
+            // Answering after a while, or not at all once its signal aborts.
+            fetch: (input, init) =>
+              new Promise((resolve, reject) => {
+                const signal = init?.signal ?? (input as Request).signal;
+                const answer = setTimeout(
+                  () => resolve(new Response('{}', { headers: json })),
+                  (input as Request).url.includes('slow') ? 120 : 0,
+                );
+
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(answer);
+                    reject(signal.reason);
+                  },
+                  { once: true },
+                );
+              }),
+          },
+          async request({ http }) {
+            return Promise.all([
+              http.get(`${ANSWERING}slow/1`, { timeout: false }).json(),
+              // Its wait for the rateLimit window longer than its own timeout.
+              http.get(`${ANSWERING}slow/2`, { timeout: 150 }).json(),
+            ]);
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('site:done')[0]!).toMatchObject({ fetched: 1, failed: 0 });
+  });
+
+  it('gives a body read up once it has waited out the timeout on the source, however it is read', async () => {
+    const report = collect();
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            ...answering(),
+            timeout: 50,
+            // Headers at once. A body that trickles in, a part every 20ms for
+            // well past the timeout, or one that stalls past it — and either
+            // cut off should the call's signal abort, as a real one is.
+            fetch: async (input, init) => {
+              const signal = init?.signal ?? (input as Request).signal;
+              const stalls = (input as Request).url.includes('stall');
+              const body = new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  signal.addEventListener('abort', () => controller.error(signal.reason), {
+                    once: true,
+                  });
+
+                  for (const part of ['{', '"a":', '1', '}']) {
+                    await moment(stalls ? 120 : 20);
+
+                    if (signal.aborted) {
+                      return;
+                    }
+
+                    controller.enqueue(new TextEncoder().encode(part));
+                  }
+
+                  controller.close();
+                },
+              });
+
+              return new Response(body, { headers: json });
+            },
+          },
+          async request({ http }) {
+            // Read well after its answer came: nothing waits until it is read.
+            const answered = await http.get(`${ANSWERING}trickle/late`);
+
+            await moment(80);
+            await answered.json();
+
+            // Arriving for longer than the timeout, but never waited on for it.
+            await http.get(`${ANSWERING}trickle/json`).json();
+
+            const streamed = await http.get(`${ANSWERING}trickle/stream`);
+
+            for await (const _chunk of streamed.body!) {
+              // Read to the end.
+            }
+
+            // Stalled: through ky's `.json()`, the site's own, and a body ky
+            // wraps for a `maxResponseSize`.
+            // Each caught as it is asked for: they fail in no set order.
+            await Promise.all(
+              [
+                http.get(`${ANSWERING}stall/ky`).json(),
+                http.get(`${ANSWERING}stall/own`).then((response) => response.json()),
+                http.get(`${ANSWERING}stall/sized`, { maxResponseSize: 1_000 }).json(),
+              ].map((one) => one.catch((error: unknown) => caught.push(error))),
+            );
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(caught).toEqual(Array(3).fill(expect.objectContaining({ name: 'TimeoutError' })));
+    expect(report.of('site:done')[0]!.requestsBy.request).toMatchObject({
+      requests: 6,
+      failed: { timeout: 3 },
+    });
+  });
+
+  it('times a call out all the same once its turn has come, and does not retry it', async () => {
+    const report = collect();
+    let attempts = 0;
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            timeout: 50,
+            retry: { limit: 2, delay: () => 0 },
+            fetch: (input, init) => {
+              attempts++;
+
+              // Answering nothing until the call is given up — by the signal
+              // `fetch` is handed, as a real one reads it over the request's.
+              return new Promise((_resolve, reject) => {
+                const signal = init?.signal ?? (input as Request).signal;
+
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+              });
+            },
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(attempts).toBe(1);
+    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({ timeout: 1 });
+  });
+
+  it('times a call out inside a paced task as well', async () => {
+    const report = collect();
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            ...answering(),
+            timeout: 50,
+            // The detail answers nothing until the call is given up.
+            fetch: (input, init) =>
+              (input as Request).url.includes('detail')
+                ? new Promise((_resolve, reject) => {
+                    const signal = init?.signal ?? (input as Request).signal;
+
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                  })
+                : answering().fetch!(input, init),
+          },
+          async parseDay({ http, paced, day }) {
+            await paced(({ signal }) => http.get(`${ANSWERING}detail`, { signal }).json(), {
+              label: 'detail',
+            }).catch((error: unknown) => caught.push(error));
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(caught).toEqual([expect.objectContaining({ name: 'TimeoutError' })]);
+    expect(report.of('site:done')[0]!.requestsBy.detail!.failed).toEqual({ timeout: 1 });
+  });
+
+  it('finishes a request under way before another request is begun', async () => {
+    const sent: string[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          channels: [channel('one'), channel('two')],
+          concurrency: 2,
+          // The rate, not the slots, is what both requests wait on.
+          rateLimit: { requests: 1, perMs: 30 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              sent.push(new URL((input as Request).url).pathname);
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async request({ channel: asked, http }) {
+            await http.get(`${ANSWERING}${asked.xmltvId}/1`).json();
+
+            return http.get(`${ANSWERING}${asked.xmltvId}/2`).json();
+          },
+          parseDay: ({ channel: parsed, day }) => [
+            programme(`${day}T06:00:00.000Z`, parsed.xmltvId),
+          ],
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(sent).toEqual(['/one/1', '/one/2', '/two/1', '/two/2']);
+  });
+
+  it('asks what others may wait on ahead of the planned requests, whoever asked it', async () => {
+    const sent: string[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          channels: [channel('one'), channel('two'), channel('three')],
+          concurrency: 3,
+          rateLimit: { requests: 1, perMs: 30 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              sent.push(new URL((input as Request).url).pathname);
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async request({ channel: asked, http, remember }) {
+            if (asked.xmltvId !== 'one') {
+              return http.get(`${ANSWERING}${asked.xmltvId}`).json();
+            }
+
+            // Asked once the others' requests are waiting on the rate.
+            await moment(5);
+
+            return remember('token', { until: NOW.getTime() + 86_400_000 }, () =>
+              http.get(`${ANSWERING}token`).json(),
+            );
+          },
+          parseDay: ({ channel: parsed, day }) => [
+            programme(`${day}T06:00:00.000Z`, parsed.xmltvId),
+          ],
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(sent).toEqual(['/two', '/token', '/three']);
+  });
+
+  it('keeps the first place for calls a request asks for together', async () => {
+    const sent: string[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          channels: [channel('zero'), channel('one')],
+          concurrency: 2,
+          rateLimit: { requests: 1, perMs: 30 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              sent.push(new URL((input as Request).url).pathname);
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async request({ channel: asked, http }) {
+            if (asked.xmltvId === 'zero') {
+              return http.get(`${ANSWERING}zero`).json();
+            }
+
+            // All three wait behind zero's turn, none ahead of another.
+            return Promise.all(
+              ['a', 'b', 'c'].map((id) => http.get(`${ANSWERING}one/${id}`).json()),
+            );
+          },
+          parseDay: ({ channel: parsed, day }) => [
+            programme(`${day}T06:00:00.000Z`, parsed.xmltvId),
+          ],
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(sent).toEqual(['/zero', '/one/a', '/one/b', '/one/c']);
+  });
+
+  it('leaves a call with a fetch of its own to ky, timeout and all', async () => {
+    const report = collect();
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: { ...answering(), timeout: 50 },
+          async request({ http }) {
+            await http
+              .get(`${ANSWERING}own`, {
+                context: { label: 'own' },
+                // Answering nothing until the call is given up.
+                fetch: (input, init) =>
+                  new Promise((_resolve, reject) => {
+                    const signal = init?.signal ?? (input as Request).signal;
+
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                  }),
+              })
+              .json()
+              .catch((error: unknown) => caught.push(error));
+
+            return http.get(`${ANSWERING}epg`).json();
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(caught).toEqual([expect.objectContaining({ name: 'TimeoutError' })]);
+    // Sent by its own fetch, it is the site's own business: nothing counted.
+    expect(report.of('site:done')[0]!.requestsBy).toEqual({
+      request: expect.objectContaining({ requests: 1, failed: {} }),
+    });
+  });
+
+  it('hands a hook a clone that says where the answer came from', async () => {
+    const seen: { url: string; redirected: boolean }[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            ...answering(),
+            fetch: async (input) => {
+              const response = new Response('{}', { headers: json });
+
+              // As a real fetch says it, which no constructor can.
+              return Object.defineProperties(response, {
+                url: { value: (input as Request).url },
+                redirected: { value: true },
+              });
+            },
+            hooks: {
+              afterResponse: [
+                ({ response }) => {
+                  seen.push({ url: response.url, redirected: response.redirected });
+                },
+              ],
+            },
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(seen).toEqual([{ url: `${ANSWERING}epg`, redirected: true }]);
+  });
+
+  it('never gives a turn to a call given up while it waited for one', async () => {
+    const report = collect();
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          rateLimit: { requests: 1, perMs: 200 },
+          async request({ http }) {
+            const first = await http.get(`${ANSWERING}epg`).json();
+
+            // Given up long before the window it waits for opens.
+            await http
+              .get(`${ANSWERING}late`, { totalTimeout: 30 })
+              .json()
+              .catch((error: unknown) => caught.push(error));
+            // Asked after it, so its turn comes first, before the site is done.
+            await http.get(`${ANSWERING}after`).json();
+
+            return first;
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(caught).toHaveLength(1);
+    // Nor any failure counted for it: it asked the source nothing.
+    expect(report.of('site:done')[0]!.requestsBy.request).toMatchObject({ requests: 2 });
+    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({});
+  });
+
+  it('times out a call made with a request ky uses as it is, not a Request of its own', async () => {
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: 0,
+            timeout: 50,
+            // Answering nothing until the call is given up.
+            fetch: (_input, init) =>
+              new Promise((_resolve, reject) => {
+                const signal = init!.signal!;
+
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+              }),
+          },
+          async request({ http }) {
+            await http
+              .get(`${ANSWERING}like`, {
+                // As a copy of undici of a hook's own would hand it over.
+                hooks: {
+                  beforeRequest: [
+                    ({ request }) =>
+                      ({
+                        [Symbol.toStringTag]: 'Request',
+                        url: request.url,
+                        method: request.method,
+                        headers: request.headers,
+                        signal: request.signal,
+                        body: null,
+                      }) as unknown as Request,
+                  ],
+                },
+              })
+              .json()
+              .catch((error: unknown) => caught.push(error));
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(caught).toEqual([expect.objectContaining({ name: 'TimeoutError' })]);
+  });
+
+  it('hears a 429 a call with a fetch of its own was answered with', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          backoff: { fallbackMs: 20, maxMs: 20 },
+          async request({ http }) {
+            await http
+              .get(`${ANSWERING}own`, {
+                fetch: async () => new Response('', { status: 429 }),
+                retry: 0,
+              })
+              .catch(() => undefined);
+
+            return http.get(`${ANSWERING}epg`).json();
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('pacing:held')).toHaveLength(1);
+  });
+
+  it('refuses a call’s label that is no label inside a paced task too', async () => {
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          async parseDay({ http, paced, day }) {
+            await paced(() =>
+              http.get(`${ANSWERING}detail`, { context: { label: '404' } }).json(),
+            ).catch((error: unknown) => caught.push(error));
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(caught).toEqual([expect.any(TypeError)]);
+  });
+
+  it('counts a call answered with an error once, its body stalled or not', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          backoff: false,
+          ky: {
+            retry: 0,
+            timeout: 50,
+            // A 503 whose body never comes: ky reads it for its HTTPError.
+            fetch: async () => new Response(new ReadableStream({ start() {} }), { status: 503 }),
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('site:done')[0]!.requestsBy.request).toMatchObject({ requests: 1 });
+    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({ '503': 1 });
+  });
+
+  it('counts what failed a call whose hooks were replaced, attempt by attempt', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: 0,
+            fetch: async () => {
+              throw new TypeError('fetch failed');
+            },
+          },
+          async request({ http }) {
+            return http.get(`${ANSWERING}epg`, { hooks: replaceOption({}) }).json();
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('site:done')[0]!.requestsBy.request).toMatchObject({
+      requests: 1,
+      failed: { network: 1 },
+    });
+  });
+
+  it('asks a site’s throwHttpErrors of an answer once, as ky does', async () => {
+    const asked: number[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: { retry: 0, fetch: async () => new Response('', { status: 404 }) },
+          async parseDay({ http, day }) {
+            await http
+              .get(`${ANSWERING}detail`, {
+                throwHttpErrors: (status) => {
+                  asked.push(status);
+
+                  return true;
+                },
+              })
+              .catch(() => undefined);
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+          async request() {
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(asked).toEqual([404]);
+  });
+
+  it('writes on the slot it took back, a call ky ended without a word or not', async () => {
+    class CountingCache extends MemoryCache {
+      writing = 0;
+      maxWriting = 0;
+
+      override async write(key: ChannelDayKey, programmes: XmltvProgramme[]): Promise<void> {
+        this.writing++;
+        this.maxWriting = Math.max(this.maxWriting, this.writing);
+        await moment(20);
+        this.writing--;
+
+        return super.write(key, programmes);
+      }
+    }
+
+    const cache = new CountingCache();
+
+    await grab(
+      [
+        makeBatchConfig({
+          channels: [channel('one'), channel('two')],
+          ky: {
+            retry: 0,
+            fetch: async (input) =>
+              (input as Request).url.includes('detail')
+                ? new Response('', { status: 404 })
+                : new Response('{}', { headers: json }),
+            // A 404 handed on as an answer of the site's own: ky ends the
+            // call there, and no hook of the session's hears of it.
+            hooks: {
+              afterResponse: [
+                ({ response }) =>
+                  response.status === 404 ? new Response('{}', { headers: json }) : undefined,
+              ],
+            },
+          },
+          async parseDay({ channel: parsed, http, day }) {
+            await http.get(`${ANSWERING}detail`).json();
+
+            return [programme(`${day}T06:00:00.000Z`, parsed.siteId)];
+          },
+        }),
+      ],
+      { cache, now: NOW, localConcurrency: 1 },
+    );
+
+    expect(cache.maxWriting).toBe(1);
+  });
+
+  it('lets a parse’s slot go for the whole of its call, ky’s wait before a retry included', async () => {
+    const at: Record<string, number> = {};
+    let detailAsked = 0;
+
+    await grab(
+      [
+        makeConfig({
+          site: 'retrying.example',
+          // A 503 retried by ky alone, with no hold of the site's to wait out.
+          backoff: false,
+          ky: {
+            retry: { limit: 1, delay: () => 300 },
+            fetch: async (input) => {
+              if ((input as Request).url.includes('detail') && detailAsked++ === 1) {
+                at.retried = Date.now();
+              }
+
+              return (input as Request).url.includes('detail') && detailAsked === 1
+                ? new Response('', { status: 503 })
+                : new Response('{}', { headers: json });
+            },
+          },
+          async parseDay({ http, day }) {
+            await http.get(`${ANSWERING}detail`).json();
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+        makeConfig({
+          site: 'waiting.example',
+          async request() {
+            // Answered once the other's detail call has failed its first go.
+            await moment(100);
+
+            return {};
+          },
+          parseDay({ day }) {
+            at.parsed = Date.now();
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, localConcurrency: 1 },
+    );
+
+    // Parsed in the other's wait for its retry, not after it.
+    expect(at.parsed).toBeLessThan(at.retried!);
+  });
+
+  it('times out a call whose fetch never hears its signal', async () => {
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          // Leaves `init` aside, signal and all, and never answers.
+          ky: { retry: 0, timeout: 50, fetch: () => new Promise<Response>(() => undefined) },
+          async request({ http }) {
+            await http
+              .get(`${ANSWERING}deaf`)
+              .json()
+              .catch((error: unknown) => caught.push(error));
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(caught).toEqual([expect.objectContaining({ name: 'TimeoutError' })]);
+  });
+
+  it('keeps a reason phrase no new Response could be made with', async () => {
+    let statusText: string | undefined;
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            ...answering(),
+            // As undici decodes one a source sent in UTF-8.
+            fetch: async () =>
+              Object.defineProperty(new Response('{}', { headers: json }), 'statusText', {
+                value: 'ОК',
+              }),
+          },
+          async request({ http }) {
+            const response = await http.get(`${ANSWERING}epg`);
+
+            statusText = response.statusText;
+
+            return response.json();
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(statusText).toBe('ОК');
+  });
+
+  it('counts a stalled body once, whatever the site’s own beforeError makes of it', async () => {
+    const report = collect();
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: 0,
+            timeout: 50,
+            // Headers at once, and a body that never comes.
+            fetch: async () => new Response(new ReadableStream({ start() {} }), { headers: json }),
+            hooks: {
+              beforeError: [({ error }) => new Error('the site’s own', { cause: error })],
+            },
+          },
+          async request({ http }) {
+            return http
+              .get(`${ANSWERING}epg`)
+              .json()
+              .catch(() => ({}));
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(report.of('site:done')[0]!.requestsBy.request!.failed).toEqual({ timeout: 1 });
+  });
+
+  it('leaves a timeout ky refuses for ky to refuse', async () => {
+    const caught: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: answering(),
+          async request({ http }) {
+            await http
+              .get(`${ANSWERING}epg`, { timeout: null as unknown as number })
+              .json()
+              .catch((error: unknown) => caught.push(error));
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(caught).toEqual([expect.any(TypeError)]);
+  });
+
+  it('holds the site on a 429 before the next call can take the slot', async () => {
+    const sent: { path: string; at: number }[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          backoff: { fallbackMs: 100, maxMs: 100 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              const { pathname } = new URL((input as Request).url);
+
+              sent.push({ path: pathname, at: Date.now() });
+
+              return pathname === '/first'
+                ? new Response('', { status: 429 })
+                : new Response('{}', { headers: json });
+            },
+          },
+          async request({ http }) {
+            // Both asked at once: the second waits on the first's slot.
+            const [, second] = await Promise.all([
+              http
+                .get(`${ANSWERING}first`)
+                .json()
+                .catch(() => undefined),
+              http.get(`${ANSWERING}second`).json(),
+            ]);
+
+            return second;
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(sent.map((one) => one.path)).toEqual(['/first', '/second']);
+    // Not on the first's heels: after the hold it earned.
+    expect(sent[1]!.at - sent[0]!.at).toBeGreaterThanOrEqual(90);
+  });
+
+  it('never waits inside a paced task on an ask whose calls need its slot', async () => {
+    const until = NOW.getTime() + 86_400_000;
+    const token = (http: KyInstance): Promise<unknown> => http.get(`${ANSWERING}token`).json();
+    let stuck: NodeJS.Timeout | undefined;
+
+    const run = grab(
+      [
+        // One response for both channels, so both parse at once.
+        makeBatchConfig({
+          channels: [channel('one'), channel('two')],
+          ky: answering(),
+          async parseDay({ channel: parsed, http, paced, remember, day }) {
+            if (parsed.xmltvId === 'one') {
+              // Asked once two's turn is under way: its call waits for it.
+              await moment(10);
+              await remember('token', { until }, () => token(http));
+            } else {
+              await paced(async ({ signal }) => {
+                await moment(40);
+                await remember('token', { until }, () => token(http));
+
+                return http.get(`${ANSWERING}detail`, { signal }).json();
+              });
+            }
+
+            return [programme(`${day}T06:00:00.000Z`, parsed.xmltvId)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+    // Waiting on the other's ask from inside the turn would wait for ever.
+    const summary = await Promise.race([
+      run,
+      new Promise<'stuck'>((resolve) => {
+        stuck = setTimeout(() => resolve('stuck'), 2000);
+      }),
+    ]);
+
+    clearTimeout(stuck);
+    expect(summary).toMatchObject({ fetched: 2, failed: 0 });
+  });
+
+  it('lets go of a request a cancel beat to its first await, unheard', async () => {
+    const controller = new AbortController();
+    const unheard: unknown[] = [];
+    const listen = (reason: unknown): void => {
+      unheard.push(reason);
+    };
+
+    process.on('unhandledRejection', listen);
+
+    try {
+      await grab(
+        [
+          makeConfig({
+            async request({ http }) {
+              // Cancelled before the request has awaited anything: its call,
+              // dropped from the queue, rejects with nobody waiting on it.
+              controller.abort();
+
+              return http.get(`${ANSWERING}epg`).json();
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW, signal: controller.signal },
+      ).catch(() => undefined);
+
+      await moment(20);
+    } finally {
+      process.off('unhandledRejection', listen);
+    }
+
+    expect(unheard).toEqual([]);
+  });
+
+  it('runs a paced task’s calls under the slot it holds, counted as one', async () => {
+    const report = collect();
+
+    // At concurrency 1: the task's calls would otherwise wait on its own slot.
+    const summary = await grab(
+      [
+        makeConfig({
+          async parseDay({ http, paced, day }) {
+            await paced(
+              async ({ signal }) => {
+                await http.get(`${ANSWERING}page/1`, { signal }).json();
+                await moment();
+
+                return http.get(`${ANSWERING}page/2`, { signal }).json();
+              },
+              { label: 'pages' },
+            );
+
+            return [programme(`${day}T06:00:00.000Z`)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+    );
+
+    expect(summary.fetched).toBe(1);
+    expect(report.of('site:done')[0]!.requestsBy.pages!.requests).toBe(1);
   });
 });
 
@@ -5385,16 +6631,7 @@ describe('what a run says its requests were for', () => {
   it("sums every site's for the run", async () => {
     const report = collect();
     const sites = ['a.example', 'b.example', 'c.example'].map((site) =>
-      makeConfig({
-        site,
-        async request() {
-          if (site !== 'a.example') {
-            throw status(503);
-          }
-
-          return {};
-        },
-      }),
+      makeConfig({ site, ...(site === 'a.example' ? {} : { ky: answering(503) }) }),
     );
 
     await grab(sites, { cache: new MemoryCache(), now: NOW, reporter: report.reporter });
@@ -5549,12 +6786,22 @@ describe('what a run says its requests were for', () => {
     const report = collect();
     const config = makeConfig({
       // Sent, and still going when the run is cancelled — and when the site
-      // says it is done.
-      async request() {
-        stop.abort(new Error('run cancelled'));
-        await new Promise((resolve) => setTimeout(resolve, 30));
+      // says it is done: its source answers after 30ms, cancel or no cancel.
+      ky: {
+        retry: 0,
+        fetch: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30));
 
-        return {};
+          return new Response('{}', { headers: { 'content-type': 'application/json' } });
+        },
+      },
+      async request({ http }) {
+        const answer = http.get(`${ANSWERING}epg`).json();
+
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        stop.abort(new Error('run cancelled'));
+
+        return answer;
       },
     });
 
@@ -5647,7 +6894,7 @@ describe('what a run says its requests were for', () => {
         type: 'entry:failed',
         site: 'numbered.example',
         error: expect.objectContaining({
-          message: expect.stringMatching(/a paced request's label names .*\(got a number\)$/),
+          message: expect.stringMatching(/a request's label names .*\(got a number\)$/),
         }),
       }),
     );
@@ -6031,7 +7278,7 @@ describe('what a run says its requests were for', () => {
       expect.objectContaining({
         type: 'entry:failed',
         error: expect.objectContaining({
-          message: expect.stringContaining("a paced request's label names what requests are for"),
+          message: expect.stringContaining("a request's label names what requests are for"),
         }),
       }),
     );
@@ -6182,11 +7429,17 @@ describe('what a run says its requests were for', () => {
     const stop = new AbortController();
     const cancelled = collect();
     const waiting = makeConfig({
-      request: ({ signal }) =>
-        new Promise((_resolve, reject) => {
-          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-          stop.abort(new Error('run cancelled'));
-        }),
+      // A source that answers nothing until the call is given up.
+      ky: {
+        retry: 0,
+        fetch: (input) =>
+          new Promise((_resolve, reject) => {
+            const { signal } = input as Request;
+
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            stop.abort(new Error('run cancelled'));
+          }),
+      },
     });
 
     await grab([waiting], {
@@ -6210,7 +7463,10 @@ describe('what a run says its requests were for', () => {
     await grab(
       [
         makeConfig({
-          async request() {
+          // Answered, and found by the site to say nothing new.
+          async request({ http }) {
+            await http.get(`${ANSWERING}epg`).json();
+
             throw new UnchangedError('https://example.com/epg');
           },
         }),
@@ -6283,17 +7539,24 @@ describe('what a run says its requests were for', () => {
       await grab(
         [
           makeConfig({
-            async request() {
-              stop.abort(new Error('run cancelled'));
+            async parseDay({ paced }) {
+              await paced(
+                async () => {
+                  stop.abort(new Error('run cancelled'));
 
-              throw thrown(stop.signal.reason);
+                  throw thrown(stop.signal.reason);
+                },
+                { label: 'detail' },
+              ).catch(() => {});
+
+              return [];
             },
           }),
         ],
         { cache: new MemoryCache(), now: NOW, signal: stop.signal, reporter: report.reporter },
       );
 
-      return doneOf(report.events).requestsBy.request?.failed;
+      return doneOf(report.events).requestsBy.detail?.failed;
     };
     const aborted = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
 
@@ -6318,10 +7581,14 @@ describe('where a run says a site’s time went', () => {
   it('gives it to its requests and its own work, and adds up to ms', async () => {
     const report = collect();
     const config = makeConfig({
-      async request() {
-        await sleep(60);
+      // A source that takes 60ms to answer.
+      ky: {
+        retry: 0,
+        fetch: async () => {
+          await sleep(60);
 
-        return {};
+          return new Response('{}', { headers: { 'content-type': 'application/json' } });
+        },
       },
       parseDay({ day }) {
         // Thirty milliseconds of work of its own, on this thread.

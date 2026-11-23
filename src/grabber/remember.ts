@@ -37,10 +37,13 @@ type Outcome = { value: unknown } | { error: unknown; refused?: true };
 
 /**
  * How a caller waits on an ask somebody else started without holding a slot
- * meanwhile — a parse's `localWork` slot, or a request's slot of its site's
- * queue — which the ask it is waiting on may need before it can finish.
+ * meanwhile — a parse's `localWork` slot, which the ask it is waiting on may
+ * need before it can finish.
  */
 export type Away = <T>(wait: () => Promise<T>) => Promise<T>;
+
+/** How a caller that holds nothing waits: as it is. */
+export const holdingNothing: Away = (wait) => wait();
 
 /**
  * Whether a value kept in the `remembered` group is still remembered at `now`
@@ -61,6 +64,8 @@ export class Memory {
   readonly #now: number;
   readonly #refresh: boolean;
   readonly #warn: Says['warn'] | undefined;
+  readonly #holding: (() => boolean) | undefined;
+  readonly #ahead: (<T>(task: () => T) => T) | undefined;
   #kept: Promise<TrackedMap<Kept>> | undefined;
   /** Asks under way, so two of one key at once are one task. */
   readonly #asking = new Map<string, Promise<Outcome>>();
@@ -86,13 +91,22 @@ export class Memory {
     handle: SiteStateHandle,
     site: string,
     now: Date,
-    options: { refresh?: boolean; warn?: Says['warn'] } = {},
+    options: {
+      refresh?: boolean;
+      warn?: Says['warn'];
+      /** Whether the caller holds a turn of the site's queue, which no `away` lets go of. */
+      holding?: () => boolean;
+      /** Run an ask's task with its calls ahead of the planned requests': others may be waiting on it. */
+      ahead?: <T>(task: () => T) => T;
+    } = {},
   ) {
     this.#handle = handle;
     this.#site = site;
     this.#now = now.getTime();
     this.#refresh = options.refresh === true;
     this.#warn = options.warn;
+    this.#holding = options.holding;
+    this.#ahead = options.ahead;
   }
 
   /**
@@ -101,7 +115,9 @@ export class Memory {
    *
    * `away` is how this caller waits on an ask another one started, holding no
    * slot meanwhile; a caller without one runs a task of its own instead of
-   * waiting — `epg try`, where nothing else is under way to wait on.
+   * waiting — `epg try`, where nothing else is under way to wait on — and so
+   * does one inside a `paced` turn, whose slot of the site's queue the other's
+   * calls may be waiting for.
    */
   async remember(
     key: string,
@@ -123,7 +139,7 @@ export class Memory {
     const asking = this.#asking.get(key);
     let outcome: Outcome;
 
-    if (asking !== undefined && away !== undefined) {
+    if (asking !== undefined && away !== undefined && this.#holding?.() !== true) {
       outcome = await away(() => asking);
     } else {
       const own = this.#ask(kept, key, until, miss, task);
@@ -237,8 +253,9 @@ export class Memory {
 
     try {
       // Outside whatever request asked first: the answer is every asker's,
-      // so it may not be asked conditionally on behalf of one of them.
-      value = await unrevalidated(task);
+      // so it may not be asked conditionally on behalf of one of them — and
+      // ahead of the planned requests, whoever asked, as it may be waited on.
+      value = await (this.#ahead ? this.#ahead(() => unrevalidated(task)) : unrevalidated(task));
     } catch (error) {
       // An answer that says "none" — a 404 for a programme with no details —
       // is as much worth keeping as one with something in it. Anything else

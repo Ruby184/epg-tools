@@ -359,9 +359,24 @@ describe('epg try', () => {
     );
 
     await expect(run(config, 'example.tv', 'one')).rejects.toThrow(
-      "a paced request's label names what requests are for, as a word — letters and digits, " +
+      "a request's label names what requests are for, as a word — letters and digits, " +
         'a letter among them, joined by . _ / or - (got an empty string)',
     );
+  });
+
+  it('refuses a call’s own label a run would refuse', async () => {
+    const config = configWith(
+      defineSiteConfig({
+        site: 'example.tv',
+        channels: [{ xmltvId: 'one', siteId: '1' }],
+        ky: { retry: 0, fetch: async () => new Response('{}') },
+        request: async ({ http }) =>
+          http.get('http://example.invalid/epg', { context: { label: 'channels' } }).json(),
+        parseDay: async () => [],
+      }),
+    );
+
+    await expect(run(config, 'example.tv', 'one')).rejects.toThrow(/channels/);
   });
 
   it('refuses a site a run would refuse, in the same words', async () => {

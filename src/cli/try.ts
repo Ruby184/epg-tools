@@ -36,7 +36,7 @@ import { kyWith, resolveChannels, siteHttp } from '../grabber/channels.js';
 import { parseContext, requestContext, streamContext } from '../grabber/context.js';
 import { planRequests } from '../grabber/planner.js';
 import { LABELS } from '../grabber/labels.js';
-import { pacedLabels, resolveSite } from '../grabber/site.js';
+import { callLabel, pacedLabels, resolveSite } from '../grabber/site.js';
 import { Memory } from '../grabber/remember.js';
 import { SiteStateHandle } from '../grabber/state.js';
 import type {
@@ -353,23 +353,34 @@ export async function tryChannelDay(
   // The day a run would ask for first, on the site's own calendar.
   const day = options.day ?? resolved.window[0]!;
 
+  const lines: string[] = [];
+  const says = {
+    log: (message: string) => lines.push(`    [log]  ${message}`),
+    warn: (message: string) => lines.push(`    [warn] ${message}`),
+  };
+  const pacedLabel = pacedLabels(site.site, says.warn);
+
   const calls: Call[] = [];
   const http: KyInstance = siteHttp(
     {
       ...site,
       ky: kyWith(site.ky, (existing) => ({
         ...existing,
-        hooks: recordingHooks(existing?.hooks, calls),
+        hooks: {
+          ...recordingHooks(existing?.hooks, calls),
+          // A call's own label checked as a run's client checks it, so a
+          // label a run would refuse is refused here too.
+          init: [
+            ...(existing?.hooks?.init ?? []),
+            (callOptions) => {
+              callLabel(pacedLabel, callOptions, LABELS.paced);
+            },
+          ],
+        },
       })),
     },
     options.signal,
   );
-
-  const lines: string[] = [];
-  const says = {
-    log: (message: string) => lines.push(`    [log]  ${message}`),
-    warn: (message: string) => lines.push(`    [warn] ${message}`),
-  };
 
   // A handle over a store that keeps nothing, which is not the same as no
   // handle at all: the bag it hands out lives as long as this command, so what
@@ -402,7 +413,6 @@ export async function tryChannelDay(
     throw new GrabberError(`Nothing to ask for ${channel.xmltvId} on ${day}`);
   }
 
-  const pacedLabel = pacedLabels(site.site, says.warn);
   const deps = {
     http,
     state: await state.bag(),

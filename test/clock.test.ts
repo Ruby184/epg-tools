@@ -61,6 +61,20 @@ describe('SiteClock', () => {
     expect(clock.spent()).toEqual({ source: 5, held: 15, rateLimit: 10, working: 32, queued: 15 });
   });
 
+  it('waits no longer on a request given up as its turn came', () => {
+    const { clock, at } = clocked();
+
+    clock.turn(true);
+    clock.ask();
+    at(5);
+    clock.dropped(); // never sent: nothing of the site's waits any more
+    clock.held(true); // 5–25 held, with nothing held up
+    at(25);
+    clock.held(false);
+
+    expect(clock.spent()).toMatchObject({ held: 0, rateLimit: 0 });
+  });
+
   it('gives a hold the request out under it, as ky retrying a 429 holds one', () => {
     const { clock, at } = clocked();
 

@@ -15,14 +15,21 @@ class HTTPError extends Error {
 
 const one = [{ xmltvId: 'one', siteId: '1' }];
 
+/** A source answering at once, from no network: a site's call is made, and counted. */
+const answering = {
+  retry: 0,
+  fetch: async () => new Response('{}', { headers: { 'content-type': 'application/json' } }),
+};
+
 const sites: SiteConfig<unknown>[] = [
   {
     // A programme in +0200, a note with data a thread cannot be handed, and
     // something remembered for the next run.
     site: 'offset.example',
     channels: one,
-    async request() {
-      return {};
+    ky: answering,
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay({ day, programme, log, state }) {
       log('parsed', { day, format: () => 'a function' });
@@ -35,8 +42,9 @@ const sites: SiteConfig<unknown>[] = [
     // Its own channel list is a function; the run may have settled another.
     site: 'channels.example',
     channels: () => [{ xmltvId: 'own', siteId: 'own' }],
-    async request() {
-      return {};
+    ky: answering,
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay({ day, programme }) {
       return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
@@ -45,10 +53,17 @@ const sites: SiteConfig<unknown>[] = [
   {
     site: 'failing.example',
     channels: one,
-    async request() {
-      throw new HTTPError('Request failed with status code 503', {
-        cause: new TypeError('fetch failed'),
-      });
+    // Its one call refused by its client, with an error of the client's own.
+    ky: {
+      retry: 0,
+      fetch: async () => {
+        throw new HTTPError('Request failed with status code 503', {
+          cause: new TypeError('fetch failed'),
+        });
+      },
+    },
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay: () => [],
   },

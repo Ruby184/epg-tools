@@ -66,15 +66,29 @@ export interface SitePacing {
   /**
    * The site's request queue: its concurrency, spacing and rate limit.
    *
-   * A task of it is one request's turn at the source and no more — not the
-   * work the response is for, nor a planned request's wait on one of its own,
-   * which lets its slot go meanwhile. Anything a site does with a response
-   * holds nothing here, which is what lets a `parseDay` ask for a request of
-   * its own without waiting on the slot its own response arrived through.
+   * A task of it is one call's turn at the source and no more — not the work
+   * the response is for, nor a planned request's own code, which holds nothing
+   * here. That is what lets a request or a `parseDay` make calls of its own
+   * without waiting on a slot it is sitting in.
    */
   queue: PQueue;
   /** Its HTTP client, which reports a slow-down to the queue. */
-  http: KyInstance;
+  readonly http: KyInstance;
+  /**
+   * The same client without that report, for a caller that makes it itself
+   * with {@link heard} — the site's session, which has to before the slot an
+   * answer arrived through is let go of, where ky's `afterResponse` would come
+   * a good few turns of the event loop later. One or the other: a response
+   * told of twice would hold the site twice over.
+   */
+  client: KyInstance;
+  /**
+   * Tell the queue what the source answered, and hand the answer back: a
+   * slow-down holds it, a clean answer counts toward recovering. Told while
+   * the answer still holds its slot, so a `429` holds the site before the next
+   * call can take it.
+   */
+  heard(response: Response): Response;
   /**
    * Let go of the site: a hold still pending keeps the process alive no longer
    * — a run that has finished must not be kept alive by a timer counting down
@@ -190,68 +204,43 @@ export function sitePacing(
 
   const client = siteHttp(config, options.signal);
 
-  // A site with `backoff: false` gets the plain client. Not merely to save the
-  // comparison the hook would begin with: ky clones a response so that a hook
-  // may read it, and a clone left unread is a stream held open — a cost for
-  // nothing, on a site that has said it does not want any of this.
-  const http =
-    backoff === undefined
-      ? client
-      : client.extend({
-          hooks: {
-            afterResponse: [
-              ({ response }): void => {
-                if (backoff.statuses.includes(response.status)) {
-                  clean = 0;
+  const heard = (response: Response): Response => {
+    if (backoff === undefined) {
+      return response;
+    }
 
-                  // Concurrency the source has just told us was too much.
-                  // Nothing to give back at 1, which is the default — this is
-                  // for sites configured to run several requests at a time.
-                  //
-                  // Once per hold, not once per response: several requests in
-                  // flight together are told off together, and halving for
-                  // each of them would take a site from 8 to 1 over one
-                  // violation — then charge it ten clean responses per step to
-                  // climb back.
-                  if (backoff.adapt && queue.concurrency > 1 && !holding()) {
-                    queue.concurrency = Math.max(1, Math.floor(queue.concurrency / 2));
-                    emit({
-                      type: 'pacing:slowed',
-                      site: config.site,
-                      concurrency: queue.concurrency,
-                    });
-                  }
+    if (backoff.statuses.includes(response.status)) {
+      clean = 0;
 
-                  // What the source asked for, said beside what it is given.
-                  const asked = retryAfterMs(response.headers.get('retry-after'));
+      // Concurrency the source has just told us was too much. Nothing to give
+      // back at 1, which is the default — this is for sites configured to run
+      // several requests at a time.
+      //
+      // Once per hold, not once per response: several requests in flight
+      // together are told off together, and halving for each of them would
+      // take a site from 8 to 1 over one violation — then charge it ten clean
+      // responses per step to climb back.
+      if (backoff.adapt && queue.concurrency > 1 && !holding()) {
+        queue.concurrency = Math.max(1, Math.floor(queue.concurrency / 2));
+        emit({ type: 'pacing:slowed', site: config.site, concurrency: queue.concurrency });
+      }
 
-                  hold(
-                    Math.min(asked ?? backoff.fallbackMs, backoff.maxMs),
-                    response.status,
-                    asked,
-                  );
+      // What the source asked for, said beside what it is given.
+      const asked = retryAfterMs(response.headers.get('retry-after'));
 
-                  return;
-                }
+      hold(Math.min(asked ?? backoff.fallbackMs, backoff.maxMs), response.status, asked);
 
-                if (
-                  backoff.adapt &&
-                  response.ok &&
-                  queue.concurrency < ceiling &&
-                  ++clean >= RECOVER_AFTER
-                ) {
-                  clean = 0;
-                  queue.concurrency += 1;
-                  emit({
-                    type: 'pacing:recovered',
-                    site: config.site,
-                    concurrency: queue.concurrency,
-                  });
-                }
-              },
-            ],
-          },
-        });
+      return response;
+    }
+
+    if (backoff.adapt && response.ok && queue.concurrency < ceiling && ++clean >= RECOVER_AFTER) {
+      clean = 0;
+      queue.concurrency += 1;
+      emit({ type: 'pacing:recovered', site: config.site, concurrency: queue.concurrency });
+    }
+
+    return response;
+  };
 
   // Only ever fires for a site that is paced, and it is the one thing a
   // `rateLimit` gives no other sign of. `addEventListener` rather than `on`:
@@ -295,9 +284,31 @@ export function sitePacing(
     cancelled();
   }
 
+  /** {@link SitePacing.http}, made once asked for: a site's session reports with `heard`. */
+  let http: KyInstance | undefined;
+
   return {
     queue,
-    http,
+    // A site with `backoff: false` gets the plain client. Not merely to save
+    // the comparison the hook would begin with: ky clones a response so that
+    // a hook may read it, and a clone left unread is a stream held open — a
+    // cost for nothing, on a site that has said it does not want any of this.
+    get http() {
+      return (http ??=
+        backoff === undefined
+          ? client
+          : client.extend({
+              hooks: {
+                afterResponse: [
+                  ({ response }): void => {
+                    heard(response);
+                  },
+                ],
+              },
+            }));
+    },
+    client,
+    heard,
     // And let go of the run's signal, which may outlive the site by a while:
     // what listens to it keeps all of this — the site's config, its channels
     // among it — for as long as it does.

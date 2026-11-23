@@ -171,9 +171,9 @@ the worst stall at 41ms while the thread was busy 93% of the time. Its cost show
 as every other site slowing while it runs, not as a large `loopMaxMs`.
 
 `site:done` says what the site **cost**, beside what it fetched. `requests` is
-how many times the source was asked — every slot the site's queue gave out, a
-`ctx.paced` fetch inside a parse included, which is why it is not the same as
-counting `request:done` events. A channel list is one of them only when it was
+how many times the source was asked — every call through the site's `http`
+and every `ctx.paced` turn, a detail fetched inside a parse included, which is
+why it is not the same as counting `request:done` events. A channel list is one of them only when it was
 fetched: one written out in the config, or still fresh in the cache, asks the
 source nothing and counts as nothing. `ms` is how long the site took; `requestMs` is
 how long its requests spent waiting on the source. A site whose `ms` is close
@@ -224,35 +224,40 @@ and nothing worth the name beside a source that takes any.
 ```
 
 `requestMs` is the label's share of the site's `requestMs`, the time spent
-waiting on the source — not of `ms`, which is the site's wall clock.
+waiting on the source — not of `ms`, which is the site's wall clock. A call
+through the site's `http` is waited on until it is answered, its body read
+after; a `paced` turn for all it does.
 `waitedMs` is how long its requests sat in the site's queue before each was
 sent: for the source to stop holding them, for the site's `rateLimit`, or for
 one of its `concurrency` slots. Both are each request's own time added up, so
-four in flight together for a second each are four seconds. A request that
-asks for one of its own through `paced` lets its slot go while it waits, and
-its `requestMs` is the time it held one; taking it back is in `waitedMs`. A request's or a parse's `paced` calls go ahead of the planned
-requests, so where both wait it is the planned ones whose `waitedMs` grows — and a planned request is asked for only once the
-response before it has been parsed and written, so that wait is in `msBy`,
-not here.
+four in flight together for a second each are four seconds. A request is
+each call through the site's `http`, its retries folded in, and each `paced`
+turn, whatever it sent: a planned request that calls through neither counts
+none. A parse's or a pass's calls, and any `paced` turn, go ahead of a planned
+request's, so where both wait it is the planned ones whose `waitedMs` grows —
+and a planned request is asked for only once the response before it has been
+parsed and written, so that wait is in `msBy`, not here.
 
 A label is the site's to name: [`requestLabel`](./site-config.md#reference)
 for its own requests — a request site's planned ones, or, since a stream has
-none, the fetches of a pass that give no label — and
-[`paced(task, { label })`](./site-config.md#a-parse-that-needs-another-request)
-for the rest. A label is a word with a letter in it, in any script, or words
+none, the calls of a pass that give no label — and
+[`paced(task, { label })`](./site-config.md#a-parse-that-needs-another-request),
+or ky's `context: { label }` on a single call, for the rest. A parse's calls
+that give none are `paced`. A label is a word with a letter in it, in any script, or words
 joined by `.`, `_`, `/` or `-` — `detail`, `v2/episodes` — so it reads as one
 name on the text line, not as a status, and is never `channels`. A site with a
 `requestLabel` that is not one is refused, and asks its source for nothing but
 its channel list, where the run settles every list before it grabs: a `build`,
 whose guide still writes what the site has cached, or a grab with a selection
 or a `cover` to apply. A `paced` call with one throws where it is called, past any `.catch`
-meant for the request, and is said once as a warning of the site's, past a
-`try` around the `await` too. A label names a kind of request, not one request:
+meant for the request, and a call through `http` with one fails; either is
+said once as a warning of the site's, past a `try` around the `await` too. A label names a kind of request, not one request:
 a site whose requests come under more than 64 labels is warned once, and every
 one is still counted.
 
-Without one, a request site's planned requests are `request`, a request's or a
-parse's `paced` calls are `paced`, and a stream's fetches are `stream`. A channel list that was
+Without one, a request site's planned requests' calls are `request`, a
+parse's calls and any `paced` turn are `paced`, and a stream's calls are
+`stream`. A channel list that was
 fetched is `channels`, the calls of Schedules Direct's lineup among it, and
 Schedules Direct names the rest of its own: `md5`, `schedules` and `programs`.
 They come in the order each was first sent.
@@ -261,12 +266,15 @@ A request is counted as its turn comes, so one a cancel dropped before it is
 not, and one already under way when the cancel came is. A failure is counted
 where the request threw it, so a `404` the site goes on to catch is counted all
 the same: by its status, `timeout`, `network` where nothing answered, or
-`error` for anything else the request threw — a Schedules Direct refusal
-answered at `200` among them. A request the cancel itself stopped is not
+`error` for anything else a `paced` turn threw — a Schedules Direct refusal
+answered at `200` among them. A `paced` task is one request, counted by what
+it throws: a failure it catches inside is its own. A request the cancel itself stopped is not
 counted as failed — one that threw the cancel's reason, or an `AbortError`,
 read down the error's `cause` chain — though what a source answered before or
 as the cancel came still is; and a `304` that said a channel-day is unchanged
-is an answer. A request a parse sent and did not wait for counts in its site's
+is an answer. So is a call's answer the site could not read, a body that is
+not JSON: the request that throws it fails its channel-days, and the call is
+not counted failed. A request a parse sent and did not wait for counts in its site's
 `site:done` as far as it had got by then, and in `grab:done` as far as it has
 by the end of the run.
 

@@ -311,6 +311,24 @@ describe('sitePacing', () => {
     }
   });
 
+  it('counts a call made outside any context as the site’s own requests', async () => {
+    const session = openSession(
+      site({
+        requestLabel: 'listings',
+        ky: { retry: 0, fetch: async () => new Response('{}') },
+      }),
+      new CacheManager({ driver: new MemoryCacheDriver() }),
+    );
+
+    try {
+      await session.http.get('http://example.invalid/epg');
+
+      expect(Object.keys(session.requestsBy)).toEqual(['listings']);
+    } finally {
+      session.pacing.dispose();
+    }
+  });
+
   it('tells the clock how long a request waited behind a hold, and no longer', async () => {
     const server = await scripted([{ status: 429 }, { status: 200 }]);
     const session = openSession(

@@ -255,7 +255,7 @@ export function render(event: EpgEvent, prefix = true): string | undefined {
     case 'request:done':
       return (
         `${at(event.site, prefix)}${describeSpan(event.channels, event.days)}: ` +
-        `answered in ${event.ms}ms`
+        `done in ${event.ms}ms`
       );
     case 'pacing:held':
       return event.lengthened

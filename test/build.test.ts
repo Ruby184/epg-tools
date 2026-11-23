@@ -74,6 +74,18 @@ function config(dir: string, overrides: Partial<EpgConfig> = {}): EpgConfig {
   };
 }
 
+/** A source answering at once, from no network: a site's call is made, and paced. */
+function answering(sent: () => void = () => undefined): NonNullable<SiteConfig<unknown>['ky']> {
+  return {
+    retry: 0,
+    fetch: async () => {
+      sent();
+
+      return new Response('{}', { headers: { 'content-type': 'application/json' } });
+    },
+  };
+}
+
 async function collect(chunks: AsyncGenerator<string>): Promise<string> {
   let out = '';
 
@@ -193,13 +205,15 @@ describe('a channel list fetched before the grab', () => {
     const paced: SiteConfig<unknown> = {
       ...site([]),
       rateLimit: { requests: 1, perMs: 80 },
+      // The day's time taken as it is sent, the list's as its turn begins.
+      ky: answering(() => at.push(Date.now())),
       channels: async () => {
         at.push(Date.now());
 
         return [{ xmltvId: 'one.example', siteId: '1', name: 'One' }];
       },
-      async request({ day }) {
-        at.push(Date.now());
+      async request({ day, http }) {
+        await http.get('http://source.invalid/epg');
 
         return { day };
       },
@@ -219,13 +233,16 @@ describe('a channel list fetched before the grab', () => {
     const counted: number[] = [];
     const learning: SiteConfig<unknown> = {
       ...site([]),
-      channels: async ({ state }) => {
+      ky: answering(),
+      channels: async ({ state, http }) => {
+        await http.get('http://source.invalid/channels');
         state.set('token', 'from the list');
 
         return [{ xmltvId: 'one.example', siteId: '1', name: 'One' }];
       },
-      async request({ day, state }) {
+      async request({ day, state, http }) {
         seen.push(state.get('token'));
+        await http.get('http://source.invalid/epg');
 
         return { day };
       },

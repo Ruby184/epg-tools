@@ -261,8 +261,10 @@ export interface RequestCounts {
    */
   requests: number;
   /**
-   * How long they spent waiting on the source, pacing not included: the
-   * label's share of `site:done`'s `requestMs`, and nothing like its `ms`,
+   * How long they spent waiting on the source, pacing not included — a call
+   * through the site's `http` until it is answered, its body not included,
+   * and a `paced` turn for all of it: the label's share of `site:done`'s
+   * `requestMs`, and nothing like its `ms`,
    * which is the site's wall clock. Each request's own time, added up — four
    * in flight together for a second each are four seconds here, and one
    * second of `msBy.source`.
@@ -271,18 +273,23 @@ export interface RequestCounts {
   /**
    * How long they waited in the site's queue before each was sent: for the
    * source to stop holding them, for its `rateLimit`, or for one of its
-   * `concurrency` slots — added up as `requestMs` is. A request's or a parse's
-   * `paced` calls go ahead of the planned requests, so where both are waiting
-   * it is the planned ones whose `waitedMs` grows.
+   * `concurrency` slots — added up as `requestMs` is. A parse's or a pass's
+   * calls, and any `paced` turn, go ahead of a planned request's, so where both
+   * are waiting it is the planned ones whose `waitedMs` grows.
    */
   waitedMs: number;
   /**
    * The ones that failed, by what failed them: the status the source answered
    * with (`'404'`), `'timeout'`, `'network'` where nothing answered, or
-   * `'error'` for anything else the request threw — read where it was thrown,
-   * so a `404` a site goes on to catch is counted all the same. A request the
+   * `'error'` for anything else a `paced` turn threw — read where it was
+   * thrown, so a `404` a site goes on to catch is counted all the same. Save
+   * inside a `paced` task, which is one request, counted by what the task
+   * throws: a failure it catches itself is its own. A request the
    * cancel itself stopped is not counted as failed — what failed before it
    * still is — and a `304` that said a channel-day is unchanged is an answer.
+   * So is a call's answer the site could not read — a body that is not JSON:
+   * the request that throws it fails its channel-days, and its call is not
+   * counted failed.
    */
   failed: Record<string, number>;
 }
@@ -357,9 +364,10 @@ export type EpgEventInput =
    *
    * The cost is three numbers because they answer three questions and are
    * routinely confused: `requests` is how many times the source was asked —
-   * each planned request once, however often it took its slot back after a
-   * wait, and each `ctx.paced` fetch inside a request or a parse; `ms` is how long the site took, which is the one a nightly run is
-   * long by; and `requestMs` is how long those requests spent waiting on the
+   * each call through the site's `http` once, its retries folded in, and each
+   * `ctx.paced` turn once, whatever it sent, so a request that calls through
+   * neither counts none; `ms` is how long the site took, which is the one a
+   * nightly run is long by; and `requestMs` is how long those requests spent waiting on the
    * source, which is less than `ms` where a site waits on its own pacing, and
    * more than it where a site runs several at once.
    *
@@ -405,10 +413,10 @@ export type EpgEventInput =
    */
   | { type: 'request:started'; site: string; channels: string[]; days: string[] }
   /**
-   * It came back. `ms` is the time since its `request:started`: the wait for
-   * its first slot of the site's queue not included, and what it waited on of
-   * its own — a request it asked for through `ctx.paced` — included. How long
-   * it held a slot is its share of `requestMs`.
+   * It came back. `ms` is the time since its `request:started`, said as the
+   * site's code for it begins: every call it made, and each one's wait for its
+   * turn of the site's queue, included. How long its calls were at the source
+   * is their share of `requestMs`.
    */
   | { type: 'request:done'; site: string; channels: string[]; days: string[]; ms: number }
   /**

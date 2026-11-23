@@ -13,6 +13,14 @@
  * resolves the list itself.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  replaceOption,
+  TimeoutError,
+  type BeforeErrorHook,
+  type KyInstance,
+  type Options as KyOptions,
+} from 'ky';
 import type { CacheStore } from '../cache/types.js';
 import { causes, failureOf } from '../core/error.js';
 import {
@@ -27,9 +35,9 @@ import {
 } from '../core/events.js';
 import { SiteClock, timeSpent, type TimeSink } from './clock.js';
 import { sitePacing, type SitePacing } from './pacing.js';
-import { LocalSlot } from './local-slot.js';
-import type { Away } from './remember.js';
+import { holdingNothing, type Away } from './remember.js';
 import { isUnchanged } from './revalidate.js';
+import { callLabel, defaultRequestLabel, pacedLabels, requestLabelOf } from './site.js';
 import { SiteStateHandle } from './state.js';
 import type { AnySiteConfig } from './types.js';
 
@@ -45,12 +53,22 @@ export type RequestSink = (label: string, done: RequestCounts) => void;
 export const MANY_LABELS = 64;
 
 export interface SiteSession {
-  /** The site's request queue, and the client that holds it on a `429`. */
+  /** The site's request queue, and the client {@link http} is made from, with what it is told. */
   readonly pacing: SitePacing;
+  /**
+   * The site's client, each call through it paced: each attempt one task of
+   * the site's queue, as its caller — see {@link calling} — asks, held until
+   * it is answered and not while its body is read, and counted under its
+   * label. Inside a slot already held, a {@link send}'s, a call runs
+   * under that slot. A call's `timeout`, the site's or its own, is applied to
+   * each attempt once its turn has come — never to its wait for one, nor to
+   * its body once it is answered, as ky's is not.
+   */
+  readonly http: KyInstance;
   /** What the site remembers, read once and saved by whoever is done with it. */
   readonly state: SiteStateHandle;
   /**
-   * Requests sent through {@link send} and {@link request}, the list fetch
+   * Requests sent through {@link send} and {@link http}, the list fetch
    * included, and how long they spent waiting on the source, pacing not
    * included — by `label`, with what failed them: a copy, for `site:done`.
    * {@link totalOf} adds them up.
@@ -72,8 +90,8 @@ export interface SiteSession {
    * One request through the queue, counted and timed under `label` — handed
    * the queue's own signal, which is the run's.
    *
-   * Timed from inside the task rather than from the call, as `request:done` is:
-   * what a site waited for a slot is pacing, not the source, and adding it in
+   * Timed from inside the task rather than from the call: what a site waited
+   * for a slot is pacing, not the source, and adding it in
    * would make a site paced to one request a second look like a site answering
    * in a second. Counted as its turn comes, so one a cancel dropped before it
    * is not, and one under way when the cancel came is; its time and how it
@@ -85,14 +103,33 @@ export interface SiteSession {
     options: { label: string; priority?: number },
   ): Promise<T>;
   /**
-   * One of the site's planned requests, counted and timed as {@link send}
-   * counts one — but its slot of the queue let go of while it waits on
-   * something of its own, and taken back, ahead of the planned requests, as
-   * the wait ends, as a parse's `localWork` slot is: see `LocalSlot`. Its
-   * time out to the source is the time it held one, and a failure one of its
-   * own `paced` calls was counted with is not counted again as its.
+   * Run `task` as `caller`: each call it makes through {@link http} counted
+   * under its label, queued at its priority, and waited for by its `away`.
    */
-  request<T>(task: (turn: RequestTurn) => Promise<T>, options: { label: string }): Promise<T>;
+  calling<T>(caller: Caller, task: () => T): T;
+  /**
+   * Whether what is running now holds a turn of the site's queue — a `paced`
+   * task's — which no {@link Away} lets go of: what it waits on must not need
+   * a turn of its own.
+   */
+  holding(): boolean;
+  /**
+   * `caller` back with what it holds, from every call it still has open —
+   * one ky ended without a word, or one it never waited for — as its work
+   * ends: before a parse's write, which is local work as much as its parse.
+   */
+  settle(caller: Caller): Promise<void>;
+  /**
+   * Run `task` as whoever is calling, but with its calls ahead of the planned
+   * requests' — an ask of `remember`'s, which others may be waiting on.
+   */
+  ahead<T>(task: () => T): T;
+  /**
+   * A request's label, checked — as `paced` and ky's `context.label` give it,
+   * or the fallback where it gives none. One per site, so a mistake is said
+   * once wherever it is made.
+   */
+  readonly labelOf: ReturnType<typeof pacedLabels>;
   /**
    * Be part of `run` from here: its `requested` told what has been counted so
    * far, and of every request after, and its `emit` what the session says —
@@ -103,29 +140,227 @@ export interface SiteSession {
   joinRun(run: { requested: RequestSink; emit: Emit }): void;
 }
 
-/**
- * `promise`, or the reason `signal` aborts with, whichever comes first — and
- * nothing left listening to the signal once one has.
- */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    return Promise.reject(signal.reason);
-  }
-
-  return new Promise<T>((resolve, reject) => {
-    const aborted = (): void => reject(signal.reason);
-
-    signal.addEventListener('abort', aborted, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
-  });
+/** Who calls through a site's client — a planned request, a parse, a pass — and how. */
+export interface Caller {
+  /** What its calls are counted under, where a call names none of its own. */
+  label: string;
+  /** Its calls' place in the site's queue: ahead of the planned requests at 1. */
+  priority: number;
+  /**
+   * Its calls' place once its first has gone out, where that differs: a
+   * planned request under way, finished before another is begun.
+   */
+  onward?: number;
+  /** How it waits for a call without holding what it holds — a parse, its `localWork` slot. */
+  away: Away;
 }
 
-/** What a planned request is handed by {@link SiteSession.request}. */
-export interface RequestTurn {
-  /** The run's. */
-  signal?: AbortSignal | undefined;
-  /** Wait on what is not a fetch of its own, its slot let go of meanwhile — see `LocalSlot.away`. */
-  away: Away;
+/** Inside a slot already held — a `send`'s — where a call runs under it. */
+const HELD = Symbol('held');
+
+/** Who is calling through a site's client, as each call is made. */
+const calling = new AsyncLocalStorage<Caller | typeof HELD>();
+
+/**
+ * One call through a site's client, however many attempts it takes: what it is
+ * counted under, whether an attempt of it has been sent — a retry is no
+ * request of its own — and its `timeout`, which each attempt is given once its
+ * turn comes rather than ky's, which would count its wait for one.
+ *
+ * Made by ky's `init` hook, which runs once a call, and carried to each
+ * attempt's `fetch` as an option of the call's: ky hands `fetch` every option
+ * it does not know. Not kept by the `Request` an attempt is made with, which a
+ * hook may hand ky a copy of — a token refreshed in `beforeRetry` — and ky
+ * itself does for an `onUploadProgress`. A string, not a symbol: ky reads the
+ * options it hands on by `Object.keys`.
+ */
+interface Call {
+  label: string;
+  sent: boolean;
+  timeout: number | false;
+  /**
+   * Whether ky throws for an answer that is not ok — so whether one ends the
+   * call, or a retry may follow. A predicate of the site's is not asked here:
+   * ky asks it, and the call is seen to where it ends.
+   */
+  throws: NonNullable<KyOptions['throwHttpErrors']>;
+  /** Its caller away from what it holds while the call is on: see `leaving`. */
+  away?: { end: () => void; back: Promise<unknown>; caller: Caller } | undefined;
+}
+
+/** The option a {@link Call} is carried under, taken off again before anything is sent. */
+const CALL = 'epg-tools:call';
+
+type CallInit = NonNullable<Parameters<Fetch>[1]> & { [CALL]?: Call };
+
+/**
+ * The site's own requests' label, as its run reads it — or, for a site whose
+ * label is no label, the one it would have had: refused by its run, it asks
+ * for nothing but its channel list, under a label of its own.
+ */
+function anyoneLabel(config: AnySiteConfig): string {
+  try {
+    return requestLabelOf(config);
+  } catch {
+    return defaultRequestLabel(config);
+  }
+}
+
+/** A call's `timeout` where neither the site nor the call gives one: ky's own default. */
+const KY_TIMEOUT_MS = 10_000;
+
+/** The longest `timeout` ky takes — a timer's own limit, which ky checks it by. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** What a site's client fetches with. */
+type Fetch = NonNullable<KyOptions['fetch']>;
+
+/** The statuses a `Response` may carry no body with, which no new one can be given. */
+const NULL_BODY = new Set([101, 103, 204, 205, 304]);
+
+/**
+ * `response`, a read of its body given up as a timeout once it has waited
+ * `timeout` for the source to send any more — by aborting `timer`, which the
+ * attempt's `fetch` was handed — and `stalled` told of it.
+ *
+ * ky's own timeout, off for a call the site's queue times, would have bounded
+ * a read through its `.json()` and the rest; this bounds any read, ky's or the
+ * site's, and whatever ky wraps the body in on the way — a `maxResponseSize`,
+ * an `onDownloadProgress`. Waiting on the source is what it bounds, not the
+ * length of a download still arriving: a body nobody is reading, or one that
+ * keeps coming, is never given up.
+ */
+function guarded(
+  response: Response,
+  timeout: number,
+  timer: AbortController,
+  request: Request,
+  own: AbortSignal | undefined,
+  stalled: (error: TimeoutError) => void,
+): Response {
+  // Left as it came where no new one could say what it says: a status
+  // outside what a `Response` may be made with, or no body to guard.
+  if (
+    response.body === null ||
+    NULL_BODY.has(response.status) ||
+    response.status < 200 ||
+    response.status > 599
+  ) {
+    return response;
+  }
+
+  const source = response.body;
+  /**
+   * Taken as the body is first read, not before: one nobody reads is left
+   * unlocked, for undici to let go of — its connection with it — once the
+   * answer is dropped.
+   */
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  /** Since when a read has waited on the source, while one does — by a clock no correction moves. */
+  let waiting: number | undefined;
+  /** One timer for the whole body, not one a part: re-armed only when it fires too soon. */
+  let watching: NodeJS.Timeout | undefined;
+  /** Whether it waited out the timeout, and was given up. */
+  let gaveUp = false;
+  const watch = (): void => {
+    watching = undefined;
+
+    if (waiting === undefined) {
+      return;
+    }
+
+    const left = waiting + timeout - performance.now();
+
+    if (left > 0) {
+      watching = setTimeout(watch, left).unref();
+    } else {
+      // The attempt's `fetch` told — and the read ended here as well, since
+      // a body that does not follow its signal would leave it waiting yet.
+      gaveUp = true;
+      timer.abort();
+      reader?.cancel().catch(() => undefined);
+    }
+  };
+  const done = (): void => {
+    waiting = undefined;
+    clearTimeout(watching);
+  };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        waiting = performance.now();
+        // Nothing kept alive for it: a body read part of the way and dropped
+        // is no reason for a run to wait.
+        watching ??= setTimeout(watch, timeout).unref();
+
+        /** Fail the read, as a timeout where it was given up for one. */
+        const fail = (error: unknown): void => {
+          done();
+
+          if (gaveUp && own?.aborted !== true) {
+            const timedOut = new TimeoutError(request);
+
+            stalled(timedOut);
+            controller.error(timedOut);
+          } else {
+            controller.error(error);
+          }
+        };
+
+        try {
+          reader ??= source.getReader();
+
+          const read = await reader.read();
+
+          waiting = undefined;
+
+          if (gaveUp) {
+            fail(own?.reason);
+          } else if (read.done) {
+            done();
+            controller.close();
+          } else {
+            controller.enqueue(read.value);
+          }
+        } catch (error) {
+          fail(error);
+        }
+      },
+      cancel: (reason) => {
+        done();
+
+        return (reader ?? source).cancel(reason);
+      },
+    },
+    // Read only as it is asked for: a body nobody is reading is not waiting.
+    { highWaterMark: 0 },
+  );
+  // Its reason phrase copied over rather than made with: the constructor
+  // refuses one a source may well send, decoded from bytes it never checked.
+  const answer = new Response(body, { status: response.status, headers: response.headers });
+
+  return answering(answer, response);
+}
+
+/**
+ * `answer` saying what `original` says of itself — what a new `Response`'s
+ * constructor cannot set — and each clone of it the same, as ky has its own
+ * rewrapped bodies do: an `afterResponse` hook is handed a clone, and reads
+ * its `url` and `redirected` as the source's.
+ */
+function answering(answer: Response, original: Response): Response {
+  return Object.defineProperties(answer, {
+    url: { value: original.url },
+    statusText: { value: original.statusText },
+    redirected: { value: original.redirected },
+    type: { value: original.type },
+    headers: { value: original.headers },
+    clone: {
+      value: (): Response => answering(Response.prototype.clone.call(answer), original),
+      writable: true,
+      configurable: true,
+    },
+  });
 }
 
 /**
@@ -285,29 +520,30 @@ export function openSession(
     spent?: TimeSink | undefined;
   } = {},
 ): SiteSession {
+  // Every call's place in the queue, and a request's revalidation, rely on
+  // p-queue running each task in the async context it was added in — which it
+  // does where `process.getBuiltinModule` loads `async_hooks` for it: Node
+  // 22.3 on. Refused below, rather than run with one request's conditional
+  // headers on another's calls.
+  if (typeof process.getBuiltinModule !== 'function') {
+    throw new Error(`epg-tools needs Node 22.3 or newer to grab (this is ${process.version})`);
+  }
+
   /** Whoever is told what the session says: the run's, once it has joined one. */
   let say = options.emit;
   const clock = new SiteClock(options.spent);
   /**
-   * What a {@link send} failed with, counted under its label: a planned
-   * request that one of its own waits fails with it, and throws it on, was
-   * failed by that request — and is not counted again under its own label.
-   * Only through its own waits: one request throwing what another failed
-   * with, cached, failed as much as that one.
-   */
-  const sentFailures = new WeakSet<object>();
-
-  /**
    * `task` in a slot of the site's queue, counted under `label` as a request
    * sent is: its wait for the slot, its time with it, and the turn on the
-   * clock between — a whole `send`, or one stretch a planned request holds
-   * its slot for. `sent` says whether it counts as a request, and `failing`
-   * whether what it throws is counted with it.
+   * clock between — a whole `send`, or one attempt of a call through the
+   * site's client. `sent` says whether it counts as a request — an attempt
+   * that is not a retry — and `failing` whether what it throws is counted
+   * with it: a `send`'s, where a call's is counted as the call fails.
    */
   const stretch = <T>(
     label: string,
     task: (slot: { signal?: AbortSignal | undefined }) => Promise<T>,
-    sending: { priority?: number },
+    sending: { priority?: number; given?: AbortSignal | undefined },
     told: { sent: boolean; failing: boolean },
   ): Promise<T> => {
     const queued = Date.now();
@@ -321,6 +557,16 @@ export function openSession(
     // waiting request is dropped on a cancel rather than started.
     const sent = pacing.queue.add(
       async (slot) => {
+        // Given up while it waited — a call's own signal, its `totalTimeout`:
+        // nothing sent, nothing counted, though its turn has been taken. One
+        // signal per task would drop it sooner, and cost the queue twice
+        // over for every call — see `queue.add`'s own.
+        if (sending.given?.aborted) {
+          clock.dropped();
+
+          throw sending.given.reason;
+        }
+
         const began = Date.now();
 
         // Sent now — and so listed in the order each label was first sent,
@@ -340,10 +586,6 @@ export function openSession(
         } catch (error) {
           if (told.failing) {
             failure = failureFor(error, options.signal);
-
-            if (failure !== undefined && typeof error === 'object' && error !== null) {
-              sentFailures.add(error);
-            }
           }
 
           throw error;
@@ -358,7 +600,10 @@ export function openSession(
           });
         }
       },
-      { ...sending, ...(options.signal ? { signal: options.signal } : {}) },
+      {
+        ...(sending.priority === undefined ? {} : { priority: sending.priority }),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
     );
 
     if (counted) {
@@ -405,8 +650,300 @@ export function openSession(
     sink?.(label, done);
   };
 
+  /** The site's labels, checked — a `paced` call's and ky's `context.label` alike: see {@link callLabel}. */
+  const labelOf = pacedLabels(config.site, (message) =>
+    say?.({ type: 'site:warning', site: config.site, message }),
+  );
+  /** Whoever calls outside any context: counted as the site's own requests are. */
+  const anyone: Caller = { label: anyoneLabel(config), priority: 0, away: holdingNothing };
+  /** Callers whose first call's turn has come, whose next go at their `onward` place. */
+  const begun = new WeakSet<Caller>();
+  /** Body reads given up as stalled, counted as they were: ky's `beforeError` may see them again. */
+  const stalls = new WeakSet<TimeoutError>();
+  /**
+   * One attempt, given up as a timeout once the call's `timeout` has gone by
+   * since its turn came, and a read of its body once it has waited as long on
+   * the source — see {@link guarded}.
+   */
+  const timed = async (
+    fetch: Fetch,
+    input: Parameters<Fetch>[0],
+    init: Parameters<Fetch>[1],
+    call: Call,
+  ): Promise<Response> => {
+    if (call.timeout === false) {
+      return pacing.heard(await fetch(input, init));
+    }
+
+    // A `Request`, or one ky uses as it is — a hook's, from a copy of undici
+    // of its own — whose signal is the call's as much.
+    const request = input as Request;
+    const own = request.signal instanceof AbortSignal ? request.signal : undefined;
+    const timer = new AbortController();
+    const ticking = setTimeout(() => timer.abort(), call.timeout);
+
+    try {
+      // Raced as well as told, as ky's own timeout is: a `fetch` that does not
+      // follow its signal — one that leaves `init` aside — is given up all the
+      // same, and what it answers with too late let go of.
+      const response = await new Promise<Response>((resolve, reject) => {
+        timer.signal.addEventListener(
+          'abort',
+          () => reject(own?.aborted === true ? own.reason : new TimeoutError(request)),
+          { once: true },
+        );
+        // The call's own signal followed, rather than joined to the timer's:
+        // a joined signal is one more the run's keeps for every attempt.
+        own?.addEventListener('abort', () => timer.abort(own.reason), { once: true });
+
+        if (own?.aborted === true) {
+          timer.abort(own.reason);
+        }
+
+        fetch(input, { ...init, signal: timer.signal }).then((answer) => {
+          if (timer.signal.aborted) {
+            answer.body?.cancel().catch(() => undefined);
+          } else {
+            resolve(answer);
+          }
+        }, reject);
+      });
+
+      return guarded(pacing.heard(response), call.timeout, timer, request, own, (timedOut) => {
+        // An error's body is read by ky for its `HTTPError`, which is what
+        // the call fails with, and is counted as.
+        if (response.ok) {
+          stalls.add(timedOut);
+          count(call.label, { requests: 0, requestMs: 0, waitedMs: 0, failed: { timeout: 1 } });
+        }
+      });
+    } catch (error) {
+      // As ky would have said it, so it is neither retried nor counted as
+      // anything else.
+      throw timer.signal.aborted && own?.aborted !== true ? new TimeoutError(request) : error;
+    } finally {
+      clearTimeout(ticking);
+    }
+  };
+
+  /**
+   * A call's caller away from what it holds — a parse, its `localWork` slot —
+   * from the call's first attempt until it is over, rather than for each
+   * attempt: between two, ky's wait before a retry — a `Retry-After` of a
+   * minute — is as much a wait on the source as the attempts are.
+   */
+  const leaving = (call: Call, asking: Caller): void => {
+    let calls = open.get(asking);
+
+    // Away already, from an attempt before this one.
+    if (calls?.has(call) === true) {
+      return;
+    }
+
+    const over = Promise.withResolvers<void>();
+    const back = asking.away(() => over.promise);
+
+    // Read where the call is over; nothing to say before.
+    back.catch(() => undefined);
+    call.away = { end: over.resolve, back, caller: asking };
+
+    if (calls === undefined) {
+      calls = new Set();
+      open.set(asking, calls);
+    }
+
+    calls.add(call);
+  };
+  /**
+   * The call over, and its caller back with what it holds before what it was
+   * answered with is handed on — whoever saw it end first, each waiting on
+   * the same return.
+   */
+  const returning = async (call: Call): Promise<void> => {
+    const away = call.away;
+
+    if (away === undefined) {
+      return;
+    }
+
+    // Ended by whoever takes it off the caller's open calls first.
+    if (open.get(away.caller)?.delete(call) === true) {
+      away.end();
+    }
+
+    await away.back;
+  };
+  /**
+   * Calls a caller still has open, by caller. A call ky ends without a word —
+   * an `afterResponse` hook handing on an answer of its own, a `beforeRetry`
+   * that stops it — is seen to by {@link SiteSession.settle} as its caller's
+   * work ends, rather than by a copy of every way ky has of ending one.
+   */
+  const open = new WeakMap<Caller, Set<Call>>();
+
+  const http = pacing.client.extend((parent) => {
+    // Read as each attempt is made, rather than now: a `fetch` put in its
+    // place later — a test's, an interceptor's — is the one used.
+    const fetch: Fetch = parent.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    /** Each attempt of a call, paced — unless the call brings a `fetch` of its own. */
+    const pacedFetch: Fetch = (input, init) => {
+      const caller = calling.getStore();
+      const { [CALL]: made, ...sending } = (init ?? {}) as CallInit;
+
+      // Under a `paced` turn already, which it does not wait for: ky's own
+      // timeout is the one.
+      if (caller === HELD) {
+        return fetch(input, sending).then(pacing.heard);
+      }
+
+      const asking = caller ?? anyone;
+      const priority = begun.has(asking) ? (asking.onward ?? asking.priority) : asking.priority;
+      // One whose hooks were replaced — ky's `replaceOption` — has none of
+      // its own: each attempt counted as a call, timed by ky, and over once
+      // it is answered.
+      const call = made ?? { label: asking.label, sent: false, timeout: false, throws: false };
+      const first = !call.sent;
+
+      leaving(call, asking);
+
+      return stretch(
+        call.label,
+        async () => {
+          // Sent once its turn has come, not when it was asked for: one
+          // given up while it waited asked the source nothing.
+          call.sent = true;
+          // Its calls after this one go at its `onward` place — not those
+          // asked for together with it, which wait as it did.
+          begun.add(asking);
+
+          return timed(fetch, input, sending, call);
+        },
+        // ky's signal for the call, which follows the run's.
+        { priority, given: (input as Request).signal },
+        { sent: first, failing: made === undefined },
+      ).then(
+        async (response) => {
+          // Over where ky hands the answer on as it is: ok, or one it is told
+          // not to throw for. Otherwise ky retries, or fails the call in
+          // `beforeError`, which sees to it there — or ends it some way of its
+          // own, seen to as the caller's work ends.
+          if (response.ok || call.throws === false) {
+            try {
+              await returning(call);
+            } catch (error) {
+              response.body?.cancel().catch(() => undefined);
+
+              throw error;
+            }
+          }
+
+          return response;
+        },
+        async (error: unknown) => {
+          if (made === undefined) {
+            await returning(call);
+          }
+
+          throw error;
+        },
+      );
+    };
+    /**
+     * A call's failure, however it ends: its last attempt's status, a timeout,
+     * or nothing answering — a 404 the site goes on to catch counted all the
+     * same. Ahead of the site's own `beforeError` hooks, so what it reads is
+     * ky's error as ky threw it, whatever one of them makes of it.
+     */
+    const failing: BeforeErrorHook = async ({ error, options: callOptions }) => {
+      const call = (callOptions as CallInit)[CALL];
+
+      // Over, however it went: its caller back with what it holds.
+      if (call !== undefined) {
+        await returning(call);
+      }
+
+      // None for a call `init` left to ky — under a `paced` turn, which counts
+      // what it throws, or sent by a `fetch` of its own. Nor for one never
+      // sent — given up by one of the site's own hooks, or while it waited for
+      // its turn: it asked the source nothing, and failed nothing of the
+      // source's.
+      if (call === undefined || !call.sent || stalls.has(error as TimeoutError)) {
+        return error;
+      }
+
+      const failure = failureFor(error, options.signal);
+
+      if (failure !== undefined) {
+        count(call.label, { requests: 0, requestMs: 0, waitedMs: 0, failed: { [failure]: 1 } });
+      }
+
+      return error;
+    };
+
+    return {
+      fetch: pacedFetch,
+      hooks: {
+        // Its label read once its options are whole — an `extend`ed client's
+        // `context` merged with the call's — and checked as a `paced` one's
+        // is: one that is not rejects the call, which nothing then sends. Its
+        // `timeout` taken from ky, the site's or the call's own, where it is
+        // one ky would take; ky is left to refuse any other.
+        init: [
+          (callOptions) => {
+            const caller = calling.getStore();
+            const timeout = callOptions.timeout === undefined ? KY_TIMEOUT_MS : callOptions.timeout;
+            // Checked wherever it is given, as `epg try` checks it.
+            const label = callLabel(
+              labelOf,
+              callOptions,
+              (caller === HELD ? anyone : (caller ?? anyone)).label,
+            );
+            const own = callOptions.fetch;
+
+            // Sent by a `fetch` of the call's own, which never waits for a
+            // turn: ky's timeout, nothing counted — but what the source
+            // answered heard all the same, a `429` holding the site.
+            if (own !== pacedFetch) {
+              if (own !== undefined) {
+                callOptions.fetch = (input, init) => own(input, init).then(pacing.heard);
+              }
+
+              return;
+            }
+
+            // Under a `paced` turn, which is its one request — or with a
+            // `timeout` ky refuses, `null` among them, left for it to refuse.
+            if (
+              caller === HELD ||
+              (timeout !== false &&
+                !(typeof timeout === 'number' && timeout >= 0 && timeout <= MAX_TIMEOUT_MS))
+            ) {
+              return;
+            }
+
+            (callOptions as CallInit)[CALL] = {
+              label,
+              sent: false,
+              timeout,
+              throws: callOptions.throwHttpErrors ?? true,
+            };
+            // ky's own off — save where it is longer than the ten seconds ky
+            // reads an error's body for with its own off: there ky's is left
+            // as long as a timer goes, and the stall guard bounds the read.
+            // Only there, since ky's timer keeps the process alive while the
+            // attempt waits for its turn.
+            callOptions.timeout =
+              timeout === false || timeout <= KY_TIMEOUT_MS ? false : MAX_TIMEOUT_MS;
+          },
+        ],
+        beforeError: replaceOption([failing, ...(parent.hooks?.beforeError ?? [])]),
+      },
+    };
+  });
+
   return {
     pacing,
+    http,
     state: SiteStateHandle.open(cache, config.site),
     get requestsBy() {
       return requestsObject(by);
@@ -421,65 +958,28 @@ export function openSession(
       say = run.emit;
     },
     send: (task, { label, ...sending }) =>
-      stretch(label, task, sending, { sent: true, failing: true }),
-    request: (task, { label }) => {
-      let first = true;
-      /** What its own waits failed with — see {@link sentFailures}. */
-      let waitedFailures: WeakSet<object> | undefined;
-      const slot = new LocalSlot(
-        pacing.queue,
-        // Each stretch it holds the slot counted as a request sent is, the
-        // first counted as the request.
-        (_queue, held, sending = {}) => {
-          const sent = first;
+      stretch(label, (slot) => calling.run(HELD, () => task(slot)), sending, {
+        sent: true,
+        failing: true,
+      }),
+    calling: (caller, task) => calling.run(caller, task),
+    holding: () => calling.getStore() === HELD,
+    settle: async (caller) => {
+      const calls = open.get(caller);
 
-          first = false;
-
-          return stretch(label, held, sending, { sent, failing: false });
-        },
-        0,
-      );
-
-      const held = slot.hold(async () => {
-        try {
-          return await task({
-            ...(options.signal ? { signal: options.signal } : {}),
-            away: async (wait) => {
-              try {
-                return await slot.away(wait);
-              } catch (error) {
-                if (typeof error === 'object' && error !== null) {
-                  (waitedFailures ??= new WeakSet()).add(error);
-                }
-
-                throw error;
-              }
-            },
-          });
-        } catch (error) {
-          // A failure of one of its own `paced` calls, thrown on — as it is,
-          // or as the cause of one of its own — was counted as that call's.
-          const counted = [...causes(error)].some(
-            (link) =>
-              typeof link === 'object' &&
-              link !== null &&
-              waitedFailures?.has(link) === true &&
-              sentFailures.has(link),
-          );
-          const failure = counted ? undefined : failureFor(error, options.signal);
-
-          if (failure !== undefined) {
-            count(label, { requests: 0, requestMs: 0, waitedMs: 0, failed: { [failure]: 1 } });
-          }
-
-          throw error;
-        }
-      });
-
-      // A cancel ends the request at once, as it ended one `send` held: its
-      // work, which may not be listening, runs on off the books, and lets its
-      // slot go when it is done.
-      return options.signal === undefined ? held : untilAborted(held, options.signal);
+      if (calls !== undefined) {
+        await Promise.all([...calls].map(returning));
+      }
     },
+    ahead: (task) => {
+      const caller = calling.getStore();
+
+      if (caller === HELD || (caller !== undefined && caller.priority >= 1)) {
+        return task();
+      }
+
+      return calling.run({ ...(caller ?? anyone), priority: 1, onward: 1 }, task);
+    },
+    labelOf,
   };
 }

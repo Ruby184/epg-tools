@@ -50,10 +50,9 @@ export interface ContextDeps {
   /**
    * How this context waits on something another one started — an ask of
    * `remember`'s — without holding a slot meanwhile, as `paced` does: a parse
-   * lets its `localWork` slot go and takes one back, a request its slot of
-   * the site's queue, and a stream holds none. Absent where
-   * nothing would wait on the slot held, so it asks for itself rather than
-   * wait.
+   * lets its `localWork` slot go and takes one back, and a request or a
+   * stream holds none. Absent where nothing would wait on the slot held, so it
+   * asks for itself rather than wait.
    */
   away?: Away;
 }
@@ -178,8 +177,8 @@ export interface PacedDeps extends ContextDeps {
    *
    * A run puts it on the site's own queue ahead of the planned ones, so a
    * channel-day in hand is finished rather than joined by another — and a
-   * request asking gives its own slot of that queue up while it waits. Anything with no
-   * queue to speak of runs the task.
+   * parse asking gives its `localWork` slot up while it waits. Anything with
+   * no queue to speak of runs the task.
    */
   paced: PacedRequest;
 }
