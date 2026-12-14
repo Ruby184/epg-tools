@@ -270,6 +270,12 @@ export interface FillGapsContext {
  *   "Krimiseriál o …" is not the same thing said again.
  * - `{ contained: fn }` — the same, after `fn`: for a source that ends its
  *   descriptions with a suffix of its own to take off first.
+ * - `'country'` — `country` only: one country, however it is written —
+ *   "Germany" and "DE", "USA" and "United States" — read with `countryCode`
+ *   in the text's own `lang` and in English. Within a language, as the rest
+ *   are, so a source's translations stay; an output profile's `countries`
+ *   writes one country once. A text it cannot read is compared as
+ *   `'caseless'` compares one.
  * - a function — the same when it answers the same for both.
  */
 export type TextUnion =
@@ -277,6 +283,7 @@ export type TextUnion =
   | 'caseless'
   | 'match'
   | 'contained'
+  | 'country'
   | { contained: (value: string) => string }
   | ((value: string) => string);
 
@@ -303,7 +310,7 @@ export interface MergeUnion {
   category?: TextUnion;
   /** `'caseless'` unless said. */
   keyword?: TextUnion;
-  /** `'caseless'` unless said. */
+  /** `'country'` unless said. */
   country?: TextUnion;
 }
 

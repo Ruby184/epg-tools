@@ -119,6 +119,7 @@ export {
   DVB_GENRES,
   genreKey,
   genreOf,
+  countryCode,
   OUTPUT_PROFILE_NAMES,
   OUTPUT_PROFILES,
   resolveProfile,
@@ -126,6 +127,8 @@ export {
 export type {
   CategoryMap,
   CategoryMapper,
+  CountriesOptions,
+  CountryOptions,
   DateInput,
   DdProgid,
   DdProgidType,

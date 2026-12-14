@@ -15,6 +15,7 @@
  * one of each.
  */
 
+import { countryOf } from '../xmltv/countries.js';
 import { genreKey } from '../xmltv/genres.js';
 import type { XmltvProgramme, XmltvTextValue } from '../xmltv/types.js';
 import { foldText, normalizeTitle as matchTitle, unionBy } from './text.js';
@@ -38,9 +39,9 @@ const FIELDS: readonly UnionField[] = [
 /**
  * What each field does when a config says nothing: a title or a sub-title is
  * the same as another by the match's own comparison, a description another
- * contains says nothing new, and a category, keyword or country is the same
- * but for case, spacing, hyphens and underscores. `'exact'` on a field is what
- * every field did before.
+ * contains says nothing new, a category or keyword is the same but for case,
+ * spacing, hyphens and underscores, and a country is one country however a
+ * language writes it. `'exact'` on a field is what every field did before.
  */
 export const DEFAULT_UNION: Readonly<Required<MergeUnion>> = Object.freeze({
   title: 'match',
@@ -48,7 +49,7 @@ export const DEFAULT_UNION: Readonly<Required<MergeUnion>> = Object.freeze({
   desc: 'contained',
   category: 'caseless',
   keyword: 'caseless',
-  country: 'caseless',
+  country: 'country',
 });
 
 /**
@@ -253,10 +254,20 @@ function fieldUnion(
       return byKey(normalizeTitle);
     case 'contained':
       return byContainment(comparable);
+    case 'country':
+      // Countries only: a title read as one would make "Chad" and "Čad" one
+      // film's two titles.
+      if (field !== 'country') {
+        throw new TypeError(
+          `merge.union.${field} cannot be 'country', which is for merge.union.country`,
+        );
+      }
+
+      return byCountry;
     default:
       throw new TypeError(
         `merge.union.${field} must be 'exact', 'caseless', 'match', 'contained', ` +
-          `{ contained: fn } or a function (got ${described(mode)})`,
+          `'country', { contained: fn } or a function (got ${described(mode)})`,
       );
   }
 }
@@ -269,10 +280,24 @@ function language(text: XmltvTextValue): string {
   return (text.lang ?? '').toLowerCase();
 }
 
-/** Texts the same by `key`, within a language: the first of them kept. */
+/**
+ * Texts naming one country, within a language: by its code, read in the
+ * text's own language and in English — or, for one that cannot be read, but
+ * for case and spacing. The first of them kept. Within a language, as every
+ * mode is, so a source's translations stay: it is an output profile's
+ * `countries` that writes one country once.
+ */
+const byCountry: FieldUnion = byText((text) => countryOf(text) ?? `\0${genreKey(text.value)}`);
+
+/** Texts the same by `key` of their value, within a language: the first of them kept. */
 function byKey(key: (value: string) => string): FieldUnion {
+  return byText((text) => key(text.value));
+}
+
+/** Texts the same by `key` of the whole text, within a language: the first of them kept. */
+function byText(key: (text: XmltvTextValue) => string): FieldUnion {
   return (texts) => {
-    const kept = unionBy(texts, undefined, (text) => `${language(text)}\0${key(text.value)}`);
+    const kept = unionBy(texts, undefined, (text) => `${language(text)}\0${key(text)}`);
 
     return kept.length === texts.length ? texts : kept;
   };

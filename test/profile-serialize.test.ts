@@ -244,6 +244,69 @@ describe('episode-num', () => {
   });
 });
 
+describe('countries', () => {
+  it('writes each country by its name in the languages asked, before keep counts them', () => {
+    const out = serializeProgramme(
+      {
+        ...programme(),
+        country: [{ value: 'GB' }, { value: 'Spojené kráľovstvo', lang: 'sk' }, { value: 'FR' }],
+      },
+      {
+        indent: 2,
+        profile: {
+          countries: { languages: ['sk'] },
+          // Two countries, not three spellings of two.
+          keep: { 'programme/country': 2 },
+        },
+      },
+    );
+
+    expect(out).toContain('<country lang="sk">Spojené kráľovstvo</country>');
+    expect(out).toContain('<country lang="sk">Francúzsko</country>');
+    expect(out.match(/<country/g)).toHaveLength(2);
+  });
+
+  it('leaves another order of code and names to a keep picker', () => {
+    const out = serializeProgramme(
+      { ...programme(), country: [{ value: 'Germany' }] },
+      {
+        indent: 2,
+        profile: {
+          countries: { languages: ['sk'], isoCode: true },
+          // The code last, rather than first.
+          keep: {
+            'programme/country': (all) => [
+              ...all.filter((country) => country.lang !== undefined),
+              ...all.filter((country) => country.lang === undefined),
+            ],
+          },
+        },
+      },
+    );
+
+    expect(out).toMatch(/<country lang="sk">Nemecko<\/country>\s*<country>DE<\/country>/);
+  });
+
+  it('rewrites nothing a profile drops', () => {
+    let read = 0;
+    // Read as each country is rewritten: never, where none is written.
+    const country = {
+      get value(): string {
+        read++;
+
+        return 'Germany';
+      },
+    };
+    const out = serializeProgramme(
+      { ...programme(), country: [country] },
+      { indent: 2, profile: { countries: { languages: ['sk'] }, drop: ['programme/country'] } },
+    );
+
+    expect(out).not.toContain('<country');
+    expect(read).toBe(0);
+  });
+});
+
 describe('categories and eit', () => {
   it('rewrites text to what a consumer matches on', () => {
     const out = write({ indent: 2, profile: { categories: true } });

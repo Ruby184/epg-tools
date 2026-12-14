@@ -1022,6 +1022,10 @@ export async function createGuideHandler(
         // taken from is as much what the document says as how they are
         // combined, and neither is anything a cache key knows.
         merge: config.merge,
+        // And what the package makes of those it leaves out: a default that
+        // changes on an upgrade — `merge.union.country`'s did — changes the
+        // document as surely as the config would.
+        version: __PKG_VERSION__,
       }),
     )
     .digest('base64url')

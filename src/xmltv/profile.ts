@@ -26,6 +26,7 @@ import {
   parseXmltvNsEpisodeNum,
   type EpisodeNumbers,
 } from './episode-num.js';
+import { countryName, countryOf, hasCountryNames } from './countries.js';
 import { genreKey, genreOf } from './genres.js';
 import type {
   XmltvEpisodeNum,
@@ -296,6 +297,20 @@ export interface OutputProfile {
    */
   categories?: boolean | CategoryMap | CategoryMapper;
   /**
+   * Rewrite `<country>` text by the country it names — read with
+   * `countryCode` in the text's own `lang`, then in `languages`, then in
+   * English. `isoCode` writes its ISO 3166-1 code with no `lang` (`DE`), and
+   * `languages` its name in each of them, as `Intl` has it —
+   * `{ languages: ['sk'] }` writes `<country lang="sk">Nemecko</country>` for
+   * a source's `Germany`. Both together write the code first, then a name per
+   * language; `true` is `{ isoCode: true }`. Another order, or fewer of them,
+   * is a `keep` picker's: it is handed what this wrote.
+   *
+   * A text that names no country it can read goes out as it came, and one
+   * country said twice goes out once.
+   */
+  countries?: boolean | CountriesOptions;
+  /**
    * Attach the DVB genre code as `eit="0xNN"`.
    *
    * A provider extension rather than a DTD attribute, so it is subject to
@@ -308,6 +323,14 @@ export interface OutputProfile {
    * that works out of the box.
    */
   eit?: boolean;
+}
+
+/** What an output profile's `countries` writes each country as — see {@link OutputProfile.countries}. */
+export interface CountriesOptions {
+  /** Its name in each of these languages, as BCP 47 tags — `['sk', 'cs']` — in this order. */
+  languages?: readonly string[];
+  /** Its ISO 3166-1 alpha-2 code, with no `lang`, ahead of any name. */
+  isoCode?: boolean;
 }
 
 /**
@@ -379,6 +402,8 @@ export interface ResolvedProfile {
   episodeNum?: (entries: readonly XmltvEpisodeNum[]) => XmltvEpisodeNum[];
   /** Rewrites a programme's `<category>` list, dedupe included. */
   categories?: (values: readonly XmltvTextValue[]) => XmltvTextValue[];
+  /** Rewrites a programme's `<country>` list, dedupe included. */
+  countries?: (values: readonly XmltvTextValue[]) => XmltvTextValue[];
 }
 
 const REPEATABLE: ReadonlySet<string> = new Set<string>([
@@ -673,7 +698,177 @@ function compile(profile: OutputProfile): ResolvedProfile {
     resolved.categories = categories;
   }
 
+  const countries = countryRewrite(profile.countries);
+
+  if (countries !== undefined) {
+    resolved.countries = countries;
+  }
+
   return resolved;
+}
+
+/**
+ * `countries`, checked — a language that is no tag refused here rather than
+ * read as none on every programme — and settled into a rewrite.
+ */
+function countryRewrite(
+  countries: OutputProfile['countries'],
+): ResolvedProfile['countries'] | undefined {
+  if (countries === undefined || countries === false) {
+    return undefined;
+  }
+
+  const settled =
+    countries === true ? { languages: [], isoCode: true } : countriesOptions(countries);
+  /**
+   * The forms each text is written in — its value, and its language or none
+   * — by its language and itself: one country is written for programme after
+   * programme. The forms only, not the elements: each element is made from
+   * the text it stands for, its attributes its own. `null` for a text that
+   * names no country it can read. Bounded, as a guide's countries are few
+   * and its programmes many — once full, the oldest making room, so a server
+   * writing guide after guide keeps the texts it meets now.
+   */
+  const written = new Map<string, readonly Form[] | null>();
+  const formsOf = (value: XmltvTextValue): readonly Form[] | null => {
+    const key = `${value.lang ?? ''}\0${value.value}`;
+    let forms = written.get(key);
+
+    if (forms === undefined) {
+      // Read in the profile's languages too: a source's own name for a
+      // country is often untagged, in the very language the guide is for.
+      const code = countryOf(value, settled.languages);
+
+      forms =
+        code === undefined
+          ? null
+          : [
+              ...(settled.isoCode ? [{ value: code }] : []),
+              ...settled.languages.map((language) => {
+                const name = countryName(code, language);
+
+                // A code `Intl` has no name for in it is in no language.
+                return name === undefined ? { value: code } : { value: name, lang: language };
+              }),
+            ];
+
+      if (written.size >= 1024) {
+        written.delete(written.keys().next().value!);
+      }
+
+      written.set(key, forms);
+    }
+
+    return forms;
+  };
+
+  return (values) => {
+    if (values.length === 0) {
+      return [];
+    }
+
+    const out: XmltvTextValue[] = [];
+    // The same country said twice — two sources' spellings of it, or two the
+    // merge kept in two languages — goes out once.
+    const seen = new Set<string>();
+    const add = (one: XmltvTextValue): void => {
+      const key = `${one.lang ?? ''}|${one.value}`;
+
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(one);
+      }
+    };
+
+    for (const value of values) {
+      const forms = formsOf(value);
+
+      if (forms === null) {
+        add(value);
+      } else {
+        for (const form of forms) {
+          add(inForm(value, form));
+        }
+      }
+    }
+
+    return out;
+  };
+}
+
+/** A form a country is written in: a value, and a language where it is a name. */
+interface Form {
+  value: string;
+  lang?: string;
+}
+
+/**
+ * `value` written in `form`, its attributes kept — in no language where the
+ * form is a code: one said in Slovak is no longer Slovak once a code.
+ */
+function inForm(value: XmltvTextValue, form: Form): XmltvTextValue {
+  const written: XmltvTextValue = { ...value, value: form.value };
+
+  if (form.lang === undefined) {
+    delete written.lang;
+  } else {
+    written.lang = form.lang;
+  }
+
+  return written;
+}
+
+/**
+ * `countries`, checked: an object asking for a code, a name, or both — its
+ * languages canonical, each one `Intl` has country names in — one it has
+ * none in would be written in the host's language under the tag asked — and
+ * each once, however it was cased.
+ */
+function countriesOptions(countries: unknown): {
+  languages: readonly string[];
+  isoCode: boolean;
+} {
+  const shape =
+    'countries must be true, false, or { languages, isoCode } asking for at least one — ' +
+    "such as { languages: ['sk'] } or { isoCode: true }";
+  const options = countries as { languages?: unknown; isoCode?: unknown } | null;
+
+  if (typeof countries !== 'object' || options === null || Array.isArray(countries)) {
+    throw new TypeError(shape);
+  }
+
+  const languages = options.languages ?? [];
+  const isoCode = options.isoCode ?? false;
+
+  if (
+    !Array.isArray(languages) ||
+    !languages.every((language) => typeof language === 'string') ||
+    typeof isoCode !== 'boolean' ||
+    (languages.length === 0 && !isoCode)
+  ) {
+    throw new TypeError(shape);
+  }
+
+  let canonical: string[];
+
+  try {
+    canonical = Intl.getCanonicalLocales(languages);
+  } catch {
+    throw new TypeError(
+      `countries.languages must be BCP 47 language tags, such as 'sk' or 'pt-BR' (got ${JSON.stringify(languages)})`,
+    );
+  }
+
+  const nameless = canonical.filter((language) => !hasCountryNames(language));
+
+  if (nameless.length > 0) {
+    throw new TypeError(
+      `countries.languages has no country names in ${nameless.map((language) => JSON.stringify(language)).join(', ')}: ` +
+        `a tag such as 'cs' for Czech, not 'cz'`,
+    );
+  }
+
+  return { languages: canonical, isoCode };
 }
 
 /**

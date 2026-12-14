@@ -449,6 +449,43 @@ spellings are tvheadend's rather than ETSI's, because it is the side doing the
 matching; ETSI's wording is carried as an alias on each cell where the two
 differ.
 
+### Countries
+
+`countryCode` reads a `<country>` the way sources write it — a code, or a name
+in any language you ask for — as its ISO 3166-1 alpha-2 code:
+
+```ts
+countryCode('de');                                  // 'DE'
+countryCode('UK');                                  // 'GB' — reserved, and what most sources write
+countryCode('Germany');                             // 'DE' — English unless told otherwise
+countryCode('USA');                                 // 'US'
+countryCode('GBR');                                 // 'GB' — three letters, as Schedules Direct writes them
+countryCode('Nemecko', { languages: ['sk', 'cs'] }); // 'DE'
+countryCode('CS');                                  // undefined — Czechoslovakia, no country of today
+countryCode('EU');                                  // undefined — a grouping, not a country
+```
+
+Case, spacing, accents, `&` for "and", apostrophes and full stops do not
+matter. The names are `Intl`'s, full and short (`USA` in Slovak, Czech and
+German), so nothing here is a table to keep, save a few English names sources
+write and `Intl` no longer does — `USA`, `Czech Republic`, `Turkey`. A name in
+another language `Intl` does not have, such as a source's `Veľká Británia` for
+its `Spojené kráľovstvo`, is not read: a site that meets one reads it itself,
+and asks `countryCode` for the rest.
+
+Only a country of today has a code. The code of one since split or joined —
+`CS`, `SU`, `YU`, `DD` — reads as nothing rather than as one of its
+successors, and so do ISO's reserved codes and CLDR's groupings (`EU`, `UN`).
+A language `Intl` has no country names in reads nothing: `cz`, which is no
+language, is not read as Slovak on one server and English on the next. A tag's
+script and region count — `zh-Hant` reads and writes Traditional characters,
+`sr-Latn` Latin letters, `pt-PT` Portugal's spellings — and Kosovo's `XK`,
+which is user-assigned rather than ISO's, reads as nothing.
+
+The merge compares countries this way by default, within a language, and an
+[output profile](./configuration.md#countries-written-one-way) can write every
+country as its code or in the languages the consumer reads.
+
 ## Serializing
 
 | function | gives |

@@ -547,6 +547,43 @@ code is inert and the text is doing the work.
 > what keeps "no extensions" meaning "a document that validates". If you want
 > both, you want two documents, which is what one cache is for.
 
+#### Countries, written one way
+
+`countries` rewrites `<country>` text by the country it names, read with
+[`countryCode`](./xmltv.md#countries) in each text's own `lang`, then in the
+profile's `languages`, then in English:
+
+```ts
+countries: { isoCode: true }      // the ISO 3166-1 code, with no lang: <country>DE</country>
+countries: true                   // the same
+countries: { languages: ['sk'] }  // its name in each language: <country lang="sk">Nemecko</country>
+countries: { languages: ['sk', 'cs'], isoCode: true }
+// the code first, then each name in the order listed:
+// <country>DE</country> <country lang="sk">Nemecko</country> <country lang="cs">Německo</country>
+```
+
+A country one source writes as `DE`, another as `Germany` and a third as an
+untagged `Nemecko` then goes out once, in the forms the consumer reads. A
+text that names no country it can read — `Československo` — goes out as it
+came, and so does a code `Intl` has no name for in a language asked, with no
+`lang`. A language `Intl` has no country names in — `cz` for Czech, which is
+`cs` — is refused, rather than written in whatever language the server runs
+in.
+
+Like `categories`, it runs before `keep`, which is handed what it wrote: so
+`keep: { 'programme/country': 2 }` counts countries rather than spellings of
+them, and not at all where `drop` leaves countries out. Another order, or
+fewer of the forms, is a picker's — the code last rather than first:
+
+```ts
+keep: {
+  'programme/country': (all) => [
+    ...all.filter((country) => country.lang !== undefined),
+    ...all.filter((country) => country.lang === undefined),
+  ],
+}
+```
+
 #### Against `transform`
 
 `merge.transform` can do anything a profile can and more, so the difference is
@@ -1904,7 +1941,14 @@ higher-priority source's:
 |---|---|---|
 | `title`, `subTitle` | `'match'` | the match's `normalizeTitle` makes them the same — by default case, accents and spacing aside, so a title rule that loosens what is one broadcast loosens what is one title too |
 | `desc` | `'contained'` | one contains the other as whole words, but for case, spacing and a trailing `…` — a teaser cut off with `…` may end part way through one; the one containing it stands where the other stood, so a fuller description from a lower-priority source replaces the teaser it completes, while `Krimi` beside `Krimiseriál o …` stays |
-| `category`, `keyword`, `country` | `'caseless'` | they are the same but for case, spacing, hyphens and underscores — as a [profile](#output-profiles) finds a category's genre, so `Sci-Fi` and `Sci Fi` are one |
+| `category`, `keyword` | `'caseless'` | they are the same but for case, spacing, hyphens and underscores — as a [profile](#output-profiles) finds a category's genre, so `Sci-Fi` and `Sci Fi` are one |
+| `country` | `'country'` | they name one country, however written — `DE` and `Germany`, `USA` and `United States` — read with [`countryCode`](./xmltv.md#countries) in the text's own `lang` and in English; one it cannot read is compared as `'caseless'` compares |
+
+`'country'` compares within a language, as every mode does, so a source that
+writes a country in Slovak and in English keeps both. A
+[profile](#countries-written-one-way) is what writes every country one way —
+as a code, or in the languages the consumer reads — and once. `'country'` is
+for `country` alone, and refused on any other field.
 
 `merge.union` sets any of them to another mode: `'exact'` for the texts as
 the sources gave them, as every field had them before, any of the others,

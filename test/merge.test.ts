@@ -313,6 +313,39 @@ describe('merge.union', () => {
     ]);
   });
 
+  it('takes one country written any way for one, within a language', () => {
+    const merged = merge(
+      {
+        country: [{ value: 'DE' }, { value: 'USA', lang: 'en' }, { value: 'Nemecko', lang: 'sk' }],
+      },
+      {
+        country: [
+          { value: 'Germany' },
+          { value: 'United States', lang: 'en' },
+          // A translation, in a language of its own: a source's to keep.
+          { value: 'Germany', lang: 'en' },
+          // No country of today: compared as 'caseless' compares one.
+          { value: 'Československo', lang: 'cs' },
+          { value: 'československo ', lang: 'cs' },
+        ],
+      },
+    );
+
+    expect(merged.country).toEqual([
+      { value: 'DE' },
+      { value: 'USA', lang: 'en' },
+      { value: 'Nemecko', lang: 'sk' },
+      { value: 'Germany', lang: 'en' },
+      { value: 'Československo', lang: 'cs' },
+    ]);
+  });
+
+  it('refuses country on a field that is no country', () => {
+    expect(() => resolveUnion({ title: 'country' })).toThrow(
+      "merge.union.title cannot be 'country', which is for merge.union.country",
+    );
+  });
+
   it('drops a description another contains, the fuller one taking its place', () => {
     const merged = merge(
       {
@@ -611,7 +644,7 @@ describe('merge.union', () => {
 
   it('refuses a mode said as null, and names what it got whatever it is', () => {
     expect(() => resolveUnion({ desc: null as never })).toThrow(
-      "merge.union.desc must be 'exact', 'caseless', 'match', 'contained', { contained: fn } or a function (got null)",
+      "merge.union.desc must be 'exact', 'caseless', 'match', 'contained', 'country', { contained: fn } or a function (got null)",
     );
     expect(() => resolveUnion(((value: string) => value) as never)).toThrow('(got a function)');
   });
@@ -628,7 +661,7 @@ describe('merge.union', () => {
 
   it('refuses a mode it does not know, naming the field', () => {
     expect(() => resolveUnion({ desc: 'containd' as never })).toThrow(
-      "merge.union.desc must be 'exact', 'caseless', 'match', 'contained', { contained: fn } or a function (got \"containd\")",
+      "merge.union.desc must be 'exact', 'caseless', 'match', 'contained', 'country', { contained: fn } or a function (got \"containd\")",
     );
   });
 });

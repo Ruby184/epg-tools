@@ -503,24 +503,31 @@ function episodeNumElements(
 }
 
 /**
- * `<category>`, which is the one text element a profile rewrites rather than
- * only selecting from — so it does not go through {@link langElements}.
+ * `<category>` and `<country>`, the text elements a profile rewrites rather
+ * than only selecting from — so they do not go through {@link langElements}.
  *
- * The rewrite runs first and the count after it, so `keep` counts distinct
- * genres rather than the source's spellings of them.
+ * Nothing rewritten that is dropped; the rewrite runs first and the count
+ * after it, so `keep` counts distinct genres and countries rather than the
+ * source's spellings of them.
  */
-function categoryElements(f: Fmt, pad: string, values: XmltvTextValue[] | undefined): string {
-  if (values === undefined || !kept(f, 'programme/category')) {
+function rewrittenElements(
+  f: Fmt,
+  pad: string,
+  name: 'category' | 'country',
+  path: 'programme/category' | 'programme/country',
+  rewrite: ((values: readonly XmltvTextValue[]) => XmltvTextValue[]) | undefined,
+  values: XmltvTextValue[] | undefined,
+): string {
+  if (values === undefined || !kept(f, path)) {
     return '';
   }
 
-  const rewrite = f.profile?.categories;
   const rewritten = rewrite === undefined ? values : rewrite(values);
-  const rule = f.profile?.keep?.get('programme/category');
+  const rule = f.profile?.keep?.get(path);
   let out = '';
 
   for (const value of rule === undefined ? rewritten : pick(rule, rewritten)) {
-    out += element(f, pad, 'category', textAttrPairs(f, 'category', value), value.value);
+    out += element(f, pad, name, textAttrPairs(f, name, value), value.value);
   }
 
   return out;
@@ -876,7 +883,14 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
     out += element(f, I, 'date', [], formatXmltvDate(programme.date, { offset: false }));
   }
 
-  out += categoryElements(f, I, programme.category);
+  out += rewrittenElements(
+    f,
+    I,
+    'category',
+    'programme/category',
+    f.profile?.categories,
+    programme.category,
+  );
   out += langElements(f, I, 'keyword', programme.keyword, 'programme/keyword');
 
   if (programme.language && kept(f, 'programme/language')) {
@@ -914,7 +928,14 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
 
   out += iconElements(f, I, 'programme/icon', programme.icon);
   out += urlElements(f, I, 'programme/url', programme.url);
-  out += langElements(f, I, 'country', programme.country, 'programme/country');
+  out += rewrittenElements(
+    f,
+    I,
+    'country',
+    'programme/country',
+    f.profile?.countries,
+    programme.country,
+  );
 
   for (const episode of episodeNumElements(f, programme.episodeNum)) {
     out += element(

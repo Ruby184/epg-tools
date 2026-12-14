@@ -54,10 +54,13 @@ export { parseTitleNumbering, stripTitleSeason } from './title-numbering.js';
 export type { TitleNumbering, TitleNumberingOptions } from './title-numbering.js';
 export { DVB_GENRES, genreKey, genreOf } from './genres.js';
 export type { Genre } from './genres.js';
+export { countryCode } from './countries.js';
+export type { CountryOptions } from './countries.js';
 export { OUTPUT_PROFILE_NAMES, OUTPUT_PROFILES, resolveProfile } from './profile.js';
 export type {
   CategoryMap,
   CategoryMapper,
+  CountriesOptions,
   DropRef,
   ElementPicker,
   EpisodeNumPolicy,

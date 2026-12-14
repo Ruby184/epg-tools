@@ -255,6 +255,119 @@ describe('episodeNum', () => {
   });
 });
 
+describe('countries', () => {
+  /** Run a profile's country policy over a list. */
+  const countries = (profile: OutputProfile, values: XmltvTextValue[]): XmltvTextValue[] => {
+    const rewrite = resolveProfile(profile).countries;
+
+    return rewrite === undefined ? values : rewrite(values);
+  };
+
+  it('writes the code with no language, one country once', () => {
+    expect(
+      countries({ countries: true }, [
+        { value: 'Nemecko', lang: 'sk' },
+        { value: 'Germany', lang: 'en' },
+        { value: 'gb' },
+      ]),
+    ).toEqual([{ value: 'DE' }, { value: 'GB' }]);
+  });
+
+  it('writes its name in each language asked, as each is written canonically', () => {
+    expect(
+      countries({ countries: { languages: ['SK', 'cs', 'sk'] } }, [
+        { value: 'Germany', lang: 'en' },
+      ]),
+    ).toEqual([
+      { value: 'Nemecko', lang: 'sk' },
+      { value: 'Německo', lang: 'cs' },
+    ]);
+  });
+
+  it('reads an untagged name in the languages it writes in', () => {
+    // A source's own name for a country is often untagged, in the very
+    // language the guide is for.
+    expect(
+      countries({ countries: { languages: ['sk'] } }, [{ value: 'Nemecko' }, { value: 'DE' }]),
+    ).toEqual([{ value: 'Nemecko', lang: 'sk' }]);
+  });
+
+  it('leaves a country it cannot read as it came', () => {
+    expect(
+      countries({ countries: { languages: ['sk'] } }, [
+        { value: 'Československo', lang: 'cs' },
+        { value: 'DE' },
+      ]),
+    ).toEqual([
+      { value: 'Československo', lang: 'cs' },
+      { value: 'Nemecko', lang: 'sk' },
+    ]);
+  });
+
+  it('writes the code first and then each name, where both are asked', () => {
+    expect(
+      countries({ countries: { languages: ['sk', 'cs'], isoCode: true } }, [
+        { value: 'Germany', lang: 'en' },
+        { value: 'DE' },
+      ]),
+    ).toEqual([
+      { value: 'DE' },
+      { value: 'Nemecko', lang: 'sk' },
+      { value: 'Německo', lang: 'cs' },
+    ]);
+  });
+
+  it('writes each in its tag’s own script and variant', () => {
+    expect(
+      countries({ countries: { languages: ['zh-Hant', 'sr-Latn', 'pt-PT'] } }, [
+        { value: 'Iran', lang: 'en' },
+      ]),
+    ).toEqual([
+      { value: '伊朗', lang: 'zh-Hant' },
+      { value: 'Iran', lang: 'sr-Latn' },
+      { value: 'Irão', lang: 'pt-PT' },
+    ]);
+  });
+
+  it('keeps each text’s own attributes, however often its country is written', () => {
+    const profile: OutputProfile = { countries: true };
+
+    // One resolved profile, two programmes: the second's country is its own.
+    expect(
+      countries(profile, [{ value: 'Germany', lang: 'en', extraAttributes: { src: 'a' } }]),
+    ).toEqual([{ value: 'DE', extraAttributes: { src: 'a' } }]);
+    expect(countries(profile, [{ value: 'Germany', lang: 'en' }])).toEqual([{ value: 'DE' }]);
+    expect(
+      countries(profile, [{ value: 'Československo', lang: 'cs', extraAttributes: { src: 'b' } }]),
+    ).toEqual([{ value: 'Československo', lang: 'cs', extraAttributes: { src: 'b' } }]);
+  });
+
+  it('writes the code alone for isoCode alone, as for true', () => {
+    expect(countries({ countries: { isoCode: true } }, [{ value: 'Germany' }])).toEqual([
+      { value: 'DE' },
+    ]);
+  });
+
+  it('refuses a shape or a language it cannot write in', () => {
+    const shape =
+      'countries must be true, false, or { languages, isoCode } asking for at least one';
+
+    expect(() => resolveProfile({ countries: { languages: [] } })).toThrow(shape);
+    expect(() => resolveProfile({ countries: {} })).toThrow(shape);
+    expect(() => resolveProfile({ countries: { isoCode: false } })).toThrow(shape);
+    expect(() => resolveProfile({ countries: { isoCode: 'yes' as never } })).toThrow(shape);
+    expect(() => resolveProfile({ countries: 'sk' as never })).toThrow(shape);
+    expect(() => resolveProfile({ countries: { languages: ['sk_SK'] } })).toThrow(
+      'countries.languages must be BCP 47 language tags',
+    );
+    // Well-formed, and no language: written as it is, it would be written in
+    // whatever language the machine runs in.
+    expect(() => resolveProfile({ countries: { languages: ['cz'] } })).toThrow(
+      'countries.languages has no country names in "cz"',
+    );
+  });
+});
+
 describe('categories', () => {
   it('rewrites text to the vocabulary a consumer matches on', () => {
     // `Movie` means nothing to it; `Movie / Drama` means a film.
