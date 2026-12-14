@@ -6044,6 +6044,120 @@ describe('every call through a site’s client', () => {
     expect(asked).toEqual([404]);
   });
 
+  it('is back on its slot after an answer a site’s throwHttpErrors hands on', async () => {
+    let inside = 0;
+    let most = 0;
+
+    await grab(
+      [
+        makeBatchConfig({
+          channels: [channel('one'), channel('two')],
+          ky: {
+            retry: 0,
+            fetch: async () => new Response('', { status: 404 }),
+            // Not thrown for: ky hands the 404 on, and no hook of ours hears.
+            throwHttpErrors: (status) => status !== 404,
+          },
+          async parseDay({ channel: parsed, http, day }) {
+            await http.get(`${ANSWERING}detail`);
+
+            // Its own work after the call: on its slot, one parse at a time.
+            inside++;
+            most = Math.max(most, inside);
+            await moment(20);
+            inside--;
+
+            return [programme(`${day}T06:00:00.000Z`, parsed.siteId)];
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW, localConcurrency: 1 },
+    );
+
+    expect(most).toBe(1);
+  });
+
+  it('never spends a turn of the rate on a call given up while it waited', async () => {
+    const sent: Record<string, number> = {};
+
+    await grab(
+      [
+        makeConfig({
+          rateLimit: { requests: 1, perMs: 200 },
+          ky: {
+            retry: 0,
+            fetch: async (input) => {
+              sent[new URL((input as Request).url).pathname] = Date.now();
+
+              return new Response('{}', { headers: json });
+            },
+          },
+          async request({ http }) {
+            await http.get(`${ANSWERING}first`).json();
+            await Promise.all([
+              // Given up long before the next window: it leaves the queue.
+              http
+                .get(`${ANSWERING}given-up`, { signal: AbortSignal.timeout(30) })
+                .json()
+                .catch(() => undefined),
+              http.get(`${ANSWERING}after`).json(),
+            ]);
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(sent['/given-up']).toBeUndefined();
+    // The next window's, not the one after it.
+    expect(sent['/after']! - sent['/first']!).toBeLessThan(350);
+  });
+
+  it('lets a site read a body with a BYOB reader of its own, to the end', async () => {
+    let read = 0;
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: 0,
+            fetch: async () =>
+              new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.enqueue(new TextEncoder().encode('x'.repeat(5_000)));
+                    controller.close();
+                  },
+                }),
+              ),
+          },
+          async request({ http }) {
+            const reader = (await http.get(`${ANSWERING}epg`)).body!.getReader({ mode: 'byob' });
+            let buffer = new ArrayBuffer(1_024);
+
+            for (;;) {
+              const { done, value } = await reader.read(new Uint8Array(buffer));
+
+              if (done) {
+                break;
+              }
+
+              read += value.byteLength;
+              buffer = value.buffer;
+            }
+
+            return {};
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(read).toBe(5_000);
+  });
+
   it('writes on the slot it took back, a call ky ended without a word or not', async () => {
     class CountingCache extends MemoryCache {
       writing = 0;

@@ -179,11 +179,21 @@ interface Call {
   sent: boolean;
   timeout: number | false;
   /**
-   * Whether ky throws for an answer that is not ok — so whether one ends the
-   * call, or a retry may follow. A predicate of the site's is not asked here:
-   * ky asks it, and the call is seen to where it ends.
+   * Whether its caller stays away across the call's attempts, rather than
+   * coming back with each answer: only where ky is sure, for an answer that
+   * is not ok, to retry or to fail the call in `beforeError` — it throws for
+   * every one, and no `afterResponse` hook can hand on one of its own. Where
+   * it is not sure, the caller is back with each answer, and away again for
+   * a retry.
    */
-  throws: NonNullable<KyOptions['throwHttpErrors']>;
+  across: boolean;
+  /**
+   * Whether it can be given up before the run is — a signal of its own, a
+   * `totalTimeout` — and so waits for its turn on its own signal: one given
+   * up while it waits then leaves the queue, rather than spending a turn of
+   * the site's `rateLimit` when it comes.
+   */
+  abortable: boolean;
   /** Its caller away from what it holds while the call is on: see `leaving`. */
   away?: { end: () => void; back: Promise<unknown>; caller: Caller } | undefined;
 }
@@ -285,8 +295,11 @@ function guarded(
     waiting = undefined;
     clearTimeout(watching);
   };
-  const body = new ReadableStream<Uint8Array>(
+  // A byte stream, as undici's own is, so a reader of the site's that asks
+  // for one of its own — `getReader({ mode: 'byob' })` — still has it.
+  const body = new ReadableStream(
     {
+      type: 'bytes',
       async pull(controller) {
         waiting = performance.now();
         // Nothing kept alive for it: a body read part of the way and dropped
@@ -319,8 +332,19 @@ function guarded(
           } else if (read.done) {
             done();
             controller.close();
+            // A BYOB read waiting on the end is answered with nothing, or
+            // never answered at all.
+            controller.byobRequest?.respond(0);
           } else {
-            controller.enqueue(read.value);
+            // Handed on as its own: a byte stream takes its buffer over, and
+            // one a view shares with others is copied rather than taken.
+            const chunk = read.value as Uint8Array<ArrayBuffer>;
+
+            controller.enqueue(
+              chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+                ? chunk
+                : chunk.slice(),
+            );
           }
         } catch (error) {
           fail(error);
@@ -543,7 +567,12 @@ export function openSession(
   const stretch = <T>(
     label: string,
     task: (slot: { signal?: AbortSignal | undefined }) => Promise<T>,
-    sending: { priority?: number; given?: AbortSignal | undefined },
+    sending: {
+      priority?: number;
+      given?: AbortSignal | undefined;
+      /** The signal it waits for its turn on, where not the run's — one following it. */
+      signal?: AbortSignal | undefined;
+    },
     told: { sent: boolean; failing: boolean },
   ): Promise<T> => {
     const queued = Date.now();
@@ -553,14 +582,20 @@ export function openSession(
 
     asked ??= queued;
 
-    // The run's signal on every task, as the run's own queues have it: a
-    // waiting request is dropped on a cancel rather than started.
+    /** Whether its turn came: one dropped before it was never sent. */
+    let started = false;
+
+    // The run's signal on every task, as the run's own queues have it, or one
+    // following it: a waiting request is dropped on a cancel rather than
+    // started.
     const sent = pacing.queue.add(
       async (slot) => {
-        // Given up while it waited — a call's own signal, its `totalTimeout`:
-        // nothing sent, nothing counted, though its turn has been taken. One
-        // signal per task would drop it sooner, and cost the queue twice
-        // over for every call — see `queue.add`'s own.
+        started = true;
+
+        // Given up while it waited, and still queued on the run's signal — a
+        // call's own, its `totalTimeout`: nothing sent, nothing counted,
+        // though its turn has been taken. One that can be is queued on its
+        // own signal instead, and leaves sooner — see `Call.abortable`.
         if (sending.given?.aborted) {
           clock.dropped();
 
@@ -602,9 +637,19 @@ export function openSession(
       },
       {
         ...(sending.priority === undefined ? {} : { priority: sending.priority }),
-        ...(options.signal ? { signal: options.signal } : {}),
+        ...((sending.signal ?? options.signal) === undefined
+          ? {}
+          : { signal: sending.signal ?? options.signal }),
       },
     );
+
+    // Dropped by its own signal before its turn: waiting no more. One the
+    // run's cancel dropped is the clock's to know of — see `cancelled`.
+    sent.catch(() => {
+      if (!started && options.signal?.aborted !== true) {
+        clock.dropped();
+      }
+    });
 
     if (counted) {
       // Settled however it went — answered, or dropped by a cancel before
@@ -801,10 +846,19 @@ export function openSession(
       // One whose hooks were replaced — ky's `replaceOption` — has none of
       // its own: each attempt counted as a call, timed by ky, and over once
       // it is answered.
-      const call = made ?? { label: asking.label, sent: false, timeout: false, throws: false };
+      const call = made ?? {
+        label: asking.label,
+        sent: false,
+        timeout: false,
+        across: false,
+        abortable: false,
+      };
       const first = !call.sent;
 
-      leaving(call, asking);
+      // A caller that holds nothing has nothing to let go of.
+      if (asking.away !== holdingNothing) {
+        leaving(call, asking);
+      }
 
       return stretch(
         call.label,
@@ -818,16 +872,22 @@ export function openSession(
 
           return timed(fetch, input, sending, call);
         },
-        // ky's signal for the call, which follows the run's.
-        { priority, given: (input as Request).signal },
+        // ky's signal for the call, which follows the run's: waited on in the
+        // queue only by a call that can be given up before the run is, since
+        // one signal a task costs the queue twice over for every call.
+        {
+          priority,
+          given: (input as Request).signal,
+          ...(call.abortable ? { signal: (input as Request).signal } : {}),
+        },
         { sent: first, failing: made === undefined },
       ).then(
         async (response) => {
-          // Over where ky hands the answer on as it is: ok, or one it is told
-          // not to throw for. Otherwise ky retries, or fails the call in
+          // Over where ky hands the answer on as it is: ok, or where it may —
+          // see `across`. Otherwise ky retries, or fails the call in
           // `beforeError`, which sees to it there — or ends it some way of its
           // own, seen to as the caller's work ends.
-          if (response.ok || call.throws === false) {
+          if (response.ok || !call.across) {
             try {
               await returning(call);
             } catch (error) {
@@ -925,7 +985,12 @@ export function openSession(
               label,
               sent: false,
               timeout,
-              throws: callOptions.throwHttpErrors ?? true,
+              across:
+                (callOptions.throwHttpErrors ?? true) === true &&
+                (callOptions.hooks?.afterResponse?.length ?? 0) === 0,
+              abortable:
+                callOptions.signal !== parent.signal ||
+                (callOptions.totalTimeout !== undefined && callOptions.totalTimeout !== false),
             };
             // ky's own off — save where it is longer than the ten seconds ky
             // reads an error's body for with its own off: there ky's is left
