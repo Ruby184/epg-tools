@@ -28,6 +28,7 @@ it cannot leave a half-built site's output in the cache.
 - [Batching](#batching-how-much-one-request-covers)
 - [Asking only when it is worth it](#asking-only-when-it-is-worth-it)
 - [A published guide as a source](#a-published-guide-as-a-source)
+- [A weekly timetable as a source](#a-weekly-timetable-as-a-source)
 - [Sites that answer in one pass](#sites-that-answer-in-one-pass)
 - [HTTP settings and proxies](#http-settings-and-proxies)
 - [Rate limits and backoff](#rate-limits-and-backoff)
@@ -1540,6 +1541,120 @@ What it does **not** do is configure anything. The `.conf` file is yours to
 write, or the grabber's own `--configure` to write: there are three dialects of
 it among six working grabbers, and nobody has automated that walk in twenty
 years.
+
+## A weekly timetable as a source
+
+A loop channel, a barker, a local station that prints its week and publishes no
+guide: their listings are a timetable to read off, not data to fetch. Say what is
+on when, and each day asked for is written from it:
+
+```ts
+import { defineGridSite } from 'epg-tools/grabber';
+
+sites: [
+  defineGridSite({
+    site: 'loop',
+    channels: [{ siteId: 'promo', xmltvId: 'Promo.sk', name: 'Promo' }],
+    grid: ({ weekday }) =>
+      weekday <= 5
+        ? [
+            { at: '06:00', minutes: 960, title: 'Weekday loop' },
+            { at: '22:00', minutes: 480, title: 'Night loop', rerun: true },
+          ]
+        : [{ at: '08:00', minutes: 960, title: 'Weekend loop', desc: 'Highlights of the week.' }],
+  }),
+],
+```
+
+`grid` is asked once for each channel-day, with the `channel`, the `day` as
+`YYYY-MM-DD` — for a holiday or a one-off — its `weekday` as ISO counts it, `1`
+for Monday through `7` for Sunday, the run's `signal`, and the `payload` of [a
+`request`](#a-timetable-the-site-publishes). It answers with slots in any order,
+or a promise of them for a timetable read from a file. A slot is
+`at`, `minutes` and `title`, with a `desc`, and `premiere` and `rerun` for
+`<premiere/>` and `<previously-shown/>`.
+
+`at` is a time of day as [a parse's `at`](#times-of-day) reads one: on the site's
+`dayZone` clock, the run's unless it names another, and past `23:59`, up to
+`47:59`, for a night that runs on — `25:30` on Friday is half past one on
+Saturday morning. `minutes` are of time, not of the wall clock, so a slot running
+through the night the clocks change ends an hour earlier or later by them; a slot
+runs a day at most. One at a time the clock skips, the night it goes forward, is
+left out and noted: read as the hour after, it would start with that hour's own
+slot, and the guide would make one programme of the two.
+
+**A slot is filed under the day it starts**, as the published-guide adapters file
+a programme: Friday's `25:30` is Saturday's. So the grid is asked about the day
+before the window's first as well, for what it wrote past that midnight. A grid
+with nothing to say about it, one that throws for a date outside the timetable it
+keeps, has nothing there, and the day after is noted as maybe short of its first
+hours — as it is after a day of the window the grid failed for. What is wrong
+with a slot written past midnight is said by the day that files it, and not at
+all where that day is not written. A guide that begins at midnight starts
+with what starts from then: a slot that began the evening before and is still on
+is not in it, as with any source whose listings do not repeat the programme
+spanning midnight.
+
+**What cannot be placed is left out and said**, once a pass however many
+channel-days the grid gives it for: a slot with no title, an `at` that is no time
+of day or starts after the next day, `minutes` that are not a number, or a length
+that is none or more than a day. A `desc` that is not text, or a `premiere` or
+`rerun` that is not `true` or `false`, is left off its slot and said; a blank
+`desc`, or a `null` one of those three, is none. A channel-day the grid throws
+for, or answers with something other than a list, fails alone — `FAILED [loop]
+one.sk 2026-09-07: …`, as a channel-day whose `parseDay` throws — and the rest are
+written.
+
+Nothing is requested but what [a `request`](#a-timetable-the-site-publishes) asks
+for, and every run writes its whole window afresh — a cache write a channel-day,
+and a request a run — so an edited timetable shows on the next run rather than
+as the days cached before go stale. The default that does it,
+`staleness: { maxAgeDays: -Infinity, emptyMaxAgeDays: -Infinity }`, counts every
+entry as stale however lately it was written. A `staleness` of the site's own
+replaces it rather than adding to it, so `{ maxAgeDays: 1 }` alone is a cache
+again.
+
+### A timetable the site publishes
+
+A station that puts its week on a page has a timetable to fetch, and it is
+fetched as a basic site fetches: a `request`, whose answer every `grid` call is
+handed as its `payload`, as [`parseDay`](#requests-and-parsing) is.
+
+```ts
+defineGridSite({
+  site: 'tvr.sk',
+  channels: [{ siteId: 'tvr', xmltvId: 'TVR.sk' }],
+  ky: { prefix: 'https://www.tvr.sk' },
+  async request({ http }) {
+    // Whatever shape suits the grid: here, each weekday's slots.
+    return parseWeek(await http.get('program').text());
+  },
+  grid: ({ weekday, payload }) => payload[weekday] ?? [],
+});
+```
+
+It is called once a pass, before the grid is asked about anything, with what a
+`'both'`-batched request is given — every stale channel-day, `http`, `paced`,
+`state`, `remember` — and `payload` is typed from what it returns, as long as
+`request` is written above `grid`, as a basic site's is above its `parseDay`:
+TypeScript reads the options in order. Its calls through `http` are the site's:
+paced by its `concurrency` and `rateLimit`, held by a `429`, sent with its
+headers, proxy and retry, and counted in `site:done` as `'request'` unless
+`requestLabel` names them — and a `paced` call without a label as `'paced'`, as a
+basic request's is. A channel with a page of its own is a `Promise.all` over
+`channels` inside it, which the site's queue paces.
+
+Its types, written out, are `defineGridSite<TRaw, TData>` — what `request`
+returns first, as on `defineSiteConfig` — and `defineGridSite<TData>` for a grid
+without one, as on every other adapter. A `TRaw` named with no `request` to give
+it is refused rather than typing a `payload` that never comes.
+
+It failing fails every channel-day of the pass, as a request fails what it
+covered, and leaves what is cached as it was: a site that is down for a night
+leaves the guide its last good week rather than a gap. And since every run writes
+its window afresh, it is one request a run; a timetable worth keeping between
+runs is [`remember`](#a-programmes-details-asked-once)ed inside it, with an
+`until` that lets a changed one through.
 
 ## Sites that answer in one pass
 

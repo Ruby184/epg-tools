@@ -24,6 +24,7 @@ import {
   grabEvery,
   defineConfig,
   defineCommandSite,
+  defineGridSite,
   defineSchedulesDirectSite,
   defineSiteConfig,
   defineTvGrabCommandSite,
@@ -36,6 +37,7 @@ import {
 } from '../src/main.js';
 import type {
   GrabberChannel,
+  GridSlot,
   CacheCodec,
   CacheDriver,
   CacheDriverFactory,
@@ -404,6 +406,33 @@ export const fromAGrabber = defineTvGrabCommandSite({
   site: 'fi.tv_grab',
   command: 'tv_grab_fi',
   configFile: 'fi.conf',
+});
+
+// --- docs/site-config.md: A weekly timetable as a source --------------------
+export const fromATimetable = defineGridSite({
+  site: 'loop',
+  channels: [{ siteId: 'promo', xmltvId: 'Promo.sk', name: 'Promo' }],
+  grid: ({ weekday }) =>
+    weekday <= 5
+      ? [
+          { at: '06:00', minutes: 960, title: 'Weekday loop' },
+          { at: '22:00', minutes: 480, title: 'Night loop', rerun: true },
+        ]
+      : [{ at: '08:00', minutes: 960, title: 'Weekend loop', desc: 'Highlights of the week.' }],
+});
+
+// --- docs/site-config.md: A timetable the site publishes --------------------
+declare function parseWeek(html: string): Record<number, GridSlot[]>;
+
+export const fromAPublishedTimetable = defineGridSite({
+  site: 'tvr.sk',
+  channels: [{ siteId: 'tvr', xmltvId: 'TVR.sk' }],
+  ky: { prefix: 'https://www.tvr.sk' },
+  async request({ http }) {
+    // Whatever shape suits the grid: here, each weekday's slots.
+    return parseWeek(await http.get('program').text());
+  },
+  grid: ({ weekday, payload }) => payload[weekday] ?? [],
 });
 
 // --- docs/site-config.md: From Schedules Direct -----------------------------
