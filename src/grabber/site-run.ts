@@ -1101,6 +1101,14 @@ export class SiteRun {
     const writes: Promise<void>[] = [];
     /** Channel-days the pass said were unchanged, kept once it ends cleanly. */
     const keeping: Pair[] = [];
+    /** Channel-days the pass yielded an error for, which nothing after it unsays. */
+    const failed = new Set<string>();
+    /**
+     * Channel-days the pass has handed over to be written — as it hands them,
+     * not as the write gets its turn of the local queue, which may be after the
+     * next emission has come.
+     */
+    const wrote = new Set<string>();
     const asking = this.#revalidationFor(request);
     let ignored = 0;
     let failure: unknown;
@@ -1108,6 +1116,7 @@ export class SiteRun {
     let span: { channels: string[]; days: string[] } | undefined;
 
     const write = (pair: Pair, programmes: ParsedProgramme[]): void => {
+      wrote.add(`${pair.channel.xmltvId}|${pair.day}`);
       writes.push(
         this.#storeStreamed(pair.channel, pair.day, programmes).catch((error: unknown) => {
           this.#fail(pair.channel, pair.day, error);
@@ -1156,27 +1165,51 @@ export class SiteRun {
                 const id = `${channel?.xmltvId}|${day}`;
                 const pair = owed.get(id);
 
-                if (pair === undefined) {
-                  if (this.#written.has(id) && emission.unchanged !== true) {
-                    // Said again: added to what the earlier emission wrote,
-                    // rather than put in its place. A document not grouped by
-                    // channel.
-                    write({ channel, day }, emission.programmes);
+                if (pair !== undefined) {
+                  owed.delete(id);
+
+                  if (emission.error !== undefined) {
+                    // Failed alone, as a parse that throws fails its channel-day:
+                    // what is cached for it stays, and the pass goes on.
+                    failed.add(id);
+                    this.#fail(pair.channel, pair.day, emission.error);
+                  } else if (emission.unchanged === true) {
+                    // Nothing to write: the pass says what is cached still
+                    // stands. Held until the stream ends, since a pass that then
+                    // fails has not vouched for anything.
+                    keeping.push(pair);
                   } else {
-                    // A channel-day nobody asked about — one already fresh in
-                    // the cache, a channel outside the list, or an emission that
-                    // makes no sense. Counted, and reported once at the end.
+                    write(pair, emission.programmes);
+                  }
+                } else if (failed.has(id)) {
+                  // Failed already, which nothing said after it undoes.
+                  ignored++;
+                } else if (emission.error !== undefined) {
+                  const kept = keeping.findIndex(
+                    (each) => `${each.channel.xmltvId}|${each.day}` === id,
+                  );
+
+                  if (kept !== -1 || wrote.has(id)) {
+                    // An error after it was kept or written: failed all the
+                    // same, in the count and the log. One kept is kept no longer;
+                    // what was written stays, as it does when a stream throws
+                    // after writing it.
+                    if (kept !== -1) keeping.splice(kept, 1);
+
+                    failed.add(id);
+                    this.#fail(channel, day, emission.error);
+                  } else {
                     ignored++;
                   }
-                } else if (emission.unchanged === true) {
-                  // Nothing to write: the pass says what is cached still stands.
-                  // Held until the stream ends, since a pass that then fails has
-                  // not vouched for anything.
-                  owed.delete(id);
-                  keeping.push(pair);
+                } else if (wrote.has(id) && emission.unchanged !== true) {
+                  // Said again: added to what the earlier emission wrote, rather
+                  // than put in its place. A document not grouped by channel.
+                  write({ channel, day }, emission.programmes);
                 } else {
-                  owed.delete(id);
-                  write(pair, emission.programmes);
+                  // A channel-day nobody asked about — one already fresh in the
+                  // cache, a channel outside the list, or an emission that makes
+                  // no sense. Counted, and reported once at the end.
+                  ignored++;
                 }
 
                 // Backpressure, and the only thing holding the parser back:

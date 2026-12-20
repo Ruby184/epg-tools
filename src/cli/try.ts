@@ -450,6 +450,11 @@ export async function tryChannelDay(
         continue;
       }
 
+      if (emission.error !== undefined) {
+        // Failed, as a parse that throws fails it.
+        throw emission.error;
+      }
+
       if (emission.unchanged === true) {
         // Which a try cannot honour: there is nothing cached to keep, because
         // nothing here has a cache worth the name.

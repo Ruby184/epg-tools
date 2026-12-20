@@ -1585,8 +1585,9 @@ What the grab does with each channel-day:
 |---|---|
 | one it **asked** for | written, counted and logged, exactly as a parsed one is |
 | one it did **not** ask for — already fresh, or a channel nobody asked about | ignored, and counted in one line at the end |
-| yielded **again** | added to what the earlier emission wrote, so a document that is not grouped by channel costs a second write rather than the programmes it already reported |
+| yielded **again** | added to what the earlier emission wrote, so a document that is not grouped by channel costs a second write rather than the programmes it already reported — unless it has been yielded with an `error`, which nothing after it undoes |
 | yielded as `{ channel, day, unchanged: true }` | left exactly as it is — see [asking only when it is worth it](#asking-only-when-it-is-worth-it). Counted in `unchanged`; a channel-day with nothing cached cannot be kept and is reported as a failure |
+| yielded as `{ channel, day, error }` | failed alone, as a channel-day whose `parseDay` throws: an `entry:failed` with that error, counted in `failed`, and what is cached for it left as it was. The rest of the pass goes on. After it was said to be unchanged it is kept no longer; after it was written it is failed all the same, though what was written stays — as it does when a stream throws after writing it |
 | **never** yielded, after a clean end | written **empty** — the source went through its whole answer and had nothing to say, which is what `parseDay` returning `[]` means too |
 
 That last row is the one to design around: **a stream that cannot finish must
@@ -1594,7 +1595,9 @@ throw.** Ending quietly is read as "that was the whole answer", so a download cu
 off half way would cache "nothing on" for every channel-day it never reached.
 Throwing fails exactly those and writes nothing — which, for anything built on
 Node streams, means being careful that a broken pipe surfaces as a rejection
-rather than as an end of iteration.
+rather than as an end of iteration. One channel-day the pass cannot have, where
+the rest can be had, is yielded with its `error` rather than thrown for: a throw
+fails every channel-day not yet yielded, and reports the whole pass as failed.
 
 ### A pass paces its own requests
 

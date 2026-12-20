@@ -3961,6 +3961,109 @@ describe('a stream that says nothing has changed', () => {
     });
   });
 
+  it('fails a channel-day it yields an error for alone, keeping what is cached for it', async () => {
+    const cache = cacheWithBoth();
+    const events: EpgEvent[] = [];
+    const summary = await grab(
+      [
+        site(async function* ({ channelDays }) {
+          const [first, second] = channelDays;
+
+          yield { channel: first!.channel, day: first!.day, error: new Error('no listing for a') };
+          yield {
+            channel: second!.channel,
+            day: second!.day,
+            programmes: [programme(`${TODAY}T06:00:00.000Z`, second!.channel.siteId)],
+          };
+        }),
+      ],
+      { cache, now: NOW, reporter: (event) => events.push(event) },
+    );
+
+    expect(summary.failed).toBe(1);
+    expect(summary.fetched).toBe(1);
+    // That channel-day's own failure, not the pass's: no request:failed.
+    expect(events.filter((event) => event.type === 'request:failed')).toEqual([]);
+    expect(
+      events.flatMap((event) =>
+        event.type === 'entry:failed'
+          ? [[event.channelId, event.day, errorMessage(event.error)]]
+          : [],
+      ),
+    ).toEqual([['a', TODAY, 'no listing for a']]);
+    // Untouched, as a channel-day whose parse throws is.
+    expect(cache.get({ site: 'stream.example', channelId: 'a', day: TODAY })?.meta).toEqual({
+      grabbedAt: '2026-07-16T09:00:00.000Z',
+      programmeCount: 2,
+    });
+  });
+
+  it('fails a channel-day it yields an error for after writing it, keeping what it wrote', async () => {
+    const cache = cacheWithBoth();
+    const events: EpgEvent[] = [];
+    const summary = await grab(
+      [
+        site(async function* ({ channelDays }) {
+          const [first] = channelDays;
+
+          // A document not grouped by channel, whose second part for `a` breaks.
+          yield {
+            channel: first!.channel,
+            day: first!.day,
+            programmes: [programme(`${TODAY}T06:00:00.000Z`, 'a')],
+          };
+          yield {
+            channel: first!.channel,
+            day: first!.day,
+            error: new Error('second half broken'),
+          };
+          // And nothing after the error unsays it.
+          yield {
+            channel: first!.channel,
+            day: first!.day,
+            programmes: [programme(`${TODAY}T09:00:00.000Z`, 'a')],
+          };
+        }),
+      ],
+      { cache, now: NOW, reporter: (event) => events.push(event) },
+    );
+
+    expect(summary.failed).toBe(1);
+    expect(
+      events.flatMap((event) =>
+        event.type === 'entry:failed' ? [[event.channelId, errorMessage(event.error)]] : [],
+      ),
+    ).toEqual([['a', 'second half broken']]);
+    // What it wrote before the error stays, as when a stream throws after it.
+    expect(
+      cache.get({ site: 'stream.example', channelId: 'a', day: TODAY })?.meta.programmeCount,
+    ).toBe(1);
+  });
+
+  it('fails a channel-day it yields an error for after saying it is unchanged', async () => {
+    const cache = cacheWithBoth();
+    const summary = await grab(
+      [
+        site(async function* ({ channelDays }) {
+          const [first, second] = channelDays;
+
+          yield { channel: first!.channel, day: first!.day, unchanged: true };
+          yield { channel: first!.channel, day: first!.day, error: new Error('it was not') };
+          yield { channel: second!.channel, day: second!.day, unchanged: true };
+        }),
+      ],
+      { cache, now: NOW },
+    );
+
+    expect(summary.failed).toBe(1);
+    expect(summary.unchanged).toBe(1);
+    // Untouched, as keeping it would have left it too.
+    expect(cache.get({ site: 'stream.example', channelId: 'a', day: TODAY })?.meta).toEqual({
+      grabbedAt: '2026-07-16T09:00:00.000Z',
+      programmeCount: 2,
+    });
+  });
+
   it('mixes kept and written channel-days in one pass', async () => {
     const cache = cacheWithBoth();
     const summary = await grab(

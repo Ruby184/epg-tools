@@ -1005,7 +1005,8 @@ export interface SiteConfig<
 
 /**
  * What a {@link StreamSiteConfig.stream} says it found: one channel-day, and
- * either the programmes on it or word that what is cached still stands.
+ * the programmes on it, word that what is cached still stands, or why it could
+ * not be had.
  *
  * The channel is one of the context's own — the site looks up whatever its source
  * called the channel and hands back the {@link GrabberChannel} it belongs to, so
@@ -1018,6 +1019,7 @@ export type StreamedChannelDay<TData = unknown> =
       day: string;
       programmes: ParsedProgramme[];
       unchanged?: false;
+      error?: undefined;
     }
   | {
       channel: GrabberChannel<TData>;
@@ -1033,6 +1035,27 @@ export type StreamedChannelDay<TData = unknown> =
        * reported as a failure rather than quietly left out of the guide.
        */
       unchanged: true;
+      error?: undefined;
+    }
+  | {
+      channel: GrabberChannel<TData>;
+      day: string;
+      programmes?: undefined;
+      unchanged?: undefined;
+      /**
+       * Why this channel-day could not be had — anything but `undefined`.
+       *
+       * It fails alone, as a `parseDay` that throws fails its channel-day: an
+       * `entry:failed` with this as its error, counted in `failed`, and what is
+       * cached for it left as it was. The rest of the pass goes on, where a
+       * stream that throws fails everything it had not yet yielded.
+       *
+       * Yielded after the channel-day was said to be unchanged, it is kept no
+       * longer; after it was written, it is failed all the same, though what was
+       * written stays, as when a stream throws after writing it. Nothing yielded
+       * for it after the error is written.
+       */
+      error: NonNullable<unknown> | null;
     };
 
 /**
@@ -1081,6 +1104,8 @@ export interface StreamContext<TData = unknown> extends ChannelsDaysRequestConte
  * - one yielded **again** has its programmes added to what the earlier emission
  *   wrote, so a document that turns out not to be grouped by channel costs a
  *   second write rather than the programmes it already reported;
+ * - one yielded with an **error** fails alone, as a channel-day whose
+ *   `parseDay` throws does, and the rest of the pass goes on;
  * - one **never** yielded, once the stream ends cleanly, is written empty — the
  *   source has been through its whole answer and had nothing to say about it,
  *   which is what `parseDay` returning `[]` means too.

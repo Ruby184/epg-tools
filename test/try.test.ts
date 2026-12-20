@@ -344,6 +344,22 @@ describe('epg try', () => {
     expect(out).toContain('a stream site');
   });
 
+  it('fails a stream`s channel-day as a parse that throws fails it', async () => {
+    const config = configWith(
+      defineStreamSiteConfig({
+        site: 'stream.example',
+        channels: [{ xmltvId: 'one', siteId: '1' }],
+        async *stream({ channelDays }) {
+          for (const { channel, day } of channelDays) {
+            yield { channel, day, error: new Error('no listing today') };
+          }
+        },
+      }),
+    );
+
+    await expect(run(config, 'stream.example', 'one')).rejects.toThrow('no listing today');
+  });
+
   it('refuses a paced label a run would refuse, rather than working only here', async () => {
     const config = configWith(
       defineSiteConfig({
