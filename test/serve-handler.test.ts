@@ -872,3 +872,325 @@ describe('serve.server', () => {
     await expect(fetch(server.url)).rejects.toThrow();
   });
 });
+
+describe('a handler’s programmes()', () => {
+  /** A programme of `channel` from `hour` to `hour + 1`, with a description. */
+  function hourOf(
+    channel: string,
+    hour: number,
+    title = `${channel} at ${String(hour)}`,
+  ): XmltvProgramme {
+    const two = String(hour).padStart(2, '0');
+    const next = String(hour + 1).padStart(2, '0');
+
+    return {
+      channel,
+      start: new Date(`${DAY}T${two}:00:00.000Z`),
+      stop: new Date(`${DAY}T${next}:00:00.000Z`),
+      title: [{ value: title }],
+      desc: [{ value: 'What it is about.' }],
+      icon: [{ src: '/stills/one.jpg' }],
+      extraAttributes: { catchup: 'yes' },
+    };
+  }
+
+  /** Every group it hands over, read through. */
+  async function all(
+    handler: GuideHandler,
+    query: Parameters<GuideHandler['programmes']>[0],
+  ): Promise<{ channel: string; titles: string[] }[]> {
+    const groups: { channel: string; titles: string[] }[] = [];
+
+    for await (const { channel, programmes } of handler.programmes(query)) {
+      groups.push({ channel: channel.id, titles: programmes.map((p) => p.title[0]!.value) });
+    }
+
+    return groups;
+  }
+
+  it('hands over the channels asked about, in the guide’s order, with what the guide has for them', async () => {
+    const handler = await handlerFor(
+      configFor(['one', 'two', 'three']),
+      await cacheWith({
+        one: [hourOf('one', 6), hourOf('one', 8)],
+        two: [hourOf('two', 7)],
+        three: [hourOf('three', 9)],
+      }),
+    );
+
+    // Asked in another order, and one twice: the guide's order, each once.
+    expect(await all(handler, { channels: ['three', 'one', 'three'] })).toEqual([
+      { channel: 'one', titles: ['one at 6', 'one at 8'] },
+      { channel: 'three', titles: ['three at 9'] },
+    ]);
+  });
+
+  it('hands over what is on at the start of the stretch, and nothing that starts at its end', async () => {
+    const handler = await handlerFor(
+      configFor(['one']),
+      await cacheWith({ one: [hourOf('one', 5), hourOf('one', 6), hourOf('one', 7)] }),
+    );
+
+    // 06:30 to 07:00: the 06:00 programme is on; the 07:00 one starts at the end.
+    expect(
+      await all(handler, {
+        channels: ['one'],
+        from: new Date(`${DAY}T06:30:00.000Z`),
+        to: new Date(`${DAY}T07:00:00.000Z`),
+      }),
+    ).toEqual([{ channel: 'one', titles: ['one at 6'] }]);
+  });
+
+  it('hands over a channel with nothing on in the stretch, and nothing of one the guide does not have', async () => {
+    const handler = await handlerFor(
+      configFor(['one', 'two']),
+      await cacheWith({ one: [hourOf('one', 6)], two: [] }),
+    );
+
+    expect(await all(handler, { channels: ['two', 'nope'] })).toEqual([
+      { channel: 'two', titles: [] },
+    ]);
+  });
+
+  it('reads nothing for an empty list, or for channels outside the config’s own selection', async () => {
+    let reads = 0;
+    const cache = await cacheWith({ one: [hourOf('one', 6)] });
+    const counting = new Proxy(cache, {
+      get(store, name) {
+        const found = Reflect.get(store, name, store) as unknown;
+
+        if (name === 'read' && typeof found === 'function') {
+          return (...args: unknown[]) => {
+            reads++;
+
+            return (found as (...a: unknown[]) => unknown).apply(store, args);
+          };
+        }
+
+        return typeof found === 'function' ? found.bind(store) : found;
+      },
+    }) as CacheStore;
+    const handler = await handlerFor({ ...configFor(['one', 'two']), channels: ['one'] }, counting);
+
+    expect(await all(handler, { channels: [] })).toEqual([]);
+    expect(await all(handler, { channels: ['two'] })).toEqual([]);
+    expect(reads).toBe(0);
+  });
+
+  it('reads a derived channel’s source, and hands over only the channel asked about', async () => {
+    const handler = await handlerFor(
+      { ...configFor(['one']), derived: [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }] },
+      await cacheWith({ one: [hourOf('one', 6)] }),
+    );
+    const groups: { id: string; starts: string[] }[] = [];
+
+    for await (const { channel, programmes } of handler.programmes({ channels: ['one.plus1'] })) {
+      groups.push({ id: channel.id, starts: programmes.map((p) => p.start.toISOString()) });
+    }
+
+    expect(groups).toEqual([{ id: 'one.plus1', starts: [`${DAY}T07:00:00.000Z`] }]);
+  });
+
+  it('shapes them as the guide is shaped — its profile and extensions — but resolves no url', async () => {
+    const handler = await handlerFor(
+      {
+        ...configFor(['one']),
+        profile: { drop: ['programme/desc'] },
+        extensions: false,
+        serve: { baseUrl: 'https://pi.local/' },
+      },
+      await cacheWith({ one: [hourOf('one', 6)] }),
+    );
+    const [group] = await (async () => {
+      const groups = [];
+
+      for await (const found of handler.programmes({ channels: ['one'] })) {
+        groups.push(found);
+      }
+
+      return groups;
+    })();
+    const [shaped] = group!.programmes;
+
+    expect(shaped!.desc).toBeUndefined();
+    expect(shaped!.extraAttributes).toBeUndefined();
+    // As the source gave it: there is no host asking to resolve it against.
+    expect(shaped!.icon).toEqual([{ src: '/stills/one.jpg' }]);
+    expect(group!.channel.displayName).toEqual([{ value: 'one' }]);
+  });
+
+  it('hands over a derived channel’s source asked for alone, as the guide writes it', async () => {
+    // The config selects only the `+1`; its source is in the guide all the same.
+    const handler = await handlerFor(
+      {
+        ...configFor(['one', 'two']),
+        channels: ['one.plus1'],
+        derived: [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }],
+      },
+      await cacheWith({ one: [hourOf('one', 6)], two: [hourOf('two', 6)] }),
+    );
+
+    expect(await all(handler, { channels: ['one'] })).toEqual([
+      { channel: 'one', titles: ['one at 6'] },
+    ]);
+    // And nothing of a channel the selection leaves out of the guide.
+    expect(await all(handler, { channels: ['two'] })).toEqual([]);
+  });
+
+  it('files every programme under its own channel, filler blocks at the edges included', async () => {
+    const handler = await handlerFor(
+      { ...configFor(['one', 'two']), merge: { fillGaps: { edges: true, title: 'Nothing on' } } },
+      await cacheWith({ one: [hourOf('one', 6)], two: [hourOf('two', 7)] }),
+    );
+    const groups: { id: string; channels: string[]; titles: string[] }[] = [];
+
+    for await (const { channel, programmes } of handler.programmes({ channels: ['one', 'two'] })) {
+      groups.push({
+        id: channel.id,
+        channels: [...new Set(programmes.map((p) => p.channel))],
+        titles: programmes.map((p) => p.title[0]!.value),
+      });
+    }
+
+    expect(groups.map((group) => [group.id, group.channels])).toEqual([
+      ['one', ['one']],
+      ['two', ['two']],
+    ]);
+    // The last channel keeps its trailing blocks too.
+    expect(groups[1]!.titles.at(-1)).toBe('Nothing on');
+    expect(groups[0]!.titles.at(-1)).toBe('Nothing on');
+  });
+
+  it('shapes the channel as the guide shapes it', async () => {
+    const config = configFor(['one']);
+    const handler = await handlerFor(
+      {
+        ...config,
+        sites: [
+          {
+            ...(config.sites[0] as object),
+            channels: [{ xmltvId: 'one', siteId: 'one', name: 'One', logo: '/logos/one.png' }],
+          } as EpgConfig['sites'][number],
+        ],
+        profile: { drop: ['channel/icon'] },
+      },
+      await cacheWith({ one: [hourOf('one', 6)] }),
+    );
+
+    for await (const { channel } of handler.programmes({ channels: ['one'] })) {
+      expect(channel.icon).toBeUndefined();
+      expect(channel.displayName).toEqual([{ value: 'One' }]);
+    }
+  });
+
+  it('leaves out what ends as the stretch begins, and a stop-less programme that started before it', async () => {
+    const handler = await handlerFor(
+      // No stop filled in from the next start, so one of them keeps none.
+      { ...configFor(['one']), merge: { fillStop: false } },
+      await cacheWith({
+        one: [
+          hourOf('one', 5),
+          {
+            channel: 'one',
+            start: new Date(`${DAY}T06:00:00.000Z`),
+            title: [{ value: 'no stop, before' }],
+          },
+          {
+            channel: 'one',
+            start: new Date(`${DAY}T08:00:00.000Z`),
+            title: [{ value: 'no stop, after' }],
+          },
+        ],
+      }),
+    );
+
+    expect(
+      await all(handler, {
+        channels: ['one'],
+        from: new Date(`${DAY}T06:00:00.000Z`),
+        to: new Date(`${DAY}T09:00:00.000Z`),
+      }),
+    ).toEqual([{ channel: 'one', titles: ['no stop, after'] }]);
+  });
+
+  it('stops the merge when its signal is aborted part way through', async () => {
+    const handler = await handlerFor(
+      configFor(['one', 'two', 'three']),
+      await cacheWith({
+        one: [hourOf('one', 6)],
+        two: [hourOf('two', 6)],
+        three: [hourOf('three', 6)],
+      }),
+    );
+    const stop = new AbortController();
+    const read: string[] = [];
+
+    await expect(
+      (async () => {
+        for await (const { channel } of handler.programmes({
+          channels: ['one', 'two', 'three'],
+          signal: stop.signal,
+        })) {
+          read.push(channel.id);
+          stop.abort(new Error('called off'));
+        }
+      })(),
+    ).rejects.toThrow('called off');
+
+    expect(read).not.toContain('three');
+  });
+
+  it('says nothing a merge for the guide would', async () => {
+    const run = collect();
+    const handler = await handlerFor(
+      configFor(['one']),
+      await cacheWith({ one: [hourOf('one', 6)] }),
+      { reporter: run.reporter },
+    );
+
+    await all(handler, { channels: ['one', 'nope'] });
+
+    expect(run.events.filter((event) => event.type.startsWith('merge:'))).toEqual([]);
+  });
+
+  it('stops where its reader stops, and rejects when its signal is aborted', async () => {
+    const handler = await handlerFor(
+      configFor(['one', 'two']),
+      await cacheWith({ one: [hourOf('one', 6)], two: [hourOf('two', 6)] }),
+    );
+    const read: string[] = [];
+
+    for await (const { channel } of handler.programmes({ channels: ['one', 'two'] })) {
+      read.push(channel.id);
+      break;
+    }
+
+    expect(read).toEqual(['one']);
+
+    const stop = new AbortController();
+
+    stop.abort(new Error('called off'));
+
+    await expect(all(handler, { channels: ['one'], signal: stop.signal })).rejects.toThrow(
+      'called off',
+    );
+  });
+
+  it('rejects where the guide would have answered 500', async () => {
+    const cache = await cacheWith({ one: [hourOf('one', 6)] });
+    const broken = new Proxy(cache, {
+      get(store, name) {
+        if (name === 'read') {
+          return () => Promise.reject(new Error('the disk is gone'));
+        }
+
+        const found = Reflect.get(store, name, store) as unknown;
+
+        return typeof found === 'function' ? found.bind(store) : found;
+      },
+    }) as CacheStore;
+    const handler = await handlerFor(configFor(['one']), broken);
+
+    await expect(all(handler, { channels: ['one'] })).rejects.toThrow('the disk is gone');
+  });
+});

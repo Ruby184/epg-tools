@@ -32,11 +32,14 @@ import { covered, resolveSites } from '../grabber/channels.js';
 import { siteWindow } from '../grabber/site.js';
 import { threadCount } from '../grabber/thread.js';
 import type { AnySiteConfig, GrabberChannel } from '../grabber/types.js';
-import { generateGuide } from '../merge/guide.js';
+import { generateGuide, prepareGuide } from '../merge/guide.js';
 import { channelSelection, configured } from '../merge/select.js';
 import type { BuildGuideOptions, DerivedChannel, GuideContext } from '../merge/types.js';
 import type { XmltvDocumentMeta } from '../xmltv/types.js';
 import { outputOptions } from '../xmltv/serialize.js';
+import { byChannel, channelsIn, shaped, within } from '../merge/stages.js';
+import { shapingOf } from '../xmltv/shape.js';
+import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { GuideOutputOptions } from '../xmltv/serialize.js';
 import type { GuideCached, NextGrab } from './schedule.js';
 
@@ -241,6 +244,28 @@ export interface GuideHealth {
  */
 export type GuideRoute = 'guide' | 'health';
 
+/** Which channels' programmes to hand over, and over what stretch of time — see {@link GuideHandler.programmes}. */
+export interface GuideProgrammesQuery {
+  /**
+   * The channels, by the ids the guide writes — derived channels included. One
+   * the guide does not have yields nothing, and an empty list reads nothing at
+   * all.
+   */
+  channels: readonly string[];
+  /** Only what is still on at this instant or later: a programme whose stop — or start, with none — is after it. */
+  from?: Date;
+  /** Only what starts before this instant. */
+  to?: Date;
+  /** Stops the merge, which also stops when the reading stops. */
+  signal?: AbortSignal;
+}
+
+/** One channel as the served guide has it, and its programmes in the stretch asked about. */
+export interface GuideChannelProgrammes {
+  channel: XmltvChannel;
+  programmes: XmltvProgramme[];
+}
+
 /**
  * One request, in the terms answering it actually needs.
  *
@@ -435,6 +460,39 @@ export interface GuideHandler {
    * says so, so set `serve.compress: false` if the app compresses for itself.
    */
   fastify(route?: GuideRoute): (request: ReplyingRequest, reply: Replying) => Promise<unknown>;
+  /**
+   * The programmes of a few channels, as data: what the served guide has for
+   * them — the same snapshot of the cache, merge, transforms, window and output
+   * profile — over the stretch asked about, a channel at a time in the guide's
+   * order, with its `<channel>` element.
+   *
+   * For an app answering one channel at a time what the guide answers in bulk —
+   * a player asking what is on now and next, or for a channel's week — without
+   * writing the whole guide out to read it back in. Only the channels asked
+   * about are read, every day of the window for each, so what comes back is
+   * what the guide says of them and not an approximation of it:
+   *
+   * ```ts
+   * for await (const { channel, programmes } of handler.programmes({
+   *   channels: ['jednotka.sk'],
+   *   from: new Date(),
+   *   to: new Date(Date.now() + 3 * 3_600_000),
+   * })) {
+   *   // channel.id, programmes[0].title …
+   * }
+   * ```
+   *
+   * The url of no picture is resolved — there is no host asking, so no
+   * `baseUrl` to resolve it against — and a channel the guide has with nothing
+   * on in the stretch comes back with no programmes. Each channel comes as the
+   * guide writes it: once, and under `channelStrategy: 'keep-all'` once for each
+   * site carrying it. Not counted against
+   * `concurrency`, and says nothing a merge for the guide would: a player
+   * polling one channel is not a guide served, and should not wait behind one.
+   * Unlike `answer`, it rejects on a failure — it is a call for data rather than
+   * a request to reply to.
+   */
+  programmes(query: GuideProgrammesQuery): AsyncIterable<GuideChannelProgrammes>;
   /** Where the guide answers when it routes for itself — `serve.path`. */
   readonly guidePath: string;
   /** Where the health check answers, or `false` — `serve.health`. */
@@ -1991,7 +2049,42 @@ export async function createGuideHandler(
     options.signal?.addEventListener('abort', () => void close(), { once: true });
   }
 
+  /** See {@link GuideHandler.programmes}. */
+  async function* programmes(query: GuideProgrammesQuery): AsyncGenerator<GuideChannelProgrammes> {
+    if (query.channels.length === 0) {
+      return;
+    }
+
+    query.signal?.throwIfAborted();
+
+    const now = options.now ?? new Date();
+    const asked = new Set(query.channels);
+    const { sites, derived, meta } = await current(now);
+    const guide = await prepareGuide({
+      ...guideOptions(now, sites, derived, meta),
+      // The ones asked about, out of lists the snapshot has narrowed to the
+      // config's own selection already — the source a derived channel there
+      // keeps included, so one is in this answer exactly when it is in the
+      // guide. A derived channel's source is read as the selection adds it,
+      // and handed over only if it was asked about itself.
+      channels: [...asked],
+      ...(query.signal ? { signal: query.signal } : {}),
+    });
+
+    // Stage by stage, a channel-day at a time: the channels asked about, what
+    // is on in the stretch, shaped by the guide's own profile and extensions —
+    // not its `baseUrl`, which there is no host here to resolve against — and
+    // gathered into a channel each.
+    yield* byChannel(
+      shaped(
+        within(channelsIn(guide.batches(), asked), query.from, query.to),
+        shapingOf(outputOptions(config)),
+      ),
+    );
+  }
+
   return {
+    programmes,
     // Cast because the overload is a promise TypeScript cannot check from one
     // implementation: that the body is the health state exactly when the route
     // asked for was `health`. The branch that makes it true is twenty lines up

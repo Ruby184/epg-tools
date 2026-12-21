@@ -947,7 +947,11 @@ it. With no route they route by path instead and answer anything else with a
 all three is `handler.answer(request)`, which takes a method, a url — or a
 route, for an app that has routed already — headers and a signal, and returns
 `{ status, headers, body }` with nothing of any transport in it — that is the
-seam a framework nobody here has heard of is adapted at.
+seam a framework nobody here has heard of is adapted at. Beside them,
+`handler.programmes({ channels, from, to })` hands over what the guide says of a
+few channels as data, a channel at a time — for an app answering per channel,
+such as an Xtream Codes player's now and next; see
+[the guide as data](./api.md#on-a-server-of-your-own).
 
 A mounted handler is the whole of a served guide: the same ETags, the same
 snapshot of the channel lists, the same concurrency limit, and the scheduled

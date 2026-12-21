@@ -333,9 +333,11 @@ export {
 } from './handler.js';
 export type {
   GuideAnswer,
+  GuideChannelProgrammes,
   GuideHandler,
   GuideHandlerOptions,
   GuideHealth,
+  GuideProgrammesQuery,
   GuideRequest,
   GuideRoute,
   Replying,

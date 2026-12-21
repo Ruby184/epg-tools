@@ -633,8 +633,8 @@ hono.get('/epg.xml', (c) => handler.fetch('guide')(c.req.raw)); // or fetch-styl
 await handler.close();                                          // yours to close
 ```
 
-It gives back `{ answer, node, fastify, fetch, guidePath, healthPath, config, reload, close }`
-and takes everything `serveGuide` does except `port`, `host`, `keepAliveMs` and
+It gives back `{ answer, node, fastify, fetch, programmes, guidePath, healthPath, config,
+reload, close }` and takes everything `serveGuide` does except `port`, `host`, `keepAliveMs` and
 `server`, which are about the listening. `shutdown`, which both take, is a hook
 run while stopping, after the scheduled grab has been called off and before the
 cache is let go of, which is where ending the requests still in flight belongs.
@@ -680,6 +680,42 @@ Asking for `health` by name says so in the type, so that body needs no
 narrowing. Abandoning the guide's iterable is the supported way to stop: it
 ends the merge and gives back the concurrency slot. `answer` never rejects; a
 failure is a `500` with the reason already reported.
+
+`programmes(query)` is the guide as data, a few channels at a time — for an app
+that answers per channel what the guide answers in bulk, a player asking what
+is on now and next or for a channel's week, without writing the whole guide out
+to parse it back in:
+
+```ts
+for await (const { channel, programmes } of handler.programmes({
+  channels: ['jednotka.sk', 'dvojka.sk'],   // the guide's ids, derived ones too
+  from: new Date(),                         // still on at this instant or later
+  to: new Date(Date.now() + 3 * 3_600_000), // starting before this one
+  signal,
+})) {
+  // channel: the <channel> as the guide writes it; programmes: its XmltvProgrammes
+}
+```
+
+It is what the served guide says of those channels: the same snapshot of the
+cache, the same merge, transforms, window and derived shifts, and the same
+output profile and extensions — the profile shapes the data as it shapes the
+document. Only the channels asked about are read, every day of the window for
+each, so what comes back is the guide's answer rather than an approximation of
+it. A programme belongs to the stretch if it starts before `to` and its stop —
+its start, with none — is after `from`, so what is on now is in it.
+
+Each channel comes as the guide writes it: once, in the guide's order, whether
+or not it has anything on in the stretch — and under `merge.channelStrategy:
+'keep-all'`, once for each site that carries it, as the guide writes a
+`<channel>` for each. One the guide does not have is not there, a derived
+channel's source is read without being handed over unless it is asked for
+itself, and an empty list reads nothing. A programme without a stop is in the
+stretch only if it starts after `from`. No url is resolved, there being no host asking
+to resolve it against. It is not counted against `concurrency` and reports nothing a merge for
+the guide would — a player polling one channel is not a guide served, and should
+not queue behind one — and unlike `answer` it rejects on a failure. Breaking out
+of the loop, or aborting `signal`, stops the merge.
 
 To keep the command instead of writing a program, `serve.server` hands
 `epg serve` a server of yours, returning the `http.Server` it is listening on
@@ -1372,7 +1408,8 @@ channels](./configuration.md#derived-channels).
 `serveGuide`, `createGuideHandler`, `grabEvery`, `outputFingerprint`*, the
 `GuideServer` / `ServeOptions` / `EpgServeConfig` / `GuideListening` /
 `GuideHandler` / `GuideHandlerOptions` / `GuideRequest` / `GuideRoute` /
-`GuideAnswer` / `GuideHealth` / `Replying` / `ReplyingRequest` / `NextGrab` /
+`GuideAnswer` / `GuideHealth` / `GuideProgrammesQuery` / `GuideChannelProgrammes` /
+`Replying` / `ReplyingRequest` / `NextGrab` /
 `GrabEveryOptions` / `GrabScheduleContext` / `GuideCached` types, with
 `DEFAULT_SERVE_PORT`*, `DEFAULT_SERVE_HOST`*, `DEFAULT_SERVE_PATH`*,
 `DEFAULT_HEALTH_PATH`*, `DEFAULT_REVALIDATE_MS`*, `DEFAULT_KEEP_ALIVE_MS`* and

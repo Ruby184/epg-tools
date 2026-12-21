@@ -1283,6 +1283,16 @@ export async function mountedOnAnAppOfMyOwn(): Promise<void> {
   void state?.ok;
   void state?.counts.present;
 
+  // The guide as data, a few channels at a time.
+  for await (const { channel, programmes } of handler.programmes({
+    channels: ['jednotka.sk', 'dvojka.sk'],
+    from: new Date(),
+    to: new Date(Date.now() + 3 * 3_600_000),
+  })) {
+    void channel.displayName;
+    void programmes[0]?.title;
+  }
+
   void (await asFetch(new Request('https://pi.local/epg.xml'))).status;
   void answered.status;
   void handler.config.days;
