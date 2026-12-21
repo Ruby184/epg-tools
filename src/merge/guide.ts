@@ -15,9 +15,9 @@ import type { Says, UnmatchedProgramme } from '../core/events.js';
 import { channelElement, covered, defaultChannelInfo, resolveSites } from '../grabber/channels.js';
 import { siteDayZone } from '../grabber/site.js';
 import type { GrabberChannel } from '../grabber/types.js';
-import { formatXmltvDate, getXmltvOffset, writeXmltvStream, xmltvDate } from '../xmltv/main.js';
-import { outputOptions } from '../xmltv/serialize.js';
-import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
+import { formatXmltvDate, getXmltvOffset, xmltvDate } from '../xmltv/main.js';
+import { outputOptions, writeXmltvBatches } from '../xmltv/serialize.js';
+import type { XmltvChannel, XmltvDocumentMeta, XmltvProgramme } from '../xmltv/types.js';
 import { mergeChannels } from './channel.js';
 import { derivedChannelElement, resolveDerived, shiftProgrammes } from './derive.js';
 import {
@@ -315,7 +315,49 @@ export function mergeStrategies(merge: MergeOptions | undefined): {
   };
 }
 
-export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator<string> {
+/**
+ * A guide as data: its document metadata, its channels, and its programmes — the
+ * merge, before anything is written. {@link generateGuide} writes it, and a
+ * guide handler's `programmes()` hands it on; one merge serves both, so neither
+ * can say something of a channel the other does not.
+ */
+export interface PreparedGuide {
+  meta?: XmltvDocumentMeta;
+  /** The `<channel>` elements, in the order the guide writes them. */
+  channels: XmltvChannel[];
+  /**
+   * Every channel's programmes, a channel at a time and in the order of
+   * {@link channels}, a channel-day's worth at a time — made as they are read,
+   * so this can be read once.
+   */
+  batches(): AsyncGenerator<GuideBatch>;
+  /** Say what the merge made of the sources, once {@link batches} has been read through. */
+  summarise(): void;
+}
+
+/**
+ * What the merge has finished of one channel: a step of it, one channel-day,
+ * handed over whole.
+ *
+ * A step rather than a programme, because a reader pays an async step for each
+ * thing it is handed — about 300 ns, a few percent of writing a programme —
+ * and a channel-day's worth of them for the price of one is what lets a reader
+ * be a pipeline of stages without that cost. And a step rather than a channel,
+ * because a step is what the merge has in hand anyway: it folds each day into
+ * the one it holds back, and hands over what the next can no longer change —
+ * mostly the day before, so a batch is not exactly one calendar day.
+ */
+export interface GuideBatch {
+  /** The channel they are of: its element, as the guide writes it. */
+  channel: XmltvChannel;
+  /** In the order the guide writes them; none, for a step that finished nothing. */
+  programmes: XmltvProgramme[];
+  /** Whether it is the channel's last: the next batch is another channel's, or there is none. */
+  last: boolean;
+}
+
+/** The guide {@link BuildGuideOptions} describe, merged and not yet written. */
+export async function prepareGuide(options: BuildGuideOptions): Promise<PreparedGuide> {
   const now = options.now ?? new Date();
   const timeZone = resolveTimeZone(options.timeZone);
   const days = [...dayRange(options.startDay ?? dayIn(now, timeZone), options.days ?? 7)];
@@ -441,6 +483,8 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
 
   const channels: XmltvChannel[] = [];
   const elementById = new Map<string, XmltvChannel>();
+  /** Each entry's element, which is the channel its batches are of — `keep-all` gives one id several. */
+  const elementOf = new Map<RegistryEntry, XmltvChannel>();
 
   for (const entry of registry) {
     // Channel metadata from every covering site is merged (display names
@@ -457,6 +501,7 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
     const element = infos.slice(1).reduce(mergeChannels, first);
 
     channels.push(element);
+    elementOf.set(entry, element);
 
     if (!elementById.has(entry.xmltvId)) {
       elementById.set(entry.xmltvId, element);
@@ -473,14 +518,15 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
       continue;
     }
 
-    channels.push(
-      derivedChannelElement(
-        inherited,
-        entry.derivedFrom.declaration,
-        entry.derivedFrom.offsetMs / 60_000,
-        mergeSays,
-      ),
+    const element = derivedChannelElement(
+      inherited,
+      entry.derivedFrom.declaration,
+      entry.derivedFrom.offsetMs / 60_000,
+      mergeSays,
     );
+
+    channels.push(element);
+    elementOf.set(entry, element);
     registry.push(entry);
   }
 
@@ -918,7 +964,7 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
     return { entry, day, lists, sites };
   };
 
-  async function* programmes(): AsyncGenerator<XmltvProgramme> {
+  async function* batches(): AsyncGenerator<GuideBatch> {
     // What a day contributed but the next day may still have something to say
     // about. A source's "day" is its own idea — plenty run 06:00 to 06:00, and
     // plenty repeat the programme that spans midnight in both days' payloads —
@@ -1064,6 +1110,8 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
       // for, and the next channel-day read belongs to another channel.
       const last = day === lastDay;
       const ready = last ? pending.splice(0) : pending.splice(0, held);
+      /** What this step finishes, handed over as one: the channel-day the merge is through with. */
+      const out: XmltvProgramme[] = [];
 
       // A new channel: whatever the last one was covered to says nothing about
       // this one.
@@ -1106,11 +1154,11 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
           const from = coveredUntil ?? windowStart;
 
           if (from < start) {
-            yield* blocks(entry.xmltvId, from, start, offset, filling);
+            out.push(...blocks(entry.xmltvId, from, start, offset, filling));
           }
         }
 
-        yield finished;
+        out.push(finished);
         emitted = true;
 
         // No `stop` means the gap after it cannot be measured — the guide does
@@ -1131,10 +1179,16 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
           const from = coveredUntil ?? (emitted ? undefined : windowStart);
 
           if (from !== undefined && from < windowEnd) {
-            yield* blocks(entry.xmltvId, from, windowEnd, offset, filling);
+            out.push(...blocks(entry.xmltvId, from, windowEnd, offset, filling));
           }
         }
+      }
 
+      // Every step's, a channel's last among them however empty: that is what
+      // says its programmes are all out, and the next are another's.
+      yield { channel: elementOf.get(entry)!, programmes: out, last };
+
+      if (last) {
         emit({ type: 'merge:channel', channelId: entry.xmltvId });
       }
     }
@@ -1144,18 +1198,41 @@ export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator
   // nothing between the two needs it — the writer is the only reader of it.
   const meta = await configured(options.meta, guideContext);
 
-  yield* writeXmltvStream(
+  return {
+    ...(meta ? { meta } : {}),
+    channels,
+    batches,
+    summarise: () =>
+      emit({ type: 'merge:summary', combined, nearMiss, examples, containers, clipped }),
+  };
+}
+
+/** A guide's batches as the arrays the writer takes, those of steps that finished nothing left out. */
+async function* programmeArrays(
+  batches: AsyncIterable<GuideBatch>,
+): AsyncGenerator<XmltvProgramme[]> {
+  for await (const batch of batches) {
+    if (batch.programmes.length > 0) {
+      yield batch.programmes;
+    }
+  }
+}
+
+export async function* generateGuide(options: BuildGuideOptions): AsyncGenerator<string> {
+  const guide = await prepareGuide(options);
+
+  yield* writeXmltvBatches(
     {
-      ...(meta ? { meta } : {}),
-      channels,
-      programmes: programmes(),
+      ...(guide.meta ? { meta: guide.meta } : {}),
+      channels: guide.channels,
+      programmes: programmeArrays(guide.batches()),
     },
     outputOptions(options),
   );
 
-  // After the writing, because that is what pulls the generator above: until
-  // the last programme is out, none of these numbers are final.
-  emit({ type: 'merge:summary', combined, nearMiss, examples, containers, clipped });
+  // After the writing, because that is what pulls the programmes: until the
+  // last of them is out, none of the numbers it says are final.
+  guide.summarise();
 }
 
 /**
