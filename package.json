@@ -134,7 +134,7 @@
     }
   },
   "lint-staged": {
-    "*.{ts,mts,cts,js,mjs,cjs,json}": "oxfmt",
+    "*.{ts,mts,cts,js,mjs,cjs,json}": "oxfmt --no-error-on-unmatched-pattern",
     "*.{ts,mts,cts,js,mjs,cjs}": "oxlint --fix"
   },
   "engines": {
