@@ -46,6 +46,17 @@ export interface Shaping {
    * for none, or the filter deciding one at a time.
    */
   readonly keep: boolean | ExtensionFilter;
+  /**
+   * Whether anything inside each of these can change: a path the profile names
+   * under it, or an extension the policy can leave out. Where nothing can, the
+   * element goes out as it came, without a walk through it.
+   */
+  readonly credits: boolean;
+  readonly video: boolean;
+  readonly audio: boolean;
+  readonly subtitles: boolean;
+  readonly rating: boolean;
+  readonly starRating: boolean;
 }
 
 /**
@@ -88,6 +99,31 @@ function shapes(profile: ResolvedProfile): boolean {
 }
 
 /**
+ * Each profile's shaping where every extension is kept, worked out once rather
+ * than for every element written. Weak, as a caller's profile is its own.
+ */
+const PROFILED = new WeakMap<ResolvedProfile, Shaping>();
+
+/** Whether the profile names a path inside `container`. */
+function reaches(profile: ResolvedProfile, container: string): boolean {
+  const inside = `${container}/`;
+
+  for (const path of profile.drop ?? []) {
+    if (path.startsWith(inside)) {
+      return true;
+    }
+  }
+
+  for (const path of profile.keep?.keys() ?? []) {
+    if (path.startsWith(inside)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * The shaping these options ask for — or nothing, where they ask for none: no
  * profile, or one with no rule in it, and every extension kept. `resolveProfile`
  * keeps what it compiles, so this is a lookup rather than a compile per element.
@@ -99,7 +135,41 @@ export function shapingOf(
   const resolved = options?.profile === undefined ? undefined : resolveProfile(options.profile);
   const profile = resolved !== undefined && shapes(resolved) ? resolved : undefined;
 
-  return profile === undefined && keep === true ? undefined : { profile, keep };
+  if (keep !== true) {
+    // An extension inside any of them can go.
+    return {
+      profile,
+      keep,
+      credits: true,
+      video: true,
+      audio: true,
+      subtitles: true,
+      rating: true,
+      starRating: true,
+    };
+  }
+
+  if (profile === undefined) {
+    return undefined;
+  }
+
+  let shaping = PROFILED.get(profile);
+
+  if (shaping === undefined) {
+    shaping = {
+      profile,
+      keep,
+      credits: reaches(profile, 'programme/credits'),
+      video: reaches(profile, 'programme/video'),
+      audio: reaches(profile, 'programme/audio'),
+      subtitles: reaches(profile, 'programme/subtitles'),
+      rating: reaches(profile, 'programme/rating'),
+      starRating: reaches(profile, 'programme/star-rating'),
+    };
+    PROFILED.set(profile, shaping);
+  }
+
+  return shaping;
 }
 
 // A `null` where a field would be is off the type, but a model built by hand
@@ -443,6 +513,10 @@ function credits(s: Shaping, value: XmltvCredits | undefined): XmltvCredits | un
     return undefined;
   }
 
+  if (!s.credits) {
+    return value;
+  }
+
   let copy: XmltvCredits | undefined;
 
   for (const role of CREDIT_ROLES) {
@@ -494,6 +568,10 @@ function video(s: Shaping, value: XmltvVideo | undefined): XmltvVideo | undefine
     return undefined;
   }
 
+  if (!s.video) {
+    return value;
+  }
+
   const present = detail(s, 'programme/video/present', value.present);
   const colour = detail(s, 'programme/video/colour', value.colour);
   const aspect = detail(s, 'programme/video/aspect', value.aspect);
@@ -518,6 +596,10 @@ function audio(s: Shaping, value: XmltvAudio | undefined): XmltvAudio | undefine
 
   if (!kept(s, 'programme/audio')) {
     return undefined;
+  }
+
+  if (!s.audio) {
+    return value;
   }
 
   const present = detail(s, 'programme/audio/present', value.present);
@@ -656,24 +738,16 @@ export function shapeProgramme(p: XmltvProgramme, s: Shaping): XmltvProgramme {
   const premiere = flag(s, 'premiere', p.premiere);
   const lastChance = flag(s, 'last-chance', p.lastChance);
   const isNew = detail(s, 'programme/new', p.new);
-  const subtitles = each(
-    s,
-    'subtitles',
-    chosen(s, 'programme/subtitles', p.subtitles) as XmltvSubtitles[] | undefined,
-    subtitle,
-  );
-  const ratingShaped = each(
-    s,
-    'rating',
-    chosen(s, 'programme/rating', p.rating) as XmltvRating[] | undefined,
-    rating,
-  );
-  const starRating = each(
-    s,
-    'star-rating',
-    chosen(s, 'programme/star-rating', p.starRating) as XmltvStarRating[] | undefined,
-    rating,
-  );
+  const subtitlesChosen = chosen(s, 'programme/subtitles', p.subtitles) as
+    | XmltvSubtitles[]
+    | undefined;
+  const subtitles = s.subtitles ? each(s, 'subtitles', subtitlesChosen, subtitle) : subtitlesChosen;
+  const ratingChosen = chosen(s, 'programme/rating', p.rating) as XmltvRating[] | undefined;
+  const ratingShaped = s.rating ? each(s, 'rating', ratingChosen, rating) : ratingChosen;
+  const starChosen = chosen(s, 'programme/star-rating', p.starRating) as
+    | XmltvStarRating[]
+    | undefined;
+  const starRating = s.starRating ? each(s, 'star-rating', starChosen, rating) : starChosen;
   const review = attributedAll(
     s,
     'review',

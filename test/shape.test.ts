@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import type { OutputProfile } from '../src/xmltv/profile.js';
 import { shapeChannel, shapeProgramme, shapingOf } from '../src/xmltv/shape.js';
 import { serializeProgramme } from '../src/xmltv/serialize.js';
 import type { XmltvChannel, XmltvProgramme } from '../src/xmltv/types.js';
@@ -35,6 +36,46 @@ describe('shapeProgramme', () => {
     expect(shapeProgramme(given, shapingOf({ profile: { drop: ['programme/audio'] } })!)).toBe(
       given,
     );
+  });
+
+  it('reaches inside every container where only a profile shapes', () => {
+    // With every extension kept, a container the profile names nothing inside
+    // goes out without a look through it — so a path inside one must be found.
+    const given = programme({
+      credits: {
+        director: ['D'],
+        actor: [{ value: 'A', image: [{ value: 'a.jpg' }], url: ['https://a.tv'] }, { value: 'B' }],
+      },
+      video: { aspect: '16:9', quality: 'HDTV' },
+      audio: { present: true, stereo: 'stereo' },
+      subtitles: [{ type: 'teletext', language: { value: 'Slovak' } }],
+      rating: [{ value: '12', icon: [{ src: 'r.png' }] }],
+      starRating: [{ value: '3/5', icon: [{ src: 's.png' }] }],
+    });
+    const shaped = (profile: OutputProfile): XmltvProgramme =>
+      shapeProgramme(given, shapingOf({ profile })!);
+
+    expect(shaped({ drop: ['programme/credits/director'] }).credits).toEqual({
+      actor: given.credits!.actor,
+    });
+    expect(shaped({ drop: ['programme/credits/actor/image'] }).credits!.actor![0]).toEqual({
+      value: 'A',
+      url: ['https://a.tv'],
+    });
+    expect(shaped({ drop: ['programme/credits/actor/url'] }).credits!.actor![0]).toEqual({
+      value: 'A',
+      image: [{ value: 'a.jpg' }],
+    });
+    expect(shaped({ keep: { 'programme/credits/actor': 1 } }).credits!.actor).toHaveLength(1);
+    expect(shaped({ drop: ['programme/video/aspect'] }).video).toEqual({ quality: 'HDTV' });
+    expect(shaped({ drop: ['programme/audio/stereo'] }).audio).toEqual({ present: true });
+    expect(shaped({ drop: ['programme/subtitles/language'] }).subtitles).toEqual([
+      { type: 'teletext' },
+    ]);
+    expect(shaped({ drop: ['programme/rating/icon'] }).rating).toEqual([{ value: '12' }]);
+    expect(shaped({ drop: ['programme/star-rating/icon'] }).starRating).toEqual([{ value: '3/5' }]);
+    // `programme/rating/` is no part of `programme/star-rating/`.
+    expect(shaped({ drop: ['programme/rating/icon'] }).starRating).toBe(given.starRating);
   });
 
   it('never changes what it was given', () => {

@@ -214,6 +214,83 @@ export interface FormatXmltvDateOptions {
   offset?: boolean;
 }
 
+/** `'00'` to `'99'`: a two-digit field is a lookup, not a `padStart`. */
+const TWO = Array.from({ length: 100 }, (_, n) => (n < 10 ? '0' : '') + n);
+
+/**
+ * A two-digit field from the table — or padded, for one that is no whole number
+ * below 100, as an offset set by hand can make it.
+ */
+function two(value: number): string {
+  return TWO[value] ?? pad(value);
+}
+
+const DAY_MS = 86_400_000;
+/** The wall-clock times {@link formatXmltvDate}'s arithmetic is exact for: years 1000 to 9999. */
+const FIRST_FAST = Date.UTC(1000, 0, 1);
+const PAST_FAST = Date.UTC(10000, 0, 1);
+
+/** How many days {@link DAY_DIGITS} keeps. */
+const DAYS_KEPT = 4096;
+
+/**
+ * Each day's `YYYYMMDD`, by the day counted from 1970-01-01: a guide's
+ * thousands of dates fall on a handful of days, and the calendar is most of
+ * what writing one costs. Once full, the oldest makes room — as a `Map` hands
+ * it over first.
+ */
+const DAY_DIGITS = new Map<number, string>();
+
+function digitsOfDay(day: number): string {
+  let digits = DAY_DIGITS.get(day);
+
+  if (digits === undefined) {
+    digits = calendarDigits(day);
+
+    if (DAY_DIGITS.size >= DAYS_KEPT) {
+      DAY_DIGITS.delete(DAY_DIGITS.keys().next().value!);
+    }
+
+    DAY_DIGITS.set(day, digits);
+  }
+
+  return digits;
+}
+
+/** Days from 1970-01-01 to a civil date: Howard Hinnant's days-from-civil, {@link calendarDigits} the other way. */
+function daysFromCivil(year: number, month: number, day: number): number {
+  const shiftedYear = month <= 2 ? year - 1 : year;
+  const era = Math.floor(shiftedYear / 400);
+  const yearOfEra = shiftedYear - era * 400;
+  const dayOfYear = Math.floor((153 * (month > 2 ? month - 3 : month + 9) + 2) / 5) + day - 1;
+  const dayOfEra =
+    yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+
+  return era * 146_097 + dayOfEra - 719_468;
+}
+
+/** `YYYYMMDD` of a day counted from 1970-01-01: Howard Hinnant's days-to-civil. */
+function calendarDigits(days: number): string {
+  const shifted = days + 719_468;
+  const era = Math.floor(shifted / 146_097);
+  const dayOfEra = shifted - era * 146_097;
+  const yearOfEra = Math.floor(
+    (dayOfEra -
+      Math.floor(dayOfEra / 1460) +
+      Math.floor(dayOfEra / 36_524) -
+      Math.floor(dayOfEra / 146_096)) /
+      365,
+  );
+  const dayOfYear =
+    dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100));
+  const monthIndex = Math.floor((5 * dayOfYear + 2) / 153);
+  const dayOfMonth = dayOfYear - Math.floor((153 * monthIndex + 2) / 5) + 1;
+  const month = monthIndex < 10 ? monthIndex + 3 : monthIndex - 9;
+  const year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
+
+  return String(year) + TWO[month]! + TWO[dayOfMonth]!;
+}
+
 /**
  * Format a Date as an XMLTV datetime `YYYYMMDDHHMMSS ±HHMM`, honoring any
  * offset (see {@link setXmltvOffset}) and precision (see
@@ -222,15 +299,15 @@ export interface FormatXmltvDateOptions {
  * preserved offset renders as UTC (`+0000`) at full precision. Pass
  * `{ offset: false }` to omit the offset suffix entirely.
  */
-export function formatXmltvDate(date: Date, options: FormatXmltvDateOptions = {}): string {
-  // Read the raw offset (not getXmltvOffset, which defaults UTC to 0): a UTC
-  // date has none preserved, so it renders in place with no Date allocation.
+export function formatXmltvDate(date: Date, options?: FormatXmltvDateOptions): string {
+  // The raw offset, not getXmltvOffset's, which says 0 for a UTC date: one with
+  // none preserved is written `+0000`.
   const offset = (date as WithXmltvOffset)[XMLTV_OFFSET];
   const precision = getXmltvPrecision(date);
-  const local = offset === undefined ? date : new Date(date.getTime() + offset * 60_000);
-  const stamp = precision < 14 ? digitsOf(local).slice(0, precision) : digitsOf(local);
+  const digits = digitsAt(offset === undefined ? date.getTime() : date.getTime() + offset * 60_000);
+  const stamp = precision < 14 ? digits.slice(0, precision) : digits;
 
-  if (options.offset === false) {
+  if (options?.offset === false) {
     return stamp;
   }
 
@@ -240,7 +317,26 @@ export function formatXmltvDate(date: Date, options: FormatXmltvDateOptions = {}
 
   const abs = Math.abs(offset);
 
-  return `${stamp} ${offset < 0 ? '-' : '+'}${pad((abs / 60) | 0)}${pad(abs % 60)}`;
+  return `${stamp} ${offset < 0 ? '-' : '+'}${two((abs / 60) | 0)}${two(abs % 60)}`;
+}
+
+/**
+ * `YYYYMMDDhhmmss` of a wall-clock time: worked out for a whole millisecond of
+ * the years 1000 to 9999, and read off a `Date` for anything else — an Invalid
+ * Date among them — as it always was.
+ */
+function digitsAt(wall: number): string {
+  if (!(Number.isInteger(wall) && wall >= FIRST_FAST && wall < PAST_FAST)) {
+    return digitsOf(new Date(wall));
+  }
+
+  const day = Math.floor(wall / DAY_MS);
+  const seconds = Math.floor((wall - day * DAY_MS) / 1000);
+  const minutes = (seconds / 60) | 0;
+
+  return (
+    digitsOfDay(day) + TWO[(minutes / 60) | 0]! + TWO[minutes % 60]! + TWO[seconds - minutes * 60]!
+  );
 }
 
 const ZERO = '0'.charCodeAt(0);
@@ -435,14 +531,17 @@ export function parseXmltvDate(value: string, timezones?: XmltvTimezoneOffsets):
   if (second > 59) {
     throw new XmltvDateError(value, 'second must be in 00–59', start + 12);
   }
-  // A year 0–99 would map into 1900–1999 via `Date.UTC`; reject it explicitly.
+  // A year 0–99 is a two-digit year mistaken for four, which `Date.UTC` would
+  // read as 1900–1999 and the first century is not either: refused explicitly.
   if (year < 100) {
     throw new XmltvDateError(value, 'year must be in 0100–9999', start);
   }
 
-  const time = Date.UTC(year, month - 1, day, hour, minute, second);
-  const date = new Date(time);
-
+  // The wall clock the digits spell out, worked out rather than asked of
+  // `Date.UTC`: the dearest step of a parse that runs twice a programme.
+  const time =
+    daysFromCivil(year, month, day) * DAY_MS + ((hour * 60 + minute) * 60 + second) * 1000;
+  let offset = 0;
   let offsetStart = digitsEnd;
 
   while (offsetStart < end && isSpace(value.charCodeAt(offsetStart))) {
@@ -451,7 +550,6 @@ export function parseXmltvDate(value: string, timezones?: XmltvTimezoneOffsets):
 
   if (offsetStart < end) {
     const sign = value.charCodeAt(offsetStart);
-    let offset = 0;
 
     if (sign === PLUS || sign === MINUS) {
       // Numeric `±HHMM` offset.
@@ -491,9 +589,9 @@ export function parseXmltvDate(value: string, timezones?: XmltvTimezoneOffsets):
 
       if (mapped !== undefined) {
         // A function is asked about this datetime rather than the zone in
-        // general: `date` is the wall clock the digits spell out, which is all
-        // anyone can know before the offset it is in has been settled.
-        offset = typeof mapped === 'function' ? mapped(date) : mapped;
+        // general: the wall clock the digits spell out, which is all anyone
+        // can know before the offset it is in has been settled.
+        offset = typeof mapped === 'function' ? mapped(new Date(time)) : mapped;
 
         if (!Number.isInteger(offset) || Math.abs(offset) > 23 * 60 + 59) {
           throw new XmltvDateError(
@@ -511,13 +609,14 @@ export function parseXmltvDate(value: string, timezones?: XmltvTimezoneOffsets):
       }
       // else: GMT/UTC/UT/Z — UTC, so `offset` stays 0.
     }
+  }
 
-    // A zero offset is UTC (the default): the instant is already correct and
-    // there is nothing to preserve, so skip the no-op shift and symbol write.
-    if (offset !== 0) {
-      date.setTime(time - offset * 60_000);
-      setXmltvOffset(date, offset);
-    }
+  // Made once, at the instant the offset puts it. A zero offset is UTC, which
+  // a date says by carrying none — so there is nothing to preserve.
+  const date = new Date(time - offset * 60_000);
+
+  if (offset !== 0) {
+    setXmltvOffset(date, offset);
   }
 
   if (count < 14) {

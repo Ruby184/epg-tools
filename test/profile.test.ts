@@ -404,6 +404,29 @@ describe('categories', () => {
     ).toEqual([{ value: 'Movie / Drama', lang: 'en' }]);
   });
 
+  it('dedupes a long list as it does a short one', () => {
+    const tags = Array.from({ length: 16 }, (_, index) => ({ value: `Tag ${index}` }));
+
+    expect(
+      categories({ categories: true }, [
+        { value: 'Movie', lang: 'en' },
+        ...tags,
+        { value: 'Film', lang: 'de' },
+        { value: 'Tag 3' },
+      ]),
+    ).toEqual([{ value: 'Movie / Drama', lang: 'en' }, ...tags]);
+  });
+
+  it('tells two categories apart however their language and text split', () => {
+    // Read as one `lang|value` line, these two would be the same.
+    const odd = [
+      { value: 'b|c', lang: 'a' },
+      { value: 'c', lang: 'a|b' },
+    ];
+
+    expect(categories({ categories: true }, odd)).toEqual(odd);
+  });
+
   it('keeps the original language for a caller’s own map', () => {
     // Mapping into canonical German is a reasonable thing to have written, and
     // stamping `en` on it would introduce the very lie we avoid above.

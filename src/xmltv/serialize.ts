@@ -3,11 +3,11 @@ import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { getDefaultHighWaterMark, Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { GrabberError } from '../core/error.js';
 import { escapeXmlAttribute, escapeXmlText } from './escape.js';
 import { formatXmltvDate } from './date.js';
 import type { ProfileRef } from './profile.js';
 import { keepFrom, shapeChannel, shapeProgramme, shapingOf, type Shaping } from './shape.js';
+import { absoluteUrl, resolvedBase } from './url.js';
 import type {
   XmltvProcessingInstruction,
   XmltvProcessingInstructionPosition,
@@ -238,134 +238,25 @@ function makeFmt(options: SerializeOptions | undefined): Fmt {
   };
 }
 
-/** As `resolveProfile` keeps its compiled profiles: once per base, not per element. */
-const BASES = new Map<string, URL>();
-
-/**
- * How many parsed bases are kept.
- *
- * A guide has one base, and a process has a handful: this is a cache for the
- * element loop, not a store. The cap is what keeps it one — `epg serve` with
- * `baseUrl: true` hands over a `URL` precisely so that a `Host` header never
- * reaches this, and a bound here means a caller who does pass strings from
- * somewhere untrusted is wrong about the speed rather than about the memory.
- */
-const MAX_BASES = 64;
-
-/**
- * {@link SerializeOptions.baseUrl} as a `URL`.
- *
- * `makeFmt` runs once per element, so parsing the same base again for every
- * channel and every programme of a guide would be a url parsed a hundred
- * thousand times to arrive at the same answer — the reason the profile beside
- * it is compiled once too.
- *
- * A base that is not an absolute url **throws**, and here rather than at the
- * first picture: every other option shapes what a document says, while this one
- * quietly fails to, and a typo that left every url relative would be found by
- * reading the guide rather than by running it.
- */
-function resolvedBase(value: string | URL | undefined): URL | undefined {
-  if (value === undefined || value instanceof URL) {
-    // Already one: a caller that built it — `epg serve`, from the host that
-    // asked — has nothing to parse and nothing to be wrong about.
-    return value;
-  }
-
-  let held = BASES.get(value);
-
-  if (held === undefined) {
-    try {
-      held = new URL(value);
-    } catch {
-      throw new GrabberError(
-        `baseUrl must be an absolute url — "${value}" is not one. A relative base cannot make a relative url absolute.`,
-      );
-    }
-
-    if (BASES.size >= MAX_BASES) {
-      // The oldest, which a `Map` hands over first. One guide's base is used
-      // for every element of it, so the one being evicted is never the one in
-      // use.
-      BASES.delete(BASES.keys().next().value!);
-    }
-
-    BASES.set(value, held);
-  }
-
-  return held;
-}
-
-/**
- * A url that already says where it is — `https:`, `data:`, `mailto:`.
- *
- * Asked before `new URL` rather than left to it, which is the difference
- * between a base costing nothing on a guide whose urls are already absolute and
- * costing 1.6× on one: constructing a `URL` is the expense, and it is the same
- * expense whether or not there turns out to be anything to resolve.
- *
- * It also keeps the promise this makes more exactly than parsing would. `new
- * URL('https://cdn/x.png').href` normalises — a trailing slash on a bare
- * origin, percent-encoding, a lower-cased host — and a source's own url is
- * meant to come back as it came.
- *
- * A protocol-relative `//cdn/x.png` has no scheme, so it does not match and is
- * resolved, which is what it needs.
- */
-const ABSOLUTE = /^[a-z][\d+.a-z-]*:/i;
-
-/**
- * A picture's url, resolved against {@link SerializeOptions.baseUrl}.
- *
- * `URL` is what decides relative from absolute, since that is exactly what it
- * is for: `https://cdn/x.png` and a `data:` name where they are and come back
- * untouched, while `/logos/one.png` lands on the base.
- *
- * A protocol-relative `//cdn/x.png` keeps its host and takes the base's scheme,
- * which is what resolving it means — and the right answer for a document that
- * is read somewhere other than over the connection it was served on, where
- * "whatever scheme this page used" has no meaning at all.
- */
+/** A picture's url, resolved against {@link SerializeOptions.baseUrl} — see {@link absoluteUrl}. */
 function absolute(f: Fmt, src: string): string {
-  if (f.baseUrl === undefined || ABSOLUTE.test(src)) {
-    return src;
-  }
-
-  try {
-    return new URL(src, f.baseUrl).href;
-  } catch {
-    // The source's own url, not an option somebody typed: a picture nothing can
-    // parse is left as it came, the way a programme nothing can read is skipped
-    // rather than thrown over.
-    return src;
-  }
+  return absoluteUrl(src, f.baseUrl);
 }
 
 type AttrValue = string | number | undefined;
 
-function attrs(pairs: [string, AttrValue][]): string {
-  let out = '';
-
-  for (const [name, value] of pairs) {
-    // `null` is off the type, but a model built by hand or revived from JSON
-    // can carry one, and `String(null)` would write it out as `name="null"`.
-    if (value !== undefined && value !== null) {
-      out += ` ${name}="${escapeXmlAttribute(String(value))}"`;
-    }
-  }
-
-  return out;
+/** ` name="value"`, or nothing for a value that is not there. */
+function attr(name: string, value: AttrValue): string {
+  // `null` is off the type, but a model built by hand or revived from JSON
+  // can carry one, and `String(null)` would write it out as `name="null"`.
+  return value === undefined || value === null
+    ? ''
+    : ` ${name}="${escapeXmlAttribute(String(value))}"`;
 }
 
-/** One element; self-closing when `text` is undefined. */
-function element(
-  f: Fmt,
-  pad: string,
-  name: string,
-  attrPairs: [string, AttrValue][],
-  text?: string,
-): string {
-  const open = `${pad}<${name}${attrs(attrPairs)}`;
+/** One element, its attributes already written; self-closing when `text` is undefined. */
+function element(f: Fmt, pad: string, name: string, attributes: string, text?: string): string {
+  const open = `${pad}<${name}${attributes}`;
   return text === undefined
     ? `${open}/>${f.nl}`
     : `${open}>${escapeXmlText(text)}</${name}>${f.nl}`;
@@ -376,8 +267,20 @@ function element(
  * or not at all, and a shaped element's extension attributes, which shaping has
  * already chosen.
  */
-function pairsOf(attributes: Record<string, string> | undefined): [string, AttrValue][] {
-  return attributes ? Object.entries(attributes) : [];
+function attrsOf(attributes: Record<string, string> | undefined): string {
+  if (!attributes) {
+    return '';
+  }
+
+  let out = '';
+
+  // Its own keys, in the order `Object.entries` has them — not `for…in`, which
+  // would write what a record inherits too.
+  for (const name of Object.keys(attributes)) {
+    out += attr(name, attributes[name]);
+  }
+
+  return out;
 }
 
 /**
@@ -385,25 +288,30 @@ function pairsOf(attributes: Record<string, string> | undefined): [string, AttrV
  * element no shaping reaches, since it is the document's own rather than a
  * channel's or a programme's.
  */
-function rootAttrPairs(
-  f: Fmt,
-  extraAttributes: Record<string, string> | undefined,
-): [string, AttrValue][] {
+function rootAttrs(f: Fmt, extraAttributes: Record<string, string> | undefined): string {
   const { keep } = f;
 
-  if (keep === false || extraAttributes === undefined) {
-    return [];
+  if (keep === false || !extraAttributes) {
+    return '';
   }
 
-  const pairs = pairsOf(extraAttributes);
+  if (keep === true) {
+    return attrsOf(extraAttributes);
+  }
 
-  return keep === true
-    ? pairs
-    : pairs.filter(([name]) => keep({ kind: 'attribute', name, on: 'tv' }));
+  let out = '';
+
+  for (const name of Object.keys(extraAttributes)) {
+    if (keep({ kind: 'attribute', name, on: 'tv' })) {
+      out += attr(name, extraAttributes[name]);
+    }
+  }
+
+  return out;
 }
 
-function textAttrPairs(value: XmltvTextValue): [string, AttrValue][] {
-  return [['lang', value.lang], ...pairsOf(value.extraAttributes)];
+function textAttrs(value: XmltvTextValue): string {
+  return attr('lang', value.lang) + attrsOf(value.extraAttributes);
 }
 
 function langElements(
@@ -415,7 +323,7 @@ function langElements(
   let out = '';
 
   for (const value of values ?? NONE) {
-    out += element(f, pad, name, textAttrPairs(value), value.value);
+    out += element(f, pad, name, textAttrs(value), value.value);
   }
 
   return out;
@@ -429,10 +337,9 @@ function langElements(
  * business — the choice being made is which extensions the document has.
  */
 function extraMarkup(extra: XmltvExtraElement): string {
-  const attrString = attrs(pairsOf(extra.attributes));
+  const attrString = attrsOf(extra.attributes);
   const inner =
-    (extra.value !== undefined ? escapeXmlText(extra.value) : '') +
-    (extra.children ?? []).map(extraMarkup).join('');
+    (extra.value !== undefined ? escapeXmlText(extra.value) : '') + extraInline(extra.children);
 
   return inner
     ? `<${extra.name}${attrString}>${inner}</${extra.name}>`
@@ -469,12 +376,15 @@ function iconElements(f: Fmt, pad: string, icons: readonly XmltvIcon[] | undefin
   let out = '';
 
   for (const icon of icons ?? NONE) {
-    out += element(f, pad, 'icon', [
-      ['src', absolute(f, icon.src)],
-      ['width', icon.width],
-      ['height', icon.height],
-      ...pairsOf(icon.extraAttributes),
-    ]);
+    out += element(
+      f,
+      pad,
+      'icon',
+      attr('src', absolute(f, icon.src)) +
+        attr('width', icon.width) +
+        attr('height', icon.height) +
+        attrsOf(icon.extraAttributes),
+    );
   }
 
   return out;
@@ -486,12 +396,12 @@ function urlElements(f: Fmt, pad: string, urls: readonly XmltvUrlValue[] | undef
   for (const url of urls ?? NONE) {
     out +=
       typeof url === 'string'
-        ? element(f, pad, 'url', [], absolute(f, url))
+        ? element(f, pad, 'url', '', absolute(f, url))
         : element(
             f,
             pad,
             'url',
-            [['system', url.system], ...pairsOf(url.extraAttributes)],
+            attr('system', url.system) + attrsOf(url.extraAttributes),
             absolute(f, url.value),
           );
   }
@@ -501,19 +411,23 @@ function urlElements(f: Fmt, pad: string, urls: readonly XmltvUrlValue[] | undef
 
 /** Inline (mixed-content) `<image>`/`<url>` markup, no indentation/newlines. */
 function inlineImage(f: Fmt, image: XmltvImage): string {
-  return `<image${attrs([
-    ['type', image.type],
-    ['size', image.size],
-    ['orient', image.orient],
-    ['system', image.system],
-    ...pairsOf(image.extraAttributes),
-  ])}>${escapeXmlText(absolute(f, image.value))}</image>`;
+  return `<image${imageAttrs(image)}>${escapeXmlText(absolute(f, image.value))}</image>`;
 }
 
 function inlineUrl(f: Fmt, url: XmltvUrlValue): string {
   return typeof url === 'string'
     ? `<url>${escapeXmlText(absolute(f, url))}</url>`
-    : `<url${attrs([['system', url.system], ...pairsOf(url.extraAttributes)])}>${escapeXmlText(absolute(f, url.value))}</url>`;
+    : `<url${attr('system', url.system)}${attrsOf(url.extraAttributes)}>${escapeXmlText(absolute(f, url.value))}</url>`;
+}
+
+function imageAttrs(image: XmltvImage): string {
+  return (
+    attr('type', image.type) +
+    attr('size', image.size) +
+    attr('orient', image.orient) +
+    attr('system', image.system) +
+    attrsOf(image.extraAttributes)
+  );
 }
 
 const CREDIT_ORDER = [
@@ -542,31 +456,36 @@ function personElement(
   role: CreditRole,
   person: XmltvPersonValue | XmltvActor,
 ): string {
-  const attrPairs: [string, AttrValue][] = [];
-
-  if (role === 'actor' && typeof person !== 'string') {
-    const actor = person as XmltvActor;
-    attrPairs.push(['role', actor.role], ['guest', actor.guest ? 'yes' : undefined]);
-  }
-
-  if (typeof person !== 'string') {
-    attrPairs.push(...pairsOf(person.extraAttributes));
-  }
-
   if (typeof person === 'string') {
-    return element(f, pad, role, attrPairs, person);
+    return element(f, pad, role, '', person);
   }
 
-  const children =
-    (person.image ?? NONE).map((image) => inlineImage(f, image)).join('') +
-    (person.url ?? NONE).map((url) => inlineUrl(f, url)).join('') +
-    extraInline(person.extra);
+  let attributes = '';
+
+  if (role === 'actor') {
+    const actor = person as XmltvActor;
+    attributes = attr('role', actor.role) + attr('guest', actor.guest ? 'yes' : undefined);
+  }
+
+  attributes += attrsOf(person.extraAttributes);
+
+  let children = '';
+
+  for (const image of person.image ?? NONE) {
+    children += inlineImage(f, image);
+  }
+
+  for (const url of person.url ?? NONE) {
+    children += inlineUrl(f, url);
+  }
+
+  children += extraInline(person.extra);
 
   if (!children) {
-    return element(f, pad, role, attrPairs, person.value);
+    return element(f, pad, role, attributes, person.value);
   }
 
-  return `${pad}<${role}${attrs(attrPairs)}>${escapeXmlText(person.value)}${children}</${role}>${f.nl}`;
+  return `${pad}<${role}${attributes}>${escapeXmlText(person.value)}${children}</${role}>${f.nl}`;
 }
 
 function creditsElement(f: Fmt, pad: string, credits: XmltvCredits | undefined): string {
@@ -601,13 +520,13 @@ function videoElement(f: Fmt, pad: string, video: XmltvVideo | undefined): strin
   // A video with no details left is `<video/>`, which the DTD allows — the
   // collapse below decides on `inner` after the children are generated.
   const inner =
-    (video.present !== undefined ? element(f, childPad, 'present', [], yesNo(video.present)) : '') +
-    (video.colour !== undefined ? element(f, childPad, 'colour', [], yesNo(video.colour)) : '') +
-    (video.aspect !== undefined ? element(f, childPad, 'aspect', [], video.aspect) : '') +
-    (video.quality !== undefined ? element(f, childPad, 'quality', [], video.quality) : '') +
+    (video.present !== undefined ? element(f, childPad, 'present', '', yesNo(video.present)) : '') +
+    (video.colour !== undefined ? element(f, childPad, 'colour', '', yesNo(video.colour)) : '') +
+    (video.aspect !== undefined ? element(f, childPad, 'aspect', '', video.aspect) : '') +
+    (video.quality !== undefined ? element(f, childPad, 'quality', '', video.quality) : '') +
     extraElements(f, childPad, video.extra);
 
-  const open = `<video${attrs(pairsOf(video.extraAttributes))}`;
+  const open = `<video${attrsOf(video.extraAttributes)}`;
   return inner ? `${pad}${open}>${f.nl}${inner}${pad}</video>${f.nl}` : `${pad}${open}/>${f.nl}`;
 }
 
@@ -618,11 +537,11 @@ function audioElement(f: Fmt, pad: string, audio: XmltvAudio | undefined): strin
 
   const childPad = pad + f.unit;
   const inner =
-    (audio.present !== undefined ? element(f, childPad, 'present', [], yesNo(audio.present)) : '') +
-    (audio.stereo !== undefined ? element(f, childPad, 'stereo', [], audio.stereo) : '') +
+    (audio.present !== undefined ? element(f, childPad, 'present', '', yesNo(audio.present)) : '') +
+    (audio.stereo !== undefined ? element(f, childPad, 'stereo', '', audio.stereo) : '') +
     extraElements(f, childPad, audio.extra);
 
-  const open = `<audio${attrs(pairsOf(audio.extraAttributes))}`;
+  const open = `<audio${attrsOf(audio.extraAttributes)}`;
   return inner ? `${pad}${open}>${f.nl}${inner}${pad}</audio>${f.nl}` : `${pad}${open}/>${f.nl}`;
 }
 
@@ -640,7 +559,7 @@ function flagElement(
     return `${pad}<${name}/>${f.nl}`;
   }
 
-  return element(f, pad, name, textAttrPairs(value), value.value);
+  return element(f, pad, name, textAttrs(value), value.value);
 }
 
 function ratingElements(
@@ -653,7 +572,7 @@ function ratingElements(
   let out = '';
 
   for (const rating of ratings ?? NONE) {
-    out += `${pad}<${name}${attrs([['system', rating.system], ...pairsOf(rating.extraAttributes)])}>${f.nl}`;
+    out += `${pad}<${name}${attr('system', rating.system)}${attrsOf(rating.extraAttributes)}>${f.nl}`;
     // `<value>` is required by the DTD, so no profile can take it away.
     out += `${childPad}<value>${escapeXmlText(rating.value)}</value>${f.nl}`;
     out += iconElements(f, childPad, rating.icon);
@@ -666,13 +585,20 @@ function ratingElements(
 
 /** Serialize one `<channel>` element (newline-terminated when indenting). */
 export function serializeChannel(channel: XmltvChannel, options?: SerializeOptions): string {
-  const f = makeFmt(options);
+  return channelXml(makeFmt(options), channel);
+}
+
+/**
+ * One `<channel>`, as `f` settles it — settled once for a whole document by
+ * the writers that write one, rather than once an element.
+ */
+function channelXml(f: Fmt, channel: XmltvChannel): string {
   // As the consumer is to have it — see `shape.ts` — and written as it comes.
   const shaped = f.shaping === undefined ? channel : shapeChannel(channel, f.shaping);
   const pad = f.unit;
   const childPad = pad + f.unit;
 
-  let out = `${pad}<channel${attrs([['id', shaped.id], ...pairsOf(shaped.extraAttributes)])}>${f.nl}`;
+  let out = `${pad}<channel${attr('id', shaped.id)}${attrsOf(shaped.extraAttributes)}>${f.nl}`;
   out += langElements(f, childPad, 'display-name', shaped.displayName);
   out += iconElements(f, childPad, shaped.icon);
   out += urlElements(f, childPad, shaped.url);
@@ -682,23 +608,27 @@ export function serializeChannel(channel: XmltvChannel, options?: SerializeOptio
 
 /** Serialize one `<programme>` element, children in DTD order. */
 export function serializeProgramme(programme: XmltvProgramme, options?: SerializeOptions): string {
-  const f = makeFmt(options);
+  return programmeXml(makeFmt(options), programme);
+}
+
+/** One `<programme>`, as `f` settles it — see {@link channelXml}. */
+function programmeXml(f: Fmt, programme: XmltvProgramme): string {
   // As the consumer is to have it — see `shape.ts` — and written as it comes.
   const shaped = f.shaping === undefined ? programme : shapeProgramme(programme, f.shaping);
   const pad = f.unit;
   const I = pad + f.unit;
 
-  let out = `${pad}<programme${attrs([
-    ['start', formatXmltvDate(shaped.start)],
-    ['stop', shaped.stop ? formatXmltvDate(shaped.stop) : undefined],
-    ['pdc-start', shaped.pdcStart ? formatXmltvDate(shaped.pdcStart) : undefined],
-    ['vps-start', shaped.vpsStart ? formatXmltvDate(shaped.vpsStart) : undefined],
-    ['showview', shaped.showview],
-    ['videoplus', shaped.videoplus],
-    ['channel', shaped.channel],
-    ['clumpidx', shaped.clumpidx],
-    ...pairsOf(shaped.extraAttributes),
-  ])}>${f.nl}`;
+  let out = `${pad}<programme${
+    attr('start', formatXmltvDate(shaped.start)) +
+    attr('stop', shaped.stop ? formatXmltvDate(shaped.stop) : undefined) +
+    attr('pdc-start', shaped.pdcStart ? formatXmltvDate(shaped.pdcStart) : undefined) +
+    attr('vps-start', shaped.vpsStart ? formatXmltvDate(shaped.vpsStart) : undefined) +
+    attr('showview', shaped.showview) +
+    attr('videoplus', shaped.videoplus) +
+    attr('channel', shaped.channel) +
+    attr('clumpidx', shaped.clumpidx) +
+    attrsOf(shaped.extraAttributes)
+  }>${f.nl}`;
 
   out += langElements(f, I, 'title', shaped.title);
   out += langElements(f, I, 'sub-title', shaped.subTitle);
@@ -706,14 +636,14 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
   out += creditsElement(f, I, shaped.credits);
 
   if (shaped.date !== undefined) {
-    out += element(f, I, 'date', [], formatXmltvDate(shaped.date, { offset: false }));
+    out += element(f, I, 'date', '', formatXmltvDate(shaped.date, { offset: false }));
   }
 
   out += langElements(f, I, 'category', shaped.category);
   out += langElements(f, I, 'keyword', shaped.keyword);
 
   if (shaped.language) {
-    out += element(f, I, 'language', textAttrPairs(shaped.language), shaped.language.value);
+    out += element(f, I, 'language', textAttrs(shaped.language), shaped.language.value);
   }
 
   if (shaped.origLanguage) {
@@ -721,7 +651,7 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
       f,
       I,
       'orig-language',
-      textAttrPairs(shaped.origLanguage),
+      textAttrs(shaped.origLanguage),
       shaped.origLanguage.value,
     );
   }
@@ -731,7 +661,7 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
       f,
       I,
       'length',
-      [['units', shaped.length.units], ...pairsOf(shaped.length.extraAttributes)],
+      attr('units', shaped.length.units) + attrsOf(shaped.length.extraAttributes),
       String(shaped.length.value),
     );
   }
@@ -745,7 +675,7 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
       f,
       I,
       'episode-num',
-      [['system', episode.system], ...pairsOf(episode.extraAttributes)],
+      attr('system', episode.system) + attrsOf(episode.extraAttributes),
       episode.value,
     );
   }
@@ -754,14 +684,17 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
   out += audioElement(f, I, shaped.audio);
 
   if (shaped.previouslyShown) {
-    out += element(f, I, 'previously-shown', [
-      [
+    out += element(
+      f,
+      I,
+      'previously-shown',
+      attr(
         'start',
         shaped.previouslyShown.start ? formatXmltvDate(shaped.previouslyShown.start) : undefined,
-      ],
-      ['channel', shaped.previouslyShown.channel],
-      ...pairsOf(shaped.previouslyShown.extraAttributes),
-    ]);
+      ) +
+        attr('channel', shaped.previouslyShown.channel) +
+        attrsOf(shaped.previouslyShown.extraAttributes),
+    );
   }
 
   out += flagElement(f, I, 'premiere', shaped.premiere);
@@ -772,25 +705,16 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
   }
 
   for (const subtitles of shaped.subtitles ?? NONE) {
-    const subtitlesAttrs: [string, AttrValue][] = [
-      ['type', subtitles.type],
-      ...pairsOf(subtitles.extraAttributes),
-    ];
+    const subtitlesAttrs = attr('type', subtitles.type) + attrsOf(subtitles.extraAttributes);
 
     const childPad = I + f.unit;
     const inner =
       (subtitles.language
-        ? element(
-            f,
-            childPad,
-            'language',
-            textAttrPairs(subtitles.language),
-            subtitles.language.value,
-          )
+        ? element(f, childPad, 'language', textAttrs(subtitles.language), subtitles.language.value)
         : '') + extraElements(f, childPad, subtitles.extra);
 
     if (inner) {
-      out += `${I}<subtitles${attrs(subtitlesAttrs)}>${f.nl}${inner}${I}</subtitles>${f.nl}`;
+      out += `${I}<subtitles${subtitlesAttrs}>${f.nl}${inner}${I}</subtitles>${f.nl}`;
     } else {
       out += element(f, I, 'subtitles', subtitlesAttrs);
     }
@@ -804,31 +728,17 @@ export function serializeProgramme(programme: XmltvProgramme, options?: Serializ
       f,
       I,
       'review',
-      [
-        ['type', review.type],
-        ['source', review.source],
-        ['reviewer', review.reviewer],
-        ['lang', review.lang],
-        ...pairsOf(review.extraAttributes),
-      ],
+      attr('type', review.type) +
+        attr('source', review.source) +
+        attr('reviewer', review.reviewer) +
+        attr('lang', review.lang) +
+        attrsOf(review.extraAttributes),
       review.value,
     );
   }
 
   for (const image of shaped.image ?? NONE) {
-    out += element(
-      f,
-      I,
-      'image',
-      [
-        ['type', image.type],
-        ['size', image.size],
-        ['orient', image.orient],
-        ['system', image.system],
-        ...pairsOf(image.extraAttributes),
-      ],
-      absolute(f, image.value),
-    );
+    out += element(f, I, 'image', imageAttrs(image), absolute(f, image.value));
   }
 
   out += extraElements(f, I, shaped.extra);
@@ -902,15 +812,15 @@ export function serializeDocumentHeader(
     `<?xml version="1.0" encoding="UTF-8"?>${f.nl}` +
     `<!DOCTYPE tv SYSTEM "xmltv.dtd">${f.nl}` +
     instructionsAt(options?.processingInstructions, 'prolog', options) +
-    `<tv${attrs([
-      ['date', meta?.date ? formatXmltvDate(meta.date) : undefined],
-      ['source-info-name', meta?.sourceInfoName],
-      ['source-info-url', meta?.sourceInfoUrl],
-      ['source-data-url', meta?.sourceDataUrl],
-      ['generator-info-name', meta?.generatorInfoName],
-      ['generator-info-url', meta?.generatorInfoUrl],
-      ...rootAttrPairs(f, meta?.extraAttributes),
-    ])}>${f.nl}` +
+    `<tv${
+      attr('date', meta?.date ? formatXmltvDate(meta.date) : undefined) +
+      attr('source-info-name', meta?.sourceInfoName) +
+      attr('source-info-url', meta?.sourceInfoUrl) +
+      attr('source-data-url', meta?.sourceDataUrl) +
+      attr('generator-info-name', meta?.generatorInfoName) +
+      attr('generator-info-url', meta?.generatorInfoUrl) +
+      rootAttrs(f, meta?.extraAttributes)
+    }>${f.nl}` +
     instructionsAt(options?.processingInstructions, 'root', options)
   );
 }
@@ -1041,19 +951,23 @@ async function* writeDocument(
     : options;
 
   async function* parts(): AsyncGenerator<string> {
+    // Settled once for the document: what the options say does not change
+    // from one element to the next.
+    const f = makeFmt(options);
+
     yield serializeDocumentHeader(input.meta, boundary);
-    for await (const channel of input.channels) yield serializeChannel(channel, options);
+    for await (const channel of input.channels) yield channelXml(f, channel);
 
     if (input.batched) {
       for await (const batch of input.programmes) {
         let part = '';
 
-        for (const programme of batch) part += serializeProgramme(programme, options);
+        for (const programme of batch) part += programmeXml(f, programme);
 
         yield part;
       }
     } else {
-      for await (const programme of input.programmes) yield serializeProgramme(programme, options);
+      for await (const programme of input.programmes) yield programmeXml(f, programme);
     }
 
     yield serializeDocumentFooter(boundary);
@@ -1172,6 +1086,12 @@ export class XmltvSerializeStream extends Transform {
    */
   readonly #afterFooter: XmltvProcessingInstruction[] = [];
   #started = false;
+  /**
+   * The options as the elements are written by, settled at the first of them
+   * rather than in the constructor: a bad one is the stream's error, emitted
+   * where the writing is, as it always was.
+   */
+  #fmt: Fmt | undefined;
 
   constructor(options?: SerializeStreamOptions) {
     // The signal goes to the stream itself: aborting destroys it with an
@@ -1244,9 +1164,15 @@ export class XmltvSerializeStream extends Transform {
           return callback(null, serializeProcessingInstruction(event.value, this.#options));
         }
         case 'channel':
-          return callback(null, this.#prelude() + serializeChannel(event.value, this.#options));
+          return callback(
+            null,
+            this.#prelude() + channelXml((this.#fmt ??= makeFmt(this.#options)), event.value),
+          );
         case 'programme':
-          return callback(null, this.#prelude() + serializeProgramme(event.value, this.#options));
+          return callback(
+            null,
+            this.#prelude() + programmeXml((this.#fmt ??= makeFmt(this.#options)), event.value),
+          );
         case 'warning':
           this.emit('warning', event.value);
           return callback();

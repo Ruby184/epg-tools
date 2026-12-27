@@ -492,6 +492,17 @@ for (const genre of DVB_GENRES) {
   }
 }
 
+/** How many answers {@link ANSWERS} keeps. */
+const KEPT = 4096;
+
+/**
+ * Recent answers, by the text asked: a guide names its few genres programme
+ * after programme, and a key costs a normalisation and a regex to make. `null`
+ * for a text that names none, so one lookup answers both. Once full, the oldest
+ * makes room — as a `Map` hands it over first.
+ */
+const ANSWERS = new Map<string, Genre | null>();
+
 /**
  * The genre a category names, by its canonical name or any known alias.
  *
@@ -500,5 +511,17 @@ for (const genre of DVB_GENRES) {
  * no concept for it. An empty category is a miss like any other.
  */
 export function genreOf(value: string): Genre | undefined {
-  return BY_NAME.get(genreKey(value));
+  let genre = ANSWERS.get(value);
+
+  if (genre === undefined) {
+    genre = BY_NAME.get(genreKey(value)) ?? null;
+
+    if (ANSWERS.size >= KEPT) {
+      ANSWERS.delete(ANSWERS.keys().next().value!);
+    }
+
+    ANSWERS.set(value, genre);
+  }
+
+  return genre ?? undefined;
 }

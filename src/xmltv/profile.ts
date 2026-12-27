@@ -484,6 +484,12 @@ function episodeNumRewrite(policy: EpisodeNumPolicy): ResolvedProfile['episodeNu
     return undefined;
   }
 
+  // The wanted systems a value can be built for: the only ones worth reading
+  // numbers for.
+  const derivable = deriveMissing
+    ? (systems ?? []).filter((system) => system === 'xmltv_ns' || system === 'onscreen')
+    : [];
+
   return (entries) => {
     let kept: XmltvEpisodeNum[] = normalizeDdProgid
       ? entries.map((entry) => {
@@ -499,23 +505,31 @@ function episodeNumRewrite(policy: EpisodeNumPolicy): ResolvedProfile['episodeNu
         })
       : [...entries];
 
-    if (deriveMissing && systems !== undefined) {
-      const numbers = numbersFrom(kept);
+    // Numbers read only once a system they could fill turns out missing: a
+    // source sending both has nothing to derive, and nothing to parse.
+    let numbers: EpisodeNumbers | undefined;
+    let read = false;
 
-      if (numbers !== undefined) {
-        for (const system of systems) {
-          if (kept.some((entry) => systemOf(entry) === system)) {
-            continue;
-          }
+    for (const system of derivable) {
+      if (kept.some((entry) => systemOf(entry) === system)) {
+        continue;
+      }
 
-          const value = derived(system, numbers);
+      if (!read) {
+        numbers = numbersFrom(kept);
+        read = true;
+      }
 
-          if (value !== undefined) {
-            // The system is written out explicitly: an entry with none is read
-            // as a bare episode number, which is not what this says.
-            kept.push({ system, value });
-          }
-        }
+      if (numbers === undefined) {
+        break;
+      }
+
+      const value = derived(system, numbers);
+
+      if (value !== undefined) {
+        // The system is written out explicitly: an entry with none is read
+        // as a bare episode number, which is not what this says.
+        kept.push({ system, value });
       }
     }
 
@@ -556,6 +570,9 @@ function categoryLookup(map: CategoryMap): ReadonlyMap<string, string> {
 
   return folded;
 }
+
+/** How long a list {@link categoryRewrite} dedupes by looking along it. */
+const LOOKED = 16;
 
 function categoryRewrite(
   categories: OutputProfile['categories'],
@@ -624,8 +641,10 @@ function categoryRewrite(
     const out: XmltvTextValue[] = [];
     // Two categories in different languages can canonicalise onto one, and the
     // merge deduped before any of this ran, so the rewrite dedupes its own
-    // output or the genre goes out twice.
-    const seen = new Set<string>();
+    // output or the genre goes out twice. By a look along what is kept, as a
+    // programme has a few: a set of keys for each would cost more than the
+    // look. Keys only for one with many, so a long list is not quadratic.
+    const seen = values.length > LOOKED ? new Set<string>() : undefined;
 
     for (const value of values) {
       const mapped = one(value);
@@ -634,12 +653,27 @@ function categoryRewrite(
         continue;
       }
 
-      const key = `${mapped.lang ?? ''}|${mapped.value}`;
+      if (seen === undefined) {
+        if (
+          out.some(
+            (held) => held.value === mapped.value && (held.lang ?? '') === (mapped.lang ?? ''),
+          )
+        ) {
+          continue;
+        }
+      } else {
+        const lang = mapped.lang ?? '';
+        // Its length first, so no `lang` can run on into the value.
+        const key = `${lang.length}|${lang}|${mapped.value}`;
 
-      if (!seen.has(key)) {
+        if (seen.has(key)) {
+          continue;
+        }
+
         seen.add(key);
-        out.push(mapped);
       }
+
+      out.push(mapped);
     }
 
     return out;
