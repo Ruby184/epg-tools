@@ -991,7 +991,7 @@ describe('a handler’s programmes()', () => {
     expect(groups).toEqual([{ id: 'one.plus1', starts: [`${DAY}T07:00:00.000Z`] }]);
   });
 
-  it('shapes them as the guide is shaped — its profile and extensions — but resolves no url', async () => {
+  it('shapes them as the guide is shaped — its profile, extensions and base', async () => {
     const handler = await handlerFor(
       {
         ...configFor(['one']),
@@ -1014,9 +1014,37 @@ describe('a handler’s programmes()', () => {
 
     expect(shaped!.desc).toBeUndefined();
     expect(shaped!.extraAttributes).toBeUndefined();
-    // As the source gave it: there is no host asking to resolve it against.
-    expect(shaped!.icon).toEqual([{ src: '/stills/one.jpg' }]);
+    expect(shaped!.icon).toEqual([{ src: 'https://pi.local/stills/one.jpg' }]);
     expect(group!.channel.displayName).toEqual([{ value: 'one' }]);
+  });
+
+  it('resolves against the base the guide has without a request: fixed, or none', async () => {
+    const iconsWith = async (config: Partial<EpgConfig>): Promise<string[]> => {
+      const handler = await handlerFor(
+        { ...configFor(['one']), ...config },
+        await cacheWith({ one: [hourOf('one', 6)] }),
+      );
+      const srcs: string[] = [];
+
+      for await (const { programmes } of handler.programmes({ channels: ['one'] })) {
+        srcs.push(...programmes.flatMap((p) => (p.icon ?? []).map((icon) => icon.src)));
+      }
+
+      return srcs;
+    };
+
+    // The config's own; a fixed `serve.baseUrl` before it; and a host's, which
+    // there is no request here to read, leaves the config's or none.
+    expect(await iconsWith({ baseUrl: 'https://cdn.example/' })).toEqual([
+      'https://cdn.example/stills/one.jpg',
+    ]);
+    expect(
+      await iconsWith({ baseUrl: 'https://cdn.example/', serve: { baseUrl: 'https://pi.local/' } }),
+    ).toEqual(['https://pi.local/stills/one.jpg']);
+    expect(await iconsWith({ serve: { baseUrl: true } })).toEqual(['/stills/one.jpg']);
+    expect(
+      await iconsWith({ baseUrl: 'https://cdn.example/', serve: { baseUrl: () => 'https://x/' } }),
+    ).toEqual(['https://cdn.example/stills/one.jpg']);
   });
 
   it('hands over a derived channel’s source asked for alone, as the guide writes it', async () => {

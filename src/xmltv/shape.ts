@@ -18,6 +18,7 @@
 import { pick, resolveProfile } from './profile.js';
 import type { DropRef, ResolvedProfile } from './profile.js';
 import type { ExtensionFilter, SerializeOptions } from './serialize.js';
+import { absoluteUrl } from './url.js';
 import type {
   XmltvActor,
   XmltvAudio,
@@ -47,9 +48,15 @@ export interface Shaping {
    */
   readonly keep: boolean | ExtensionFilter;
   /**
+   * Where a picture's relative url is resolved against, for data handed out:
+   * it has no document to be relative to. A writer's shaping has none, the
+   * writer resolving its own as it writes them.
+   */
+  readonly base: URL | undefined;
+  /**
    * Whether anything inside each of these can change: a path the profile names
-   * under it, or an extension the policy can leave out. Where nothing can, the
-   * element goes out as it came, without a walk through it.
+   * under it, an extension the policy can leave out, or a picture's url. Where
+   * nothing can, the element goes out as it came, without a walk through it.
    */
   readonly credits: boolean;
   readonly video: boolean;
@@ -125,21 +132,24 @@ function reaches(profile: ResolvedProfile, container: string): boolean {
 
 /**
  * The shaping these options ask for — or nothing, where they ask for none: no
- * profile, or one with no rule in it, and every extension kept. `resolveProfile`
- * keeps what it compiles, so this is a lookup rather than a compile per element.
+ * profile, or one with no rule in it, every extension kept, and no `base`.
+ * `resolveProfile` keeps what it compiles, so this is a lookup rather than a
+ * compile per element.
  */
 export function shapingOf(
   options: Pick<SerializeOptions, 'profile' | 'extensions'> | undefined,
+  base?: URL,
 ): Shaping | undefined {
   const keep = keepFrom(options?.extensions);
   const resolved = options?.profile === undefined ? undefined : resolveProfile(options.profile);
   const profile = resolved !== undefined && shapes(resolved) ? resolved : undefined;
 
-  if (keep !== true) {
-    // An extension inside any of them can go.
+  if (keep !== true || base !== undefined) {
+    // An extension inside any of them can go, or a picture's url move.
     return {
       profile,
       keep,
+      base,
       credits: true,
       video: true,
       audio: true,
@@ -159,6 +169,7 @@ export function shapingOf(
     shaping = {
       profile,
       keep,
+      base,
       credits: reaches(profile, 'programme/credits'),
       video: reaches(profile, 'programme/video'),
       audio: reaches(profile, 'programme/audio'),
@@ -202,6 +213,15 @@ function same<T>(before: readonly T[], after: readonly T[]): readonly T[] {
 }
 
 /**
+ * What shaping left of a list: the list — or none at all, where it left
+ * nothing of one that had something, as a document then writes no such
+ * element. One that came empty stays as it came.
+ */
+function left<T>(before: readonly T[], after: readonly T[]): readonly T[] | undefined {
+  return after.length === 0 && before.length > 0 ? undefined : after;
+}
+
+/**
  * The elements at a path that survive the profile's `drop` and `keep`, in the
  * order they go out — `undefined` for none at all.
  */
@@ -220,7 +240,7 @@ function chosen<T>(
 
   const rule = s.profile?.keep?.get(path);
 
-  return rule === undefined ? elements : same(elements, pick(rule, elements));
+  return rule === undefined ? elements : left(elements, same(elements, pick(rule, elements)));
 }
 
 /**
@@ -408,17 +428,33 @@ function rewritten(
 
   const written = rewrite === undefined ? values : same(values, rewrite(values));
   const rule = s.profile?.keep?.get(path);
-  const counted = rule === undefined ? written : same(written, pick(rule, written));
+  const counted = left(values, rule === undefined ? written : same(written, pick(rule, written)));
 
-  return attributedAll(s, on, counted as XmltvTextValue[]);
+  return attributedAll(s, on, counted as XmltvTextValue[] | undefined);
 }
 
 function icons(s: Shaping, path: DropRef, list: XmltvIcon[] | undefined): XmltvIcon[] | undefined {
-  return attributedAll(s, 'icon', chosen(s, path, list) as XmltvIcon[] | undefined);
+  const kept = attributedAll(s, 'icon', chosen(s, path, list) as XmltvIcon[] | undefined);
+
+  return s.base === undefined ? kept : each(s, 'icon', kept, sourced);
+}
+
+/** An icon whose picture is where {@link Shaping.base} puts it. */
+function sourced(s: Shaping, _on: string, icon: XmltvIcon): XmltvIcon {
+  const src = absoluteUrl(icon.src, s.base);
+
+  return src === icon.src ? icon : { ...icon, src };
 }
 
 function url(s: Shaping, on: string, value: XmltvUrlValue): XmltvUrlValue {
-  return typeof value === 'string' ? value : attributed(s, on, value);
+  if (typeof value === 'string') {
+    return absoluteUrl(value, s.base);
+  }
+
+  const shaped = attributed(s, on, value);
+  const resolved = absoluteUrl(shaped.value, s.base);
+
+  return resolved === shaped.value ? shaped : { ...shaped, value: resolved };
 }
 
 function urls(
@@ -428,7 +464,7 @@ function urls(
 ): XmltvUrlValue[] | undefined {
   const kept = chosen(s, path, list) as XmltvUrlValue[] | undefined;
 
-  return s.keep === true ? kept : each(s, 'url', kept, url);
+  return s.keep === true && s.base === undefined ? kept : each(s, 'url', kept, url);
 }
 
 function images(
@@ -436,7 +472,16 @@ function images(
   path: DropRef,
   list: XmltvImage[] | undefined,
 ): XmltvImage[] | undefined {
-  return attributedAll(s, 'image', chosen(s, path, list) as XmltvImage[] | undefined);
+  const kept = attributedAll(s, 'image', chosen(s, path, list) as XmltvImage[] | undefined);
+
+  return s.base === undefined ? kept : each(s, 'image', kept, pictured);
+}
+
+/** An image whose picture is where {@link Shaping.base} puts it. */
+function pictured(s: Shaping, _on: string, image: XmltvImage): XmltvImage {
+  const value = absoluteUrl(image.value, s.base);
+
+  return value === image.value ? image : { ...image, value };
 }
 
 const CREDIT_ROLES = [
@@ -674,9 +719,9 @@ function episodeNums(
   const policy = s.profile?.episodeNum;
   const shaped = policy === undefined ? entries : same(entries, policy(entries));
   const rule = s.profile?.keep?.get('programme/episode-num');
-  const counted = rule === undefined ? shaped : same(shaped, pick(rule, shaped));
+  const counted = left(entries, rule === undefined ? shaped : same(shaped, pick(rule, shaped)));
 
-  return attributedAll(s, 'episode-num', counted as XmltvEpisodeNum[]);
+  return attributedAll(s, 'episode-num', counted as XmltvEpisodeNum[] | undefined);
 }
 
 /** A channel as a document shaped by `s` has it. */

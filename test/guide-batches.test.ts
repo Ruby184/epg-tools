@@ -12,7 +12,8 @@ import type { CacheStore } from '../src/cache/types.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 import { prepareGuide, type GuideBatch } from '../src/merge/guide.js';
 import { byChannel, channelsIn, shaped, through, within } from '../src/merge/stages.js';
-import { writeXmltvBatches, writeXmltvStream } from '../src/xmltv/serialize.js';
+import type { BuildGuideOptions } from '../src/merge/types.js';
+import { serializeProgramme, writeXmltvBatches, writeXmltvStream } from '../src/xmltv/serialize.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 
 const NOW = new Date('2026-09-06T05:00:00.000Z');
@@ -138,6 +139,301 @@ describe('a guide’s batches', () => {
       'one on a.tv',
       'one on b.tv',
     ]);
+  });
+});
+
+describe('a stretch of the guide', () => {
+  const ZONE = 'Europe/Bratislava';
+  const WEEK = Array.from(
+    { length: 7 },
+    (_, index) => `2026-09-${String(6 + index).padStart(2, '0')}`,
+  );
+  const HOUR = 3_600_000;
+
+  /**
+   * One site's entry for one channel-day, `from` to `until` hours after its
+   * midnight: an uneven grid, some with no stop, some overrunning the next,
+   * and now and then a block published beside the two programmes inside it.
+   * By default four in the morning on through the next one — an entry running
+   * into the day after, as many sites' do.
+   */
+  function entry(
+    channel: string,
+    day: string,
+    seed: number,
+    zone: string,
+    [from, until] = [4, 30],
+  ): XmltvProgramme[] {
+    const midnight =
+      zone === 'UTC' ? Date.parse(`${day}T00:00:00Z`) : Date.parse(`${day}T00:00:00+02:00`);
+    const programmes: XmltvProgramme[] = [];
+    let at = midnight + from * HOUR + (seed % 3) * 600_000;
+    let index = 0;
+
+    while (at < midnight + until * HOUR) {
+      const length = (50 + ((seed * 7 + index * 13) % 80)) * 60_000;
+      const programme: XmltvProgramme = {
+        channel,
+        start: new Date(at),
+        title: [{ value: `${channel} ${day} #${index} (${seed})` }],
+      };
+
+      if (index % 5 !== 3) {
+        // Every few an overrun of the next one, which clipOverlaps cuts.
+        programme.stop = new Date(at + length + (index % 7 === 1 ? 20 * 60_000 : 0));
+      }
+
+      programmes.push(programme);
+
+      if (index % 11 === 4) {
+        programmes.push({
+          channel,
+          start: new Date(at),
+          stop: new Date(at + 3 * length),
+          title: [{ value: `${channel} ${day} block ${index}` }],
+        });
+      }
+
+      at += length;
+      index++;
+    }
+
+    return programmes;
+  }
+
+  /** An entry ending at its own midnight, its last programme with no stop: the next day says when it ended. */
+  function closing(channel: string, day: string, seed: number): XmltvProgramme[] {
+    const programmes = entry(channel, day, seed, ZONE, [0, 24]).filter(
+      (programme) => programme.start.getTime() < Date.parse(`${day}T22:00:00+02:00`),
+    );
+
+    delete programmes.at(-1)!.stop;
+
+    return programmes;
+  }
+
+  async function weekOf(week: readonly string[] = WEEK): Promise<CacheStore> {
+    const entries: [string, string, string, XmltvProgramme[]][] = [];
+
+    for (const [index, day] of week.entries()) {
+      entries.push(
+        ['a.tv', 'one', day, entry('one', day, index + 1, ZONE)],
+        ['a.tv', 'two', day, entry('two', day, index + 5, ZONE)],
+        // The same channel from another site, a few minutes off its grid.
+        ['b.tv', 'one', day, entry('one', day, index + 2, ZONE)],
+        ['c.tv', 'three', day, entry('three', day, index + 9, 'UTC')],
+        // A day that opens the evening before: its own evening is in the next
+        // day's entry, and nowhere else.
+        ['d.tv', 'four', day, entry('four', day, index + 3, ZONE, [-4, 20])],
+        ['e.tv', 'five', day, closing('five', day, index + 4)],
+      );
+
+      // A channel with days of nothing in the middle of the week.
+      if (index < 2 || index > 4) {
+        entries.push(['f.tv', 'six', day, entry('six', day, index + 6, ZONE)]);
+      }
+    }
+
+    return cacheWith(entries);
+  }
+
+  /** Timeshifts of an hour or two, as a guide has them. */
+  const TIMESHIFTS = [
+    { xmltvId: 'one.plus1', from: 'one', offset: 60 },
+    { xmltvId: 'two.minus2', from: 'two', offset: -120 },
+  ];
+
+  /**
+   * As far as a shift goes, nearly a day either way: what such a channel shows
+   * in a stretch is its source's from almost a day before or after — an entry
+   * running on into the next morning, two days back, still on as it opens.
+   * Kept apart from {@link TIMESHIFTS}, the read they widen covering the day
+   * either side for everything else.
+   */
+  const NEARLY_A_DAY = [
+    { xmltvId: 'one.plus23', from: 'one', offset: 23 * 60 },
+    { xmltvId: 'five.minus23', from: 'five', offset: -23 * 60 },
+  ];
+
+  const options = (
+    cache: CacheStore,
+    extra: Partial<BuildGuideOptions> = {},
+  ): BuildGuideOptions => ({
+    sites: [
+      site('a.tv', ['one', 'two']),
+      site('b.tv', ['one']),
+      { ...site('c.tv', ['three']), dayZone: 'UTC' },
+      site('d.tv', ['four']),
+      site('e.tv', ['five']),
+      site('f.tv', ['six']),
+    ],
+    cache,
+    now: new Date(`${WEEK[0]}T05:00:00Z`),
+    startDay: WEEK[0]!,
+    days: WEEK.length,
+    timeZone: ZONE,
+    derived: TIMESHIFTS,
+    ...extra,
+  });
+
+  /** What is on in a stretch, channel by channel, each programme as the guide writes it. */
+  async function onIn(
+    guideOptions: BuildGuideOptions,
+    from: Date | undefined,
+    to: Date | undefined,
+    narrowed: boolean,
+  ): Promise<string[][]> {
+    const guide = await prepareGuide(guideOptions, narrowed ? { from, to } : undefined);
+    const found: string[][] = [];
+
+    for await (const { channel, programmes } of through(
+      guide.batches(),
+      within(from, to),
+      byChannel(),
+    )) {
+      found.push([channel.id, ...programmes.map((programme) => serializeProgramme(programme))]);
+    }
+
+    return found;
+  }
+
+  /** The stretches asked of a week whose first midnight is `start`. */
+  const stretchesFrom = (start: number): [Date | undefined, Date | undefined][] => [
+    // Across every midnight and noon, an evening's now-and-next at a time.
+    ...Array.from({ length: 16 }, (_, index): [Date, Date] => [
+      new Date(start + (index * 12 - 2) * HOUR),
+      new Date(start + (index * 12 + 1) * HOUR),
+    ]),
+    // Evenings ending well before midnight, a timeshift's hours short of it:
+    // what is on in them is still the next day's to say.
+    ...Array.from({ length: 6 }, (_, index): [Date, Date] => [
+      new Date(start + (index * 24 + 19) * HOUR),
+      new Date(start + (index * 24 + 21.5) * HOUR),
+    ]),
+    // A day and more, and both edges of the window and past them.
+    [new Date(start + 50 * HOUR), new Date(start + 80 * HOUR)],
+    [new Date(start - 30 * HOUR), new Date(start + 2 * HOUR)],
+    [new Date(start + 160 * HOUR), new Date(start + 200 * HOUR)],
+    [new Date(start + 400 * HOUR), new Date(start + 403 * HOUR)],
+    [new Date(start + 5 * HOUR), new Date(start + 3 * HOUR)],
+    // Open at one end or the other.
+    [undefined, new Date(start + 30 * HOUR)],
+    [new Date(start + 130 * HOUR), undefined],
+  ];
+  const start = Date.parse(`${WEEK[0]}T00:00:00+02:00`);
+  const stretches = stretchesFrom(start);
+
+  it('hands over what the whole guide has on in it, however it falls', async () => {
+    const cache = await weekOf();
+
+    for (const derived of [TIMESHIFTS, NEARLY_A_DAY]) {
+      const guideOptions = options(cache, { derived });
+
+      for (const [from, to] of stretches) {
+        expect(
+          await onIn(guideOptions, from, to, true),
+          `${derived.at(-1)!.xmltvId}: ${from?.toISOString()} – ${to?.toISOString()}`,
+        ).toEqual(await onIn(guideOptions, from, to, false));
+      }
+    }
+  });
+
+  it('does so under every way of merging', async () => {
+    const cache = await weekOf();
+    const ways: NonNullable<BuildGuideOptions['merge']>[] = [
+      { programmeStrategy: 'backfill' },
+      { programmeStrategy: 'concat' },
+      { channelStrategy: 'first-wins' },
+      { channelStrategy: 'keep-all' },
+      { clampToWindow: true },
+      { dropContainers: false, clipOverlaps: false, fillStop: { maxMs: 30 * 60_000 } },
+      // One that reads what follows each programme, and drops one now and then.
+      {
+        transform: (programme, { next }) =>
+          programme.title[0]!.value.includes('#7 (')
+            ? undefined
+            : { ...programme, desc: [{ value: `then ${next?.title[0]?.value ?? 'nothing yet'}` }] },
+      },
+    ];
+
+    for (const merge of ways) {
+      // Under keep-all a channel two sites carry is two, so nothing can be
+      // derived from it.
+      const guideOptions = options(cache, {
+        merge,
+        ...(merge.channelStrategy === 'keep-all' ? { derived: [] } : {}),
+      });
+
+      for (const [from, to] of stretches.filter((_, index) => index % 2 === 0)) {
+        expect(
+          await onIn(guideOptions, from, to, true),
+          `${JSON.stringify(merge)}: ${from?.toISOString()} – ${to?.toISOString()}`,
+        ).toEqual(await onIn(guideOptions, from, to, false));
+      }
+    }
+  });
+
+  it('does so across the nights the clocks change', async () => {
+    // 29 March and 25 October 2026: a day of 23 hours and one of 25 in Bratislava.
+    for (const first of [Date.UTC(2026, 2, 26), Date.UTC(2026, 9, 22)]) {
+      const week = Array.from({ length: 7 }, (_, index) =>
+        new Date(first + index * 86_400_000).toISOString().slice(0, 10),
+      );
+      const guideOptions = options(await weekOf(week), {
+        now: new Date(`${week[0]}T05:00:00Z`),
+        startDay: week[0]!,
+        days: week.length,
+      });
+
+      for (const [from, to] of stretchesFrom(Date.parse(`${week[0]}T00:00:00+02:00`))) {
+        expect(
+          await onIn(guideOptions, from, to, true),
+          `${from?.toISOString()} – ${to?.toISOString()}`,
+        ).toEqual(await onIn(guideOptions, from, to, false));
+      }
+    }
+  });
+
+  it('does so with gaps filled, by reading the whole window', async () => {
+    const cache = await weekOf();
+
+    // Days into the hole in the middle of the week, where a block on in the
+    // stretch is laid from a programme days before it.
+    for (const edges of [true, false]) {
+      const guideOptions = options(cache, { merge: { fillGaps: { blockMs: HOUR, edges } } });
+
+      for (const [from, to] of [...stretches.slice(0, 4), ...stretches.slice(6, 10)]) {
+        expect(await onIn(guideOptions, from, to, true)).toEqual(
+          await onIn(guideOptions, from, to, false),
+        );
+      }
+    }
+  });
+
+  it('reads only the days what is on in it can come from', async () => {
+    const cache = await weekOf();
+    let reads = 0;
+    const counted: CacheStore = Object.assign(Object.create(cache) as CacheStore, {
+      read: (...args: Parameters<CacheStore['read']>) => {
+        reads++;
+
+        return cache.read(...args);
+      },
+    });
+    const from = new Date(start + 74 * HOUR);
+    const to = new Date(start + 77 * HOUR);
+    const guideOptions = options(counted);
+
+    await onIn(guideOptions, from, to, false);
+    const whole = reads;
+
+    reads = 0;
+    await onIn(guideOptions, from, to, true);
+
+    // Three days of seven for a three-hour stretch — and a day more either
+    // side for the site keeping UTC days, whose own days the guide's straddle.
+    expect(reads).toBeLessThan(whole / 2);
+    expect(reads).toBeGreaterThan(0);
   });
 });
 

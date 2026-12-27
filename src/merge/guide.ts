@@ -119,6 +119,52 @@ export { defaultChannelInfo };
  * lists are sorted by start, so the walk stops at the first start the container
  * does not reach — nothing later can be inside it.
  */
+/**
+ * A stretch of the guide a reader is going to keep — `programmes()`'s `from`
+ * and `to` — so that the merge reads only the days what is on in it can come
+ * from. Either end left out is no end.
+ */
+export interface GuideStretch {
+  readonly from?: Date | undefined;
+  readonly to?: Date | undefined;
+}
+
+/**
+ * The window's days a stretch of it needs read, in order, and at least one:
+ * a channel with nothing on in the stretch is still handed over, a step it
+ * finishes on saying so.
+ *
+ * Its own days, the one before — for what is still on as it opens — and the
+ * one after: a day is settled once the next has been folded in, its last
+ * programme's stop among it. Wider by `shiftMs` at both ends, by which a
+ * derived channel reads its source earlier or later than the hours it shows.
+ */
+function daysFor(
+  days: readonly string[],
+  timeZone: string,
+  stretch: GuideStretch,
+  shiftMs: number,
+): readonly string[] {
+  // Where a day of the stretch falls among the window's: before the first is
+  // read as the first, after the last as one past it.
+  const indexOf = (time: number): number => {
+    const day = dayIn(new Date(time), timeZone);
+    const index = days.findIndex((windowDay) => windowDay >= day);
+
+    return index === -1 ? days.length : index;
+  };
+  const first =
+    stretch.from === undefined
+      ? 0
+      : Math.min(days.length - 1, Math.max(0, indexOf(stretch.from.getTime() - shiftMs) - 1));
+  const last =
+    stretch.to === undefined
+      ? days.length - 1
+      : Math.min(days.length - 1, indexOf(stretch.to.getTime() - 1 + shiftMs) + 1);
+
+  return days.slice(first, Math.max(first, last) + 1);
+}
+
 function holdsTwo(
   outer: XmltvProgramme,
   after: readonly XmltvProgramme[],
@@ -360,8 +406,15 @@ export interface GuideBatch {
   last: boolean;
 }
 
-/** The guide {@link BuildGuideOptions} describe, merged and not yet written. */
-export async function prepareGuide(options: BuildGuideOptions): Promise<PreparedGuide> {
+/**
+ * The guide {@link BuildGuideOptions} describe, merged and not yet written —
+ * or, given a `stretch`, as much of it as what is on in that stretch needs:
+ * the same programmes there, for a reader that keeps only those.
+ */
+export async function prepareGuide(
+  options: BuildGuideOptions,
+  stretch?: GuideStretch,
+): Promise<PreparedGuide> {
   const now = options.now ?? new Date();
   const timeZone = resolveTimeZone(options.timeZone);
   const days = [...dayRange(options.startDay ?? dayIn(now, timeZone), options.days ?? 7)];
@@ -614,6 +667,22 @@ export async function prepareGuide(options: BuildGuideOptions): Promise<Prepared
 
   const filling = channelStrategy === 'keep-all' ? undefined : gaps;
 
+  /**
+   * The days read: the window's, or a stretch's — see {@link daysFor} — wide
+   * enough for the furthest shift of a derived channel the guide has. Every
+   * one of the window's where gaps are filled: a block on in the stretch is
+   * laid from a programme any number of days before it, or to one after.
+   */
+  const reading =
+    stretch === undefined || gaps !== undefined || days.length === 0
+      ? days
+      : daysFor(
+          days,
+          timeZone,
+          stretch,
+          Math.max(0, ...registry.map((entry) => Math.abs(entry.derivedFrom?.offsetMs ?? 0))),
+        );
+
   // Where each of the guide's days begins and ends, on the run's clock — the
   // calendar its days are on — worked out once rather than per channel-day.
   const bounds = new Map(
@@ -782,7 +851,10 @@ export async function prepareGuide(options: BuildGuideOptions): Promise<Prepared
 
       const window = new Set(daysCovering(days, timeZone, zone));
 
-      for (const day of days) {
+      // Over the days read, which are the ones that ask: counted over the
+      // whole window, a day a narrowed read never reaches would hold the
+      // ones it shares for good.
+      for (const day of reading) {
         const covered = daysCovering([day], timeZone, zone);
         const own = [addDays(covered[0]!, -1), ...covered, addDays(covered.at(-1)!, 1)].filter(
           (ownDay) => window.has(ownDay),
@@ -923,8 +995,8 @@ export async function prepareGuide(options: BuildGuideOptions): Promise<Prepared
   // Every channel-day the guide is made of, in the order it is written: each
   // channel's days in turn. Which is also why the last day of the window is
   // where a channel is finished, below — every entry covers the same days.
-  const plan = registry.flatMap((entry) => days.map((day) => ({ entry, day })));
-  const lastDay = days[days.length - 1];
+  const plan = registry.flatMap((entry) => reading.map((day) => ({ entry, day })));
+  const lastDay = reading[reading.length - 1];
 
   /** One channel-day, as its covering sites have it — priority order kept. */
   const readChannelDay = async ({

@@ -39,6 +39,7 @@ import type { XmltvDocumentMeta } from '../xmltv/types.js';
 import { outputOptions } from '../xmltv/serialize.js';
 import { byChannel, channelsIn, shaped, through, within } from '../merge/stages.js';
 import { shapingOf } from '../xmltv/shape.js';
+import { resolvedBase } from '../xmltv/url.js';
 import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { GuideOutputOptions } from '../xmltv/serialize.js';
 import type { GuideCached, NextGrab } from './schedule.js';
@@ -482,9 +483,12 @@ export interface GuideHandler {
    * }
    * ```
    *
-   * The url of no picture is resolved — there is no host asking, so no
-   * `baseUrl` to resolve it against — and a channel the guide has with nothing
-   * on in the stretch comes back with no programmes. Each channel comes as the
+   * A picture's relative url is resolved against the guide's fixed base —
+   * `serve.baseUrl` where it is a url, `baseUrl` otherwise — and not against a
+   * host's, there being no request to read one off. A list the profile leaves
+   * nothing of is left out, as the document leaves out the element. A channel
+   * the guide has with nothing on in the stretch comes back with no
+   * programmes. Each channel comes as the
    * guide writes it: once, and under `channelStrategy: 'keep-all'` once for each
    * site carrying it. Not counted against
    * `concurrency`, and says nothing a merge for the guide would: a player
@@ -2060,26 +2064,38 @@ export async function createGuideHandler(
     const now = options.now ?? new Date();
     const asked = new Set(query.channels);
     const { sites, derived, meta } = await current(now);
-    const guide = await prepareGuide({
-      ...guideOptions(now, sites, derived, meta),
-      // The ones asked about, out of lists the snapshot has narrowed to the
-      // config's own selection already — the source a derived channel there
-      // keeps included, so one is in this answer exactly when it is in the
-      // guide. A derived channel's source is read as the selection adds it,
-      // and handed over only if it was asked about itself.
-      channels: [...asked],
-      ...(query.signal ? { signal: query.signal } : {}),
-    });
+    const guide = await prepareGuide(
+      {
+        ...guideOptions(now, sites, derived, meta),
+        // The ones asked about, out of lists the snapshot has narrowed to the
+        // config's own selection already — the source a derived channel there
+        // keeps included, so one is in this answer exactly when it is in the
+        // guide. A derived channel's source is read as the selection adds it,
+        // and handed over only if it was asked about itself.
+        channels: [...asked],
+        ...(query.signal ? { signal: query.signal } : {}),
+      },
+      // Only the days what is on in the stretch can come from: a now-and-next
+      // over a week's window reads two or three of its days, not seven.
+      { from: query.from, to: query.to },
+    );
+
+    // The base the guide has when no request says otherwise: `serve.baseUrl`
+    // where it is fixed, or the config's own. One read off a request — `true`,
+    // or a function of one — has no request here to be read off.
+    const declared = config.serve?.baseUrl;
+    const base = resolvedBase(
+      typeof declared === 'string' || declared instanceof URL ? declared : config.baseUrl,
+    );
 
     // Stage by stage, a channel-day at a time: the channels asked about, what
-    // is on in the stretch, shaped by the guide's own profile and extensions —
-    // not its `baseUrl`, which there is no host here to resolve against — and
-    // gathered into a channel each.
+    // is on in the stretch, shaped as the guide is — its profile, extensions
+    // and base — and gathered into a channel each.
     yield* through(
       guide.batches(),
       channelsIn(asked),
       within(query.from, query.to),
-      shaped(shapingOf(outputOptions(config))),
+      shaped(shapingOf(outputOptions(config), base)),
       byChannel(),
     );
   }

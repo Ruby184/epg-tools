@@ -113,6 +113,40 @@ describe('shapeProgramme', () => {
     expect(shaped.extraAttributes).toBeUndefined();
   });
 
+  it('leaves out a list it leaves nothing of, as a document has no such element', () => {
+    const shaped = shapeProgramme(
+      programme({
+        desc: [{ value: 'One' }, { value: 'Two' }],
+        icon: [{ src: 'a.png' }],
+        credits: { actor: [{ value: 'A' }] },
+        category: [{ value: 'Mine' }],
+      }),
+      shapingOf({
+        profile: {
+          keep: {
+            'programme/desc': 0,
+            'programme/icon': () => [],
+            'programme/credits/actor': 0,
+          },
+          categories: () => null,
+        },
+      })!,
+    );
+
+    expect(shaped.desc).toBeUndefined();
+    expect(shaped.icon).toBeUndefined();
+    expect(shaped.credits).toBeUndefined();
+    expect(shaped.category).toBeUndefined();
+  });
+
+  it('hands on a list that came empty as it came', () => {
+    const given = programme({ desc: [] });
+
+    expect(
+      shapeProgramme(given, shapingOf({ profile: { keep: { 'programme/desc': 0 } } })!).desc,
+    ).toBe(given.desc);
+  });
+
   it('passes a null on as it came, where the writer has always skipped one', () => {
     // Off the type, and what a model built by hand or revived from JSON carries.
     const given = {

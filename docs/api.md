@@ -700,10 +700,13 @@ for await (const { channel, programmes } of handler.programmes({
 It is what the served guide says of those channels: the same snapshot of the
 cache, the same merge, transforms, window and derived shifts, and the same
 output profile and extensions — the profile shapes the data as it shapes the
-document. Only the channels asked about are read, every day of the window for
-each, so what comes back is the guide's answer rather than an approximation of
-it. A programme belongs to the stretch if it starts before `to` and its stop —
-its start, with none — is after `from`, so what is on now is in it.
+document. Only the channels asked about are read, and of the window only the
+days what is on in the stretch can come from — its own, the day either side, and
+as much again as a derived channel shifts; every day where `merge.fillGaps` is
+on — so what comes back is the guide's answer rather than an approximation of
+it, a now-and-next over a week's window reading two or three of its days. A
+programme belongs to the stretch if it starts before `to` and its stop — its
+start, with none — is after `from`, so what is on now is in it.
 
 Each channel comes as the guide writes it: once, in the guide's order, whether
 or not it has anything on in the stretch — and under `merge.channelStrategy:
@@ -711,8 +714,11 @@ or not it has anything on in the stretch — and under `merge.channelStrategy:
 `<channel>` for each. One the guide does not have is not there, a derived
 channel's source is read without being handed over unless it is asked for
 itself, and an empty list reads nothing. A programme without a stop is in the
-stretch only if it starts after `from`. No url is resolved, there being no host asking
-to resolve it against. It is not counted against `concurrency` and reports nothing a merge for
+stretch only if it starts after `from`. A picture's relative url is resolved
+against the guide's fixed base — `serve.baseUrl` where it is a url, `baseUrl`
+otherwise — and not against a host's, there being no request to read one off;
+a list the profile leaves nothing of is left out, as the document leaves out the
+element. It is not counted against `concurrency` and reports nothing a merge for
 the guide would — a player polling one channel is not a guide served, and should
 not queue behind one — and unlike `answer` it rejects on a failure. Breaking out
 of the loop, or aborting `signal`, stops the merge.
