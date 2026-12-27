@@ -119,36 +119,40 @@ export { defaultChannelInfo };
  * lists are sorted by start, so the walk stops at the first start the container
  * does not reach — nothing later can be inside it.
  */
-function containedCount(
+function holdsTwo(
   outer: XmltvProgramme,
   after: readonly XmltvProgramme[],
   from: number,
   held: readonly XmltvProgramme[],
-): number {
+): boolean {
   const stop = outer.stop?.getTime();
 
   if (stop === undefined) {
-    return 0;
+    return false;
   }
 
   const start = outer.start.getTime();
   let count = 0;
 
-  for (const programme of [...after.slice(from), ...held]) {
+  // The rest of the day and then the day held back, walked where they lie
+  // rather than copied into one list to be walked: the walk ends at the first
+  // that starts once `outer` is over, which is nearly always the first.
+  for (let index = from; index < after.length + held.length; index++) {
+    const programme = index < after.length ? after[index]! : held[index - after.length]!;
     const at = programme.start.getTime();
 
     if (at >= stop) {
-      break;
+      return false;
     }
 
     const ends = programme.stop?.getTime();
 
-    if (at >= start && ends !== undefined && ends <= stop) {
-      count++;
+    if (at >= start && ends !== undefined && ends <= stop && ++count === 2) {
+      return true;
     }
   }
 
-  return count;
+  return false;
 }
 
 /**
@@ -565,21 +569,20 @@ export async function prepareGuide(options: BuildGuideOptions): Promise<Prepared
   const textUnion = resolveUnion(options.merge?.union, match.normalizeTitle);
   /**
    * A programme with its texts as the union leaves them, worked out once: one
-   * handed to a transform as `next` is finished itself straight after, and the
-   * union is asked of it once rather than twice. By identity, so one merged
+   * handed to a transform as `next` is finished itself straight after, so the
+   * last one asked is all there is to remember. By identity, so one merged
    * again in the meantime — held across midnight, and joined by the next day —
    * is a programme of its own and asked anew.
    */
-  const unioned = new WeakMap<XmltvProgramme, XmltvProgramme>();
+  let lastAsked: XmltvProgramme | undefined;
+  let lastWritten: XmltvProgramme | undefined;
   const written = (programme: XmltvProgramme): XmltvProgramme => {
-    let result = unioned.get(programme);
-
-    if (result === undefined) {
-      result = textUnion.apply(programme);
-      unioned.set(programme, result);
+    if (programme !== lastAsked) {
+      lastAsked = programme;
+      lastWritten = textUnion.apply(programme);
     }
 
-    return result;
+    return lastWritten!;
   };
   const {
     fillStop = true,
@@ -1128,7 +1131,7 @@ export async function prepareGuide(options: BuildGuideOptions): Promise<Prepared
         // programme — which is what `clipOverlaps` fixes — it is describing the
         // same hours at a coarser grain, and keeping both leaves the guide
         // genuinely overlapping.
-        if (dropContainers && containedCount(programme, ready, index + 1, pending) >= 2) {
+        if (dropContainers && holdsTwo(programme, ready, index + 1, pending)) {
           containers += 1;
 
           continue;
