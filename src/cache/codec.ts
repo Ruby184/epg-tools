@@ -121,7 +121,16 @@ export function toRecord(programme: XmltvProgramme): StoredProgramme {
  * reading its meta.
  */
 export function fromRecord(record: StoredProgramme): XmltvProgramme {
-  const programme = { ...record } as unknown as XmltvProgramme;
+  return revived({ ...record });
+}
+
+/**
+ * The programme a record stands for, made where it lies — for one this module
+ * has just parsed, which nothing else holds: a copy first would be one more
+ * object for every programme read, for nobody.
+ */
+function revived(record: StoredProgramme): XmltvProgramme {
+  const programme = record as unknown as XmltvProgramme;
 
   for (const field of DATE_FIELDS) {
     if (programme[field] !== undefined) {
@@ -146,7 +155,7 @@ export function toLine(programme: XmltvProgramme): string {
 
 /** The programme one line stands for. */
 export function fromLine(line: string): XmltvProgramme {
-  return fromRecord(JSON.parse(line) as StoredProgramme);
+  return revived(JSON.parse(line) as StoredProgramme);
 }
 
 /**
@@ -198,7 +207,7 @@ export const CODECS = {
           throw new CorruptEntryError('An entry of the json codec holds no array of records');
         }
 
-        return (parsed as StoredProgramme[]).map(fromRecord);
+        return (parsed as StoredProgramme[]).map(revived);
       }),
   },
   /**
