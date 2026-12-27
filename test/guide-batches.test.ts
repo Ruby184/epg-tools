@@ -5,11 +5,13 @@
  * writing the same document.
  */
 
+import { compose, Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 import { prepareGuide, type GuideBatch } from '../src/merge/guide.js';
+import { byChannel, channelsIn, shaped, through, within } from '../src/merge/stages.js';
 import { writeXmltvBatches, writeXmltvStream } from '../src/xmltv/serialize.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 
@@ -164,5 +166,55 @@ describe('writeXmltvBatches', () => {
     }
 
     expect(batched).toBe(streamed);
+  });
+});
+
+describe('the stages', () => {
+  const one = { id: 'one', displayName: [{ value: 'One' }] };
+  const two = { id: 'two', displayName: [{ value: 'Two' }] };
+  const batches: GuideBatch[] = [
+    { channel: one, programmes: [show('one', DAYS[0]!, 6, 'early')], last: false },
+    { channel: one, programmes: [show('one', DAYS[0]!, 20, 'late')], last: true },
+    { channel: two, programmes: [show('two', DAYS[0]!, 6, 'other')], last: true },
+  ];
+
+  async function* source(): AsyncGenerator<GuideBatch> {
+    yield* batches;
+  }
+
+  it('go one after another, in the order given', async () => {
+    const found: { channel: string; titles: string[] }[] = [];
+
+    for await (const { channel, programmes } of through(
+      source(),
+      channelsIn(new Set(['one'])),
+      within(new Date(`${DAYS[0]}T12:00:00.000Z`), undefined),
+      byChannel(),
+    )) {
+      found.push({ channel: channel.id, titles: programmes.map((p) => p.title[0]!.value) });
+    }
+
+    expect(found).toEqual([{ channel: 'one', titles: ['late'] }]);
+  });
+
+  it('hand a source back untouched when there is nothing to do', () => {
+    const given = source();
+
+    expect(within(undefined, undefined)(given)).toBe(given);
+    expect(shaped(undefined)(given)).toBe(given);
+  });
+
+  it('go into stream.compose as they are', async () => {
+    const found: string[] = [];
+
+    for await (const group of compose(
+      Readable.from(source()),
+      channelsIn(new Set(['two'])),
+      byChannel(),
+    )) {
+      found.push((group as { channel: { id: string } }).channel.id);
+    }
+
+    expect(found).toEqual(['two']);
   });
 });

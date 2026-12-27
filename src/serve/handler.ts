@@ -37,7 +37,7 @@ import { channelSelection, configured } from '../merge/select.js';
 import type { BuildGuideOptions, DerivedChannel, GuideContext } from '../merge/types.js';
 import type { XmltvDocumentMeta } from '../xmltv/types.js';
 import { outputOptions } from '../xmltv/serialize.js';
-import { byChannel, channelsIn, shaped, within } from '../merge/stages.js';
+import { byChannel, channelsIn, shaped, through, within } from '../merge/stages.js';
 import { shapingOf } from '../xmltv/shape.js';
 import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { GuideOutputOptions } from '../xmltv/serialize.js';
@@ -2075,11 +2075,12 @@ export async function createGuideHandler(
     // is on in the stretch, shaped by the guide's own profile and extensions —
     // not its `baseUrl`, which there is no host here to resolve against — and
     // gathered into a channel each.
-    yield* byChannel(
-      shaped(
-        within(channelsIn(guide.batches(), asked), query.from, query.to),
-        shapingOf(outputOptions(config)),
-      ),
+    yield* through(
+      guide.batches(),
+      channelsIn(asked),
+      within(query.from, query.to),
+      shaped(shapingOf(outputOptions(config))),
+      byChannel(),
     );
   }
 

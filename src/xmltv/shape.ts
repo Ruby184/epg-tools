@@ -618,8 +618,9 @@ export function shapeChannel(channel: XmltvChannel, s: Shaping): XmltvChannel {
 /**
  * A programme as a document shaped by `s` has it.
  *
- * Every field worked out first and compared after, so a programme nothing
- * touches costs no allocation, and one that changes costs one copy.
+ * Every field worked out, then set on a copy only where it changed — so a
+ * programme nothing touches costs no allocation, and one that changes costs
+ * one copy.
  */
 export function shapeProgramme(p: XmltvProgramme, s: Shaping): XmltvProgramme {
   const profile = s.profile;
@@ -681,69 +682,38 @@ export function shapeProgramme(p: XmltvProgramme, s: Shaping): XmltvProgramme {
   const image = images(s, 'programme/image', p.image);
   const extra = extras(s, 'programme', p.extra);
 
-  if (
-    extraAttributes === p.extraAttributes &&
-    title === p.title &&
-    subTitle === p.subTitle &&
-    desc === p.desc &&
-    credited === p.credits &&
-    date === p.date &&
-    category === p.category &&
-    keyword === p.keyword &&
-    language === p.language &&
-    origLanguage === p.origLanguage &&
-    length === p.length &&
-    icon === p.icon &&
-    url === p.url &&
-    country === p.country &&
-    episodeNum === p.episodeNum &&
-    videoShaped === p.video &&
-    audioShaped === p.audio &&
-    previouslyShown === p.previouslyShown &&
-    premiere === p.premiere &&
-    lastChance === p.lastChance &&
-    isNew === p.new &&
-    subtitles === p.subtitles &&
-    ratingShaped === p.rating &&
-    starRating === p.starRating &&
-    review === p.review &&
-    image === p.image &&
-    extra === p.extra
-  ) {
-    return p;
-  }
+  // A copy started at the first field that changed, with only what changed
+  // set: the shape the programme had, nothing it did not hold, and no copy at
+  // all where nothing changed.
+  let copy: Record<string, unknown> | undefined;
 
-  // Only what changed is set, so the copy keeps the very shape the programme
-  // had — no field it did not hold — and the writer reads both alike.
-  const copy: Record<string, unknown> = { ...p };
+  if (extraAttributes !== p.extraAttributes) (copy ??= { ...p }).extraAttributes = extraAttributes;
+  if (title !== p.title) (copy ??= { ...p }).title = title;
+  if (subTitle !== p.subTitle) (copy ??= { ...p }).subTitle = subTitle;
+  if (desc !== p.desc) (copy ??= { ...p }).desc = desc;
+  if (credited !== p.credits) (copy ??= { ...p }).credits = credited;
+  if (date !== p.date) (copy ??= { ...p }).date = date;
+  if (category !== p.category) (copy ??= { ...p }).category = category;
+  if (keyword !== p.keyword) (copy ??= { ...p }).keyword = keyword;
+  if (language !== p.language) (copy ??= { ...p }).language = language;
+  if (origLanguage !== p.origLanguage) (copy ??= { ...p }).origLanguage = origLanguage;
+  if (length !== p.length) (copy ??= { ...p }).length = length;
+  if (icon !== p.icon) (copy ??= { ...p }).icon = icon;
+  if (url !== p.url) (copy ??= { ...p }).url = url;
+  if (country !== p.country) (copy ??= { ...p }).country = country;
+  if (episodeNum !== p.episodeNum) (copy ??= { ...p }).episodeNum = episodeNum;
+  if (videoShaped !== p.video) (copy ??= { ...p }).video = videoShaped;
+  if (audioShaped !== p.audio) (copy ??= { ...p }).audio = audioShaped;
+  if (previouslyShown !== p.previouslyShown) (copy ??= { ...p }).previouslyShown = previouslyShown;
+  if (premiere !== p.premiere) (copy ??= { ...p }).premiere = premiere;
+  if (lastChance !== p.lastChance) (copy ??= { ...p }).lastChance = lastChance;
+  if (isNew !== p.new) (copy ??= { ...p }).new = isNew;
+  if (subtitles !== p.subtitles) (copy ??= { ...p }).subtitles = subtitles;
+  if (ratingShaped !== p.rating) (copy ??= { ...p }).rating = ratingShaped;
+  if (starRating !== p.starRating) (copy ??= { ...p }).starRating = starRating;
+  if (review !== p.review) (copy ??= { ...p }).review = review;
+  if (image !== p.image) (copy ??= { ...p }).image = image;
+  if (extra !== p.extra) (copy ??= { ...p }).extra = extra;
 
-  if (extraAttributes !== p.extraAttributes) copy.extraAttributes = extraAttributes;
-  if (title !== p.title) copy.title = title;
-  if (subTitle !== p.subTitle) copy.subTitle = subTitle;
-  if (desc !== p.desc) copy.desc = desc;
-  if (credited !== p.credits) copy.credits = credited;
-  if (date !== p.date) copy.date = date;
-  if (category !== p.category) copy.category = category;
-  if (keyword !== p.keyword) copy.keyword = keyword;
-  if (language !== p.language) copy.language = language;
-  if (origLanguage !== p.origLanguage) copy.origLanguage = origLanguage;
-  if (length !== p.length) copy.length = length;
-  if (icon !== p.icon) copy.icon = icon;
-  if (url !== p.url) copy.url = url;
-  if (country !== p.country) copy.country = country;
-  if (episodeNum !== p.episodeNum) copy.episodeNum = episodeNum;
-  if (videoShaped !== p.video) copy.video = videoShaped;
-  if (audioShaped !== p.audio) copy.audio = audioShaped;
-  if (previouslyShown !== p.previouslyShown) copy.previouslyShown = previouslyShown;
-  if (premiere !== p.premiere) copy.premiere = premiere;
-  if (lastChance !== p.lastChance) copy.lastChance = lastChance;
-  if (isNew !== p.new) copy.new = isNew;
-  if (subtitles !== p.subtitles) copy.subtitles = subtitles;
-  if (ratingShaped !== p.rating) copy.rating = ratingShaped;
-  if (starRating !== p.starRating) copy.starRating = starRating;
-  if (review !== p.review) copy.review = review;
-  if (image !== p.image) copy.image = image;
-  if (extra !== p.extra) copy.extra = extra;
-
-  return copy as unknown as XmltvProgramme;
+  return (copy ?? p) as XmltvProgramme;
 }
