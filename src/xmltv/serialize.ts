@@ -464,7 +464,11 @@ function personElement(
 
   if (role === 'actor') {
     const actor = person as XmltvActor;
-    attributes = attr('role', actor.role) + attr('guest', actor.guest ? 'yes' : undefined);
+    // A `false` the source said, written back as it said it — as a video's
+    // `<colour>no</colour>` is — rather than left to read as not said at all.
+    attributes =
+      attr('role', actor.role) +
+      attr('guest', actor.guest == null ? undefined : actor.guest ? 'yes' : 'no');
   }
 
   attributes += attrsOf(person.extraAttributes);

@@ -1335,6 +1335,19 @@ describe('warnings', () => {
     expect(warnings[0]!.col).toBe(xml.indexOf('<present>maybe') + 1);
   });
 
+  it('writes an explicit guest="no" back, and nothing for a guest it was not told about', async () => {
+    const events = await parseAll(
+      '<tv><programme start="20260717200000 +0000" channel="c"><title>T</title>' +
+        '<credits><actor guest="no">Bit Player</actor><actor>Lead</actor></credits>' +
+        '</programme></tv>',
+    );
+    const programme = events.find((e) => e.type === 'programme')?.value as XmltvProgramme;
+    const xml = serializeProgramme(programme);
+
+    expect(xml).toContain('<actor guest="no">Bit Player</actor>');
+    expect(xml).toContain('<actor>Lead</actor>');
+  });
+
   it('anchors an invalid actor guest attribute at the attribute, not the <actor>', async () => {
     const xml =
       '<tv><programme start="20260717200000 +0000" channel="c"><title>T</title>' +
