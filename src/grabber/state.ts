@@ -260,7 +260,8 @@ export class ChannelsGroup implements StateGroup {
   }
 
   /**
-   * The list as it stands and when it was written, however old it is.
+   * The list as it stands, when it was written, and what the site said about
+   * it — however old it is.
    *
    * What {@link fresh} refuses to hand back once it is past its age — offered
    * to the site itself, which may know cheaply that nothing has changed and
@@ -272,7 +273,7 @@ export class ChannelsGroup implements StateGroup {
    * reason {@link fresh} distrusts the same: a site handed no list simply
    * fetches one.
    */
-  held(now: Date): { channels: GrabberChannel[]; at: Date } | undefined {
+  held(now: Date): { channels: GrabberChannel[]; at: Date; metadata?: unknown } | undefined {
     if (this.#list === undefined || this.#writtenAt === undefined) {
       return undefined;
     }
@@ -285,7 +286,11 @@ export class ChannelsGroup implements StateGroup {
     // from another machine, keeps a stale list alive for ever.
     return Number.isNaN(written) || now.getTime() - written < 0
       ? undefined
-      : { channels: this.#list, at: new Date(written) };
+      : {
+          channels: this.#list,
+          at: new Date(written),
+          ...(this.#metadata === undefined ? {} : { metadata: this.#metadata }),
+        };
   }
 
   /** What the site said about the list — see `ChannelsAnswer`. */

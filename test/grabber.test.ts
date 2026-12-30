@@ -843,6 +843,34 @@ describe('grab', () => {
         expect(seen[1]).toEqual({ channels: [{ xmltvId: 'one', siteId: 'site-one' }], at: NOW });
       });
 
+      it('hands back what it said beside the list, run after run', async () => {
+        const cache = new MemoryCache();
+        const seen: unknown[] = [];
+        const config = makeConfig({
+          cacheChannels: { maxAgeDays: 1 },
+          channels: ({ cached }: ChannelsContext) => {
+            seen.push(cached?.metadata);
+
+            // Nothing new since: the list and what describes it, handed back.
+            return cached === undefined
+              ? { channels: [channel('one')], metadata: { version: 7 } }
+              : { channels: [...cached.channels], metadata: cached.metadata };
+          },
+        });
+
+        for (const days of [0, 2, 4]) {
+          const state = SiteStateHandle.open(cache, config.site);
+
+          await resolveChannels(config, {
+            state,
+            now: new Date(NOW.getTime() + days * 86_400_000),
+          });
+          await state.save();
+        }
+
+        expect(seen).toEqual([undefined, { version: 7 }, { version: 7 }]);
+      });
+
       it('tells a site nothing when the stored list is stamped in the future', async () => {
         const cache = new MemoryCache();
         const seen: (ChannelsContext['cached'] | undefined)[] = [];
