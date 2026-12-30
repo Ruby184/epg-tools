@@ -3366,6 +3366,9 @@ describe('named time zones', () => {
       expect(() => XmltvDate.zoned('2026-07-17 20:00', 'Europe/Nowhere')).toThrow(
         /Unknown time zone "Europe\/Nowhere"/,
       );
+      // One left out is not this machine's.
+      expect(() => XmltvDate.zoned('2026-07-17 20:00', undefined as never)).toThrow(RangeError);
+      expect(() => XmltvDate.parse('20260717').inZone(undefined as never)).toThrow(RangeError);
     });
   });
 

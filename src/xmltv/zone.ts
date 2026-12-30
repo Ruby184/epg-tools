@@ -34,7 +34,8 @@ function formatterFor(timeZone: string): Intl.DateTimeFormat {
   if (formatter === undefined) {
     try {
       formatter = new Intl.DateTimeFormat('en-US', {
-        timeZone,
+        // As text: `undefined`, a zone left out, would be read as this machine's.
+        timeZone: String(timeZone),
         // `h23` rather than `hour12: false`, which leaves midnight as hour 24 in
         // some locales — and would put every midnight programme a day early.
         hourCycle: 'h23',
