@@ -142,9 +142,12 @@ the *wrong* guide shows a confident, plausible, incorrect schedule.
 |---|---|---|---|
 | ids are equal | `id` | `1` | certain, and applied |
 | names agree once normalized | `name` | `0.8` | a suggestion — **nothing is written** |
-| two candidates normalize the same | `none`, with `ambiguous` | `0` | reported, matched to neither |
+| two channels normalize the same | `none`, with `ambiguous` | `0` | reported, matched to neither |
 | a shift of something available | `none`, with `timeshiftOf` | `0` | an answer, but not a mapping |
 | nothing | `none` | `0` | nothing produces this channel |
+
+Entries that share their id as well are one channel, however many sites have it,
+and the first of them is the match.
 
 A name match is never applied on its own. Confirm one by writing the id into
 your channel list — which is what `epg channels` tells you to do, and what
@@ -161,6 +164,7 @@ to drop.
 ```ts
 'BBC One HD' → 'bbc one'
 'Français'   → 'francais'
+'РОССИЯ 24'  → 'россия 24'
 ```
 
 ### What it will not drop
@@ -169,7 +173,12 @@ A **timeshift** is recognized and deliberately not stripped:
 
 ```ts
 timeshiftOf('Sky One +1'); // { offset: 60, base: 'Sky One' }
+timeshiftOf('E4+1'); // { offset: 60, base: 'E4' }
+timeshiftOf('НТВ (+3)'); // { offset: 180, base: 'НТВ' }
+timeshiftOf('CANAL+ 1'); // undefined, as for `1+1` and `UK - 5 USA`
 ```
+
+`E4+1`, `E4 (+1)` and `E4 + 1h` are the same shift as `E4 +1`, and match it.
 
 `Sky One +1` is a different channel from `Sky One`. Folding the two together
 would assign a schedule that is confidently an hour out — so when the name

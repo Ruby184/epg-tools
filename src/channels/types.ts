@@ -118,7 +118,7 @@ export interface ChannelMatch<TSource, TCandidate> {
   /**
    * Everything else that matched equally well.
    *
-   * A match with rivals is reported rather than applied: two candidates that
+   * A match with rivals is reported rather than applied: two channels that
    * normalize the same are exactly the case where guessing writes the wrong id
    * into somebody's configuration and the channel silently shows the wrong
    * schedule — worse than showing none.
