@@ -160,6 +160,52 @@ const sites: SiteConfig<unknown>[] = [
       return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
     },
   },
+  {
+    // A note with a field that throws as it is read, beside one no thread can
+    // be handed.
+    site: 'unreadable-note.example',
+    channels: one,
+    async request() {
+      return {};
+    },
+    parseDay({ day, programme, log }) {
+      log('unreadable', {
+        format: () => 'a function',
+        get title() {
+          throw new Error('no reading this');
+        },
+      });
+
+      return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
+    },
+  },
+  {
+    // One of its own dates in a note, beside what a thread can be handed and
+    // JSON cannot keep, and more of what none can be handed remembered for the
+    // next run.
+    site: 'dated.example',
+    channels: one,
+    async request() {
+      return {};
+    },
+    parseDay({ at, programme, log, state }) {
+      log('prime time', {
+        start: at('20:00'),
+        cause: new TypeError('no end given'),
+        seen: new Map([['one', 1]]),
+        before: state.get('last'),
+      });
+      // Not what the types take, and what a site in JavaScript may pass.
+      log('times', [at('20:00')] as never);
+      log('next', at('20:00') as never);
+      log('asking', new URL('http://source.invalid/epg?page=2') as never);
+      log(at('20:00') as never);
+      state.set('last', at('20:00'));
+      state.set('next', new URL('http://source.invalid/epg?page=2'));
+
+      return [programme(at('20:00'), 'Evening')];
+    },
+  },
 ];
 
 export default defineConfig({ sites, output: 'guide.xml' });

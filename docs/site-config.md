@@ -921,7 +921,13 @@ A text reporter renders them with Node's own `inspect`, so a `Map`, a `Set`, a
 `Date` or a cycle shows as itself. The JSON one has to produce JSON, so it uses
 `JSON.stringify` and its limits apply there — a `Set` becomes `{}`, and anything
 it cannot serialize at all is replaced by `"[unserializable]"` rather than
-ending the run.
+ending the run. A site in a [thread of its
+own](./configuration.md#sites-in-threads-of-their-own) has its fields copied to
+the run's thread, as `structuredClone` copies them: an object of a class keeps
+its fields, but not its class or the `toJSON` that would have written it, and an
+error its message, but no name or fields of its own. One that cannot be copied
+goes as JSON has it, an `XmltvDate` as its text, or as `"[unserializable]"` where
+JSON has nothing for it, as for a function.
 
 Neither is `console.log`, and that is the point: there is no `console` call
 anywhere in this package, because a `tv_grab_*` writes its guide to stdout and

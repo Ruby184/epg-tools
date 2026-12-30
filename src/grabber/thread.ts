@@ -24,7 +24,7 @@
  *   string, which the main thread copies and a file write encodes again. A store that keeps
  *   something no thread can make is sent lines — each programme's record as
  *   JSON, because an `XmltvDate` cannot be copied to another thread — and handed
- *   programmes read back from them.
+ *   programmes read back from them. What a site remembers crosses as JSON, too.
  * - **events**, said on the main thread, where the reporter is — an error made
  *   plain on the way, since copying one keeps neither its name nor anything a
  *   library hung on it.
@@ -47,7 +47,7 @@ import { MessageChannel, Worker } from 'node:worker_threads';
 import PQueue from 'p-queue';
 import { CacheManager } from '../cache/manager.js';
 import { CODECS, fromLine, toLine, type CodecName } from '../cache/codec.js';
-import type { CacheStore, ChannelDayKey } from '../cache/types.js';
+import type { CacheStore, ChannelDayKey, StateEntry } from '../cache/types.js';
 import { resolveConfigSource, type ConfigSource, type EpgConfig } from '../config.js';
 import { errorMessage, MAX_CAUSE_DEPTH } from '../core/error.js';
 import {
@@ -246,14 +246,15 @@ function plainEvent(event: EpgEventInput): EpgEventInput {
  * Send something to the other side, whatever a site put in it.
  *
  * A site's `log` and `warn` take fields of its own, which may hold something no
- * thread can be handed — a function, an `XmltvDate` — and what it throws, or what a
+ * thread can be handed — a function, a socket, an `XmltvDate` — and in a site
+ * without types the message itself may be one. What a site throws, or what a
  * run is cancelled with, may hold one too, as itself or as an error's `cause`.
- * As the JSON reporter does with them: what survives JSON goes as JSON, and
- * what does not is named in place of its value (see `SaidFields`) — never a
- * throw into the site's own code, where a log line would fail the channel-day
- * it was about, nor into a listener, where it would end the process. Made so
- * only once the message has been refused, so what crosses as it is is copied
- * once.
+ * As the JSON reporter does with them: what survives JSON goes as JSON, and what
+ * does not is named in place of its value (see `SaidFields`), each field for
+ * itself — never a throw into the site's own code, where a log line would fail
+ * the channel-day it was about, nor into a listener, where it would end the
+ * process. Made so only once the message has been refused, so what crosses as it
+ * is is copied once.
  */
 function send(port: SitePort, message: ToHost | ToWorker, transfer: ArrayBuffer[] = []): void {
   try {
@@ -283,7 +284,8 @@ function handableOf(message: ToHost | ToWorker): ToHost | ToWorker | undefined {
         ...message,
         event: {
           ...event,
-          ...('data' in event ? { data: asJson(event.data) } : {}),
+          ...('message' in event ? { message: handable(event.message) } : {}),
+          ...('data' in event ? { data: handableFields(event.data) } : {}),
           ...('error' in event ? { error: handableError(event.error) } : {}),
         } as EpgEventInput,
       };
@@ -323,6 +325,41 @@ function handableError(error: unknown): unknown {
   }
 
   return asJson(error);
+}
+
+/**
+ * A note's fields, those a thread can be handed as they are and the others as
+ * JSON keeps them — so a date said beside an error, or beside a `Map`, does not
+ * cost it. Taken together where they cannot be told apart: a field that throws
+ * as it is read, or `data` that is no object of fields — a list, or what writes
+ * itself, as a date and a `URL` do.
+ */
+function handableFields(data: unknown): unknown {
+  try {
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      Array.isArray(data) ||
+      typeof (data as { toJSON?: unknown }).toJSON === 'function'
+    ) {
+      return asJson(data);
+    }
+
+    return Object.fromEntries(
+      Object.entries(data).map(([field, value]) => [field, handable(value)]),
+    );
+  } catch {
+    return asJson(data);
+  }
+}
+
+/** `value` as another thread is handed it — or as JSON keeps it, where it cannot be. */
+function handable(value: unknown): unknown {
+  try {
+    return structuredClone(value);
+  } catch {
+    return asJson(value);
+  }
 }
 
 /** `value` as JSON keeps it, or named where JSON cannot have it. */
@@ -934,7 +971,8 @@ export function hostSite(port: SitePort, run: Run, hosting: Hosting): Promise<()
 
 /**
  * One cache call the worker made, made here: a channel-day already encoded for
- * the store, or programmes as lines for one that keeps something else.
+ * the store, or programmes as lines for one that keeps something else — and what
+ * a site remembers as JSON, both ways.
  */
 async function answer(cache: CacheStore, op: CacheOp, args: unknown[]): Promise<unknown> {
   switch (op) {
@@ -962,6 +1000,18 @@ async function answer(cache: CacheStore, op: CacheOp, args: unknown[]): Promise<
       const found = await cache.read(args[0] as ChannelDayKey);
 
       return found?.map(toLine);
+    }
+    case 'getState':
+      return JSON.stringify(await cache.getState(...(args as Parameters<CacheStore['getState']>)));
+    case 'setState': {
+      const [site, key, json, meta] = args as [
+        string,
+        string,
+        string,
+        Parameters<CacheStore['setState']>[3],
+      ];
+
+      return cache.setState(site, key, JSON.parse(json), meta);
     }
     default:
       return (cache[op] as (...given: unknown[]) => Promise<unknown>).apply(cache, args);
@@ -1072,8 +1122,8 @@ export class RemoteCache implements CacheStore {
       try {
         send(this.#port, { kind: 'cache', id, op, args }, transfer);
       } catch (error) {
-        // Never sent — what no thread can be handed, as what a site keeps may
-        // hold — so never to be answered.
+        // Never sent, holding what no thread can be handed, so never to be
+        // answered.
         clock?.back(since, 0);
         this.#forget(id);
         throw error;
@@ -1128,12 +1178,21 @@ export class RemoteCache implements CacheStore {
     return this.#ask('prune', [options]);
   }
 
-  getState(...args: Parameters<CacheStore['getState']>): ReturnType<CacheStore['getState']> {
-    return this.#ask('getState', args);
+  /** As JSON, as {@link setState} sends it: a store may hand back what it was given as it was. */
+  async getState(site: string, key: string): Promise<StateEntry | undefined> {
+    const found = (await this.#ask('getState', [site, key])) as string | undefined;
+
+    return found === undefined ? undefined : (JSON.parse(found) as StateEntry);
   }
 
-  setState(...args: Parameters<CacheStore['setState']>): Promise<void> {
-    return this.#ask('setState', args);
+  /**
+   * As JSON, which this package's stores put a site's state through, so a
+   * thread keeps what a run without threads would: copied, an `XmltvDate` in it
+   * would fail the site, and a library's own date be kept as whatever fields it
+   * has.
+   */
+  async setState(...[site, key, data, meta]: Parameters<CacheStore['setState']>): Promise<void> {
+    return this.#ask('setState', [site, key, JSON.stringify(data), meta]);
   }
 
   /**

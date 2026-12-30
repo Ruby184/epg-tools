@@ -21,6 +21,7 @@ import {
 import { addRequests, openSession, requestsObject } from '../src/grabber/session.js';
 import { SiteClock } from '../src/grabber/clock.js';
 import { CountReader, CountWriter, sharedCounts } from '../src/grabber/shared-counts.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 
 // Both halves of a site in a thread, talking over a `MessageChannel` in this
 // one: everything a worker adds is only that it runs somewhere else. Starting
@@ -363,7 +364,93 @@ describe('a site in a thread', () => {
     expect(run.tally).toMatchObject({ fetched: 1, failed: 0 });
     expect(events.find((event) => event.type === 'site:note')).toMatchObject({
       message: 'circular',
+      data: { self: '[unserializable]' },
+    });
+  });
+
+  it('nor fails it for a note that cannot even be read', async () => {
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+    const { run, events } = hosting(cache);
+
+    await converse(run, started('unreadable-note.example'));
+
+    expect(run.tally).toMatchObject({ fetched: 1, failed: 0 });
+    expect(events.find((event) => event.type === 'site:note')).toMatchObject({
+      message: 'unreadable',
       data: '[unserializable]',
+    });
+  });
+
+  it('says a date a note held as its guide would, and costs the rest of it nothing', async () => {
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+    const { run, events } = hosting(cache);
+
+    await converse(run, started('dated.example'));
+
+    const note = events.find((event) => event.type === 'site:note') as
+      | { message: string; data: Record<string, unknown> }
+      | undefined;
+
+    // No thread can be handed an XmltvDate — copied, it would arrive as `{}` —
+    // so it goes as JSON has it. What JSON would make nothing of goes as it is.
+    expect(note).toMatchObject({
+      message: 'prime time',
+      data: { start: '202607172000 +0000', cause: { message: 'no end given' } },
+    });
+    expect(note?.data['cause']).toBeInstanceOf(TypeError);
+    expect(note?.data['seen']).toEqual(new Map([['one', 1]]));
+    // A list is still one, and what writes itself is no object of fields.
+    expect(events).toContainEqual(
+      expect.objectContaining({ message: 'times', data: ['202607172000 +0000'] }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ message: 'next', data: '202607172000 +0000' }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ message: 'asking', data: 'http://source.invalid/epg?page=2' }),
+    );
+    // And one said on its own costs the channel-day it was said in nothing.
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'site:note', message: '202607172000 +0000' }),
+    );
+    expect(run.tally).toMatchObject({ fetched: 1, failed: 0 });
+  });
+
+  it('keeps what a site remembers as a run without threads does, dates and urls and all', async () => {
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+    const { run, events } = hosting(cache);
+
+    await converse(run, started('dated.example'));
+
+    expect(events.filter((event) => event.type === 'site:failed')).toEqual([]);
+    expect((await cache.getState('dated.example', StateKey.SITE))?.data).toEqual([
+      ['last', '202607172000 +0000'],
+      ['next', 'http://source.invalid/epg?page=2'],
+    ]);
+  });
+
+  it('hands a site what it remembered from a store that keeps it as it was given', async () => {
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+
+    await converse(hosting(cache).run, started('dated.example'));
+
+    // A store of a caller's own, holding on to the very date a run without
+    // threads gave it — which no thread can be handed.
+    const kept = await cache.getState('dated.example', StateKey.SITE);
+
+    vi.spyOn(cache, 'getState').mockImplementation(async (_site, key) =>
+      key === StateKey.SITE
+        ? { ...kept!, data: [['last', XmltvDate.parse('202607162000 +0200')]] }
+        : undefined,
+    );
+
+    const { run, events } = hosting(cache);
+
+    await converse(run, started('dated.example'));
+
+    expect(events.filter((event) => event.type === 'site:failed')).toEqual([]);
+    expect(events.find((event) => event.type === 'site:note')).toMatchObject({
+      data: { before: '202607162000 +0200' },
     });
   });
 
@@ -513,12 +600,13 @@ describe('a site in a thread', () => {
       // Asked while it closes, as what waits on the first may as it finishes.
       const second = cache.getState('a.tv', 'two');
 
-      port1.postMessage({ kind: 'answer', id: asked[0], value: 'one' });
+      // What a site remembers crosses as JSON.
+      port1.postMessage({ kind: 'answer', id: asked[0], value: '"one"' });
       await expect(first).resolves.toBe('one');
       await vi.waitFor(() => expect(asked).toHaveLength(2));
       expect(closed).toBe(false);
 
-      port1.postMessage({ kind: 'answer', id: asked[1], value: 'two' });
+      port1.postMessage({ kind: 'answer', id: asked[1], value: '"two"' });
       await expect(second).resolves.toBe('two');
       await closing;
 
@@ -540,10 +628,9 @@ describe('a site in a thread', () => {
     const cache = new RemoteCache(port2, undefined);
 
     try {
-      // What a site keeps, holding what no thread can be handed.
       await expect(
-        cache.setState('a.tv', 'state', { data: [['retry', () => {}]] } as never),
-      ).rejects.toThrow();
+        cache.delete({ site: 'a.tv', channelId: 'one', day: DAY, retry() {} } as never),
+      ).rejects.toThrow('could not be cloned');
       // Nothing left asking, so closing is done at once.
       await cache.close();
     } finally {
