@@ -607,7 +607,7 @@ metadata — no payloads, no parsing, no serializing — at most once per
 batches rather than as one enormous question.
 
 What that saves depends on the driver by more than one would guess: over 3,500
-channel-days a `304` costs 230ms on the default file cache against 32ms on
+channel-days a `304` costs 250ms on the default file cache against 36ms on
 `sqlite`, where the sweep is a single query. See [serving the
 guide](./configuration.md#serving-the-guide). Those lookups are keyed by the channel list in hand,
 which is re-resolved when the fingerprint moves and at least every

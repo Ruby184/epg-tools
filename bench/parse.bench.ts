@@ -12,7 +12,7 @@ const guide = makeGuide(20, 3, 24); // 20 channels × 3 days × 24 = 1440 progra
 const xml = await guideToXml(guide);
 const sizeKiB = Math.round(Buffer.byteLength(xml) / 1024);
 
-const STREAM = 'epg-tools parseXmltvStream (whole string)';
+const STRING = 'epg-tools parseXmltvString (sync, whole document)';
 const COMPARATORS = [
   '@iptv/xmltv parseXmltv',
   'fast-xml-parser (generic XML) parse',
@@ -24,7 +24,7 @@ test(
   { timeout: TIMEOUT },
   async ({ annotate, bench }) => {
     const results = await bench.compare(
-      ...tracked(bench, STREAM, async () => {
+      ...tracked(bench, 'epg-tools parseXmltvStream (whole string)', async () => {
         // eslint-disable-next-line no-empty
         for await (const _event of parseXmltvStream([xml])) {
           // consume
@@ -35,7 +35,7 @@ test(
           // consume
         }
       }),
-      ...tracked(bench, 'epg-tools parseXmltvString (sync, whole document)', () => {
+      ...tracked(bench, STRING, () => {
         parseXmltvString(xml);
       }),
       ...tracked(bench, 'epg-tools XmltvParseStream (Node Transform, 64 KiB chunks)', async () => {
@@ -63,7 +63,7 @@ test(
       }),
     );
 
-    await speedup(annotate, results, STREAM, COMPARATORS);
+    await speedup(annotate, results, STRING, COMPARATORS);
   },
 );
 

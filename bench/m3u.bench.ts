@@ -114,7 +114,7 @@ test(
       }),
     );
 
-    await speedup(annotate, results, 'epg-tools parseM3uStream (whole string)', [
+    await speedup(annotate, results, 'epg-tools parseM3uString (sync, whole document)', [
       '@iptv/playlist parseM3U',
       'iptv-playlist-parser parse',
       'm3u-parser-generator parse',
@@ -139,12 +139,10 @@ test(`write M3U (${entries.length} entries)`, { timeout: TIMEOUT }, async ({ ann
         serializeM3uEntry(entry, { eol: '\r\n' });
       }
     }),
-    // Close, and doing less on the way: it writes ~6.6% fewer bytes on the real
+    // Doing less on the way, too: it writes ~6.6% fewer bytes on the real
     // playlist because it drops every directive it was not configured to keep,
-    // and it validates nothing. So read the margin here as "about the same work
-    // rate", not as a win — what this side spends the difference on is a
-    // byte-identical round trip and a `TypeError` instead of a playlist that does
-    // not read back.
+    // and it validates nothing, where this side gives a byte-identical round trip
+    // and a `TypeError` instead of a playlist that does not read back.
     bench('m3u-parser-generator M3uGenerator', () => {
       M3uGenerator.generate(theirs);
     }),

@@ -168,8 +168,8 @@ for await (const event of parseXmltvFile('guide.xml', { signal: controller.signa
 ```
 
 Parsing stops **between chunks** and writing **between elements** — a check per
-event would sit in the middle of the hot loop, and a 512 KiB read is a
-millisecond of it. What cancelling promises is that the rest of the file is
+event would sit in the middle of the hot loop, and a 512 KiB read is some ten
+milliseconds of it. What cancelling promises is that the rest of the file is
 never read: `parseXmltvFile` hands the signal to `fs`, so the descriptor closes
 with it rather than waiting to be collected. `writeXmltvToFile` goes further: a
 write that does not finish — cancelled, or failed part way — takes the file

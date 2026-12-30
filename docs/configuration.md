@@ -681,20 +681,20 @@ together. The second is `revalidateMs`, an option to `serveGuide` and
 `createGuideHandler` rather than a config field or a flag.
 
 **How much that actually saves is a driver question**, and by more than you
-would guess. Measured over 3,500 channel-days (500 channels × 7 days), medians
-of five rounds:
+would guess. Measured over 3,500 channel-days (500 channels × 7 days, 84,000
+programmes), medians of five rounds:
 
 | | a `304` poll | the whole guide, for scale |
 |---|---|---|
-| `ndjson` (the default) | 230 ms | 840 ms |
-| `sqlite` | **32 ms** | 840 ms |
+| `ndjson` (the default) | 250 ms | 1,320 ms |
+| `sqlite` | **36 ms** | 880 ms |
 
 On a file cache the sweep is one `open` and one read per channel-day, so it
-costs a *quarter* of generating the guide rather than nothing like it — the
+costs a *fifth* of generating the guide rather than nothing like it — the
 per-file syscall dominates, and the entries are small. On `sqlite` the same
 sweep is one query. **If you are serving a guide of any size, that is the
 driver to use**; the win over the network is the same either way, but the work
-on your machine is twelve times smaller.
+on your machine is seven times smaller.
 
 The keys are asked for in bounded batches (64 at a time, 8 in flight) rather
 than as one enormous question. That is the caller's decision to make and not the

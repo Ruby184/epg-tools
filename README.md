@@ -9,7 +9,7 @@ Memory-efficient EPG toolkit for building [XMLTV](https://github.com/XMLTV/xmltv
 
 - **Grabber** — define multiple site configs, fetched in parallel with [p-queue](https://github.com/sindresorhus/p-queue) and [ky](https://github.com/sindresorhus/ky)
 - **Day cache** — every `site + channel + day` is cached; building a 14-day guide only fetches the days that are missing or stale. Files of ndjson or XMLTV, one SQLite file, memory, or a driver of your own
-- **Streaming XMLTV** — a dependency-free, XMLTV-specialized streaming parser (tokenizer technique inspired by [txml](https://github.com/TobiasNickel/tXml), fused directly with the typed model) plus a streaming serializer, so merging many sources never loads a whole guide into memory — and parsing is faster than any whole-document XMLTV parser we measured (2.3× `@iptv/xmltv`, 11× `fast-xml-parser`, 13× `epg-parser`; see [Benchmarks](#benchmarks))
+- **Streaming XMLTV** — a dependency-free, XMLTV-specialized streaming parser (tokenizer technique inspired by [txml](https://github.com/TobiasNickel/tXml), fused directly with the typed model) plus a streaming serializer, so merging many sources never loads a whole guide into memory — and parsing is faster than with any other library we measured (2.2× `@iptv/xmltv`, 10× `fast-xml-parser`, 12× `epg-parser`; see [Benchmarks](#benchmarks))
 - **Complete DTD coverage** — every element and attribute of the official [xmltv.dtd](https://github.com/XMLTV/xmltv/blob/master/xmltv.dtd) round-trips (`video`, `audio`, PDC/VPS starts, showview/videoplus, clumpidx, `url system=`, credit persons with inline `image`/`url`, …); output is validated against the official DTD in the test suite
 - **Provider extensions preserved** — non-DTD attributes and elements round-trip instead of being dropped, so consumers like [tvheadend's XPath-based grabber](https://github.com/tvheadend/tvheadend/blob/master/docs/class/epggrabber_modules.md#xmltv-xpath-examples-and-notes) can extract them: `uniqueID` on `<programme>`, `eit` codes on `<category>`, `<crid><series>…</series></crid>`, `<live/>`, `<lcn>`
 - **Output profiles** — one grab, shaped differently for each consumer that reads it: which `<episode-num>` systems go out and in what order, what a `<category>` is called, how many `<icon>`s a programme needs, which optional elements are left out. [`tvheadend` and `jellyfin` ship](./docs/configuration.md#output-profiles), read out of their source rather than guessed — which is how the surprises got found: a `dd_progid`'s trailing digits are not an episode number, and tvheadend reads them as one, so ordering `xmltv_ns` first is what fixes it. Applied as the guide is written, so switching profile refetches nothing
@@ -231,30 +231,30 @@ Run them yourself with `npm run bench` (speed, vitest bench) and `npm run bench:
 
 | library | peak heap | RSS |
 |---|--:|--:|
-| `epg-tools` `parseXmltvFile` (streaming) | **1.0 MiB** | 76 MiB |
+| `epg-tools` `parseXmltvFile` (streaming) | **0.8 MiB** | 77 MiB |
 | `@iptv/xmltv` `parseXmltv` (whole document) | 83.8 MiB | 333 MiB |
 
-The streaming parser's footprint stays flat regardless of guide size (only one `<programme>` element is held at a time — ~1 MiB whether the guide is 16 MiB or 16 GiB), while whole-document parsers grow linearly with the guide — here **81× smaller**, and a 14-day multi-source merge on a Raspberry Pi is exactly where that difference matters.
+The streaming parser's footprint stays flat regardless of guide size (only one `<programme>` element is held at a time — ~1 MiB whether the guide is 16 MiB or 16 GiB), while whole-document parsers grow linearly with the guide — here about **100× smaller**, and a 14-day multi-source merge on a Raspberry Pi is exactly where that difference matters.
 
-**Speed** on a 2,315 KiB / 1,440-programme document — every DTD element populated on every programme (credits, video/audio, ratings, subtitles, extensions, …), comparable in density to the example in `epg-parser`'s own README (ops/sec, higher is better):
+**Speed** on Node 24, on a 2,328 KiB / 1,440-programme document — every DTD element populated on every programme (credits, video/audio, ratings, subtitles, extensions, …), comparable in density to the example in `epg-parser`'s own README (ops/sec, medians of four runs, higher is better):
 
 | parse | ops/sec | vs `parseXmltvString` |
 |---|--:|--:|
-| `epg-tools` `parseXmltvStream` (whole string) | **18.5** | — |
-| `epg-tools` `parseXmltvString` (sync, whole document) | 18.2 | 1.01× slower |
-| `epg-tools` `parseXmltvStream` (64 KiB chunks) | 17.4 | 1.06× slower |
-| `epg-tools` `XmltvParseStream` (Node Transform, 64 KiB chunks) | 15.5 | 1.20× slower |
-| `@iptv/xmltv` `parseXmltv` | 7.9 | 2.34× slower |
-| `fast-xml-parser` (generic XML, not XMLTV-specific) | 1.64 | 11.3× slower |
-| `epg-parser` | 1.43 | 12.9× slower |
+| `epg-tools` `parseXmltvString` (sync, whole document) | **17.8** | — |
+| `epg-tools` `parseXmltvStream` (whole string) | 17.7 | 1.01× slower |
+| `epg-tools` `parseXmltvStream` (64 KiB chunks) | 17.1 | 1.04× slower |
+| `epg-tools` `XmltvParseStream` (Node Transform, 64 KiB chunks) | 15.9 | 1.12× slower |
+| `@iptv/xmltv` `parseXmltv` | 8.1 | 2.20× slower |
+| `fast-xml-parser` (generic XML, not XMLTV-specific) | 1.73 | 10.3× slower |
+| `epg-parser` | 1.42 | 12.5× slower |
 
 | write | ops/sec |
 |---|--:|
-| `epg-tools` `writeXmltvStream` | **27.7** |
-| `epg-tools` `XmltvSerializeStream` (Node Transform) | 20.9 |
-| `@iptv/xmltv` `writeXmltv` | 12.0 |
+| `epg-tools` `writeXmltvStream` | **36.0** |
+| `epg-tools` `XmltvSerializeStream` (Node Transform) | 26.0 |
+| `@iptv/xmltv` `writeXmltv` | 14.8 |
 
-The document is the compact (default) serialization. `parseXmltvString` vs `@iptv/xmltv`'s `parseXmltv` is the direct apples-to-apples comparison — both are synchronous, call-it-and-get-a-result APIs. `fast-xml-parser` and `epg-parser` are the two other libraries people commonly reach for to parse XMLTV (the former a generic XML parser, the latter built on it plus `xml-js`/`lodash`); both build a full generic DOM before any XMLTV-specific interpretation, which shows. The XMLTV-specialized scanner behind all of our numbers parses straight into the typed model in one pass (no intermediate DOM, lazy entity decoding, charcode date parsing) — even the *streaming* variant, which holds only one programme in memory at a time, beats every whole-document parser tested here. The `XmltvParseStream` / `XmltvSerializeStream` Node `Transform`s add a little per-event pipe overhead over the async-generator/`parseXmltvString` forms, in exchange for slotting into `stream.pipeline()`.
+The document is the compact (default) serialization. `parseXmltvString` vs `@iptv/xmltv`'s `parseXmltv` is the direct apples-to-apples comparison — both are synchronous, call-it-and-get-a-result APIs. `fast-xml-parser` and `epg-parser` are the two other libraries people commonly reach for to parse XMLTV (the former a generic XML parser, the latter built on it plus `xml-js`/`lodash`); both build a full generic DOM before any XMLTV-specific interpretation, which shows. The XMLTV-specialized scanner behind all of our numbers parses straight into the typed model in one pass (no intermediate DOM, lazy entity decoding, charcode date parsing) — even the *streaming* variant, which holds only one programme in memory at a time, beats every other library tested here. The `XmltvParseStream` / `XmltvSerializeStream` Node `Transform`s add a little per-event pipe overhead over the async-generator/`parseXmltvString` forms, in exchange for slotting into `stream.pipeline()`.
 
 ## License
 
