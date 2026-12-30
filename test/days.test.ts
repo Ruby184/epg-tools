@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   dayIn,
   daysCovering,
@@ -27,6 +27,17 @@ describe('which day it is', () => {
     // The suite runs in UTC; see `vitest.config.ts`.
     expect(localTimeZone()).toBe('UTC');
     expect(dayIn(halfPastMidnight)).toBe('2026-07-16');
+  });
+
+  it.each(['', 'Mars/Olympus'])('is UTC where TZ is %j, which names no zone', (zone) => {
+    vi.stubEnv('TZ', zone);
+
+    try {
+      expect(localTimeZone()).toBe('UTC');
+      expect(dayIn(halfPastMidnight)).toBe('2026-07-16');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

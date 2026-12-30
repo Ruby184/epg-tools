@@ -60,7 +60,10 @@ export function* dayRange(start: Date | string, days: number): Generator<string>
  * which is also why a run resolves its zone once rather than asking per day.
  */
 export function localTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+
+  // What it calls an empty `TZ`, and then refuses as a zone: the clock is UTC's.
+  return zone === 'Etc/Unknown' ? 'UTC' : zone;
 }
 
 /**
