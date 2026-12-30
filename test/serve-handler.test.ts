@@ -8,7 +8,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import { connect, constants, createSecureServer } from 'node:http2';
 import { createServer as createHttpsServer, get as httpsGet } from 'node:https';
 import type { AddressInfo } from 'node:net';
@@ -425,7 +425,13 @@ describe('createGuideHandler', () => {
       cache: slow,
       concurrency: 1,
     });
-    const url = await mount(handler, ({ node }) => createServer(node()));
+    const responses: ServerResponse[] = [];
+    const url = await mount(handler, ({ node }) =>
+      createServer((request, response) => {
+        responses.push(response);
+        void node()(request, response);
+      }),
+    );
 
     try {
       const guide = `${url}${handler.guidePath}`;
@@ -434,7 +440,9 @@ describe('createGuideHandler', () => {
 
       // Both are answered — the headers cost nothing — and both bodies are
       // then waiting: the first on the cache, the second on the slot.
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await vi.waitFor(() => {
+        expect(responses.map((response) => response.headersSent)).toEqual([true, true]);
+      });
 
       await handler.close();
 

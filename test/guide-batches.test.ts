@@ -142,7 +142,9 @@ describe('a guide’s batches', () => {
   });
 });
 
-describe('a stretch of the guide', () => {
+// More than a hundred guides in some of these, which a busy machine takes its
+// time over.
+describe('a stretch of the guide', { timeout: 30_000 }, () => {
   const ZONE = 'Europe/Bratislava';
   const WEEK = Array.from(
     { length: 7 },

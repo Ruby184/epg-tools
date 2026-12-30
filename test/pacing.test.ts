@@ -366,9 +366,11 @@ describe('sitePacing', () => {
       // Local work waiting for a slot, which the cancel drops.
       session.clock.queued();
       run.abort();
+      const { queued } = session.clock.spent();
+
       await new Promise((resolve) => setTimeout(resolve, 30));
 
-      expect(session.clock.spent().queued).toBeLessThan(5);
+      expect(session.clock.spent().queued).toBe(queued);
     } finally {
       session.pacing.dispose();
     }
@@ -426,7 +428,7 @@ describe('sitePacing', () => {
 
   it('tells the clock how long its own rate limit held a request back', async () => {
     const session = openSession(
-      site({ rateLimit: { requests: 1, perMs: 60 } }),
+      site({ rateLimit: { requests: 1, perMs: 250 } }),
       new CacheManager({ driver: new MemoryCacheDriver() }),
     );
 

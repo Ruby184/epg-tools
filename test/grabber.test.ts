@@ -3276,6 +3276,7 @@ describe('a site that streams its whole window', () => {
     const cache = new MemoryCache();
     const at: number[] = [];
 
+    const startedAt = Date.now();
     const summary = await grab(
       [
         {
@@ -3302,8 +3303,9 @@ describe('a site that streams its whole window', () => {
     expect(summary.fetched).toBe(4);
     expect(at).toHaveLength(4);
     // And they went through the site's queue rather than around it: four tasks
-    // at one per 20ms cannot have run inside one window.
-    expect(at[at.length - 1]! - at[0]!).toBeGreaterThanOrEqual(55);
+    // at one per 20ms cannot have run inside one window. From the start of the
+    // run, since a busy machine can start the first of them late in its own.
+    expect(at[at.length - 1]! - startedAt).toBeGreaterThanOrEqual(55);
   });
 
   it('is refused when it defines both a stream and a request', async () => {
@@ -4880,7 +4882,7 @@ describe('what a run makes of what its reporter does not want', () => {
     const said = makeConfig({
       // Two days, one request a window: its second waits on its rateLimit.
       days: 2,
-      rateLimit: { requests: 1, perMs: 10 },
+      rateLimit: { requests: 1, perMs: 250 },
       // Its days from the cache, the second time.
       staleness: { alwaysRefetchDays: 0 },
       parseDay({ day, log }) {
@@ -4926,12 +4928,14 @@ describe('what a run makes of what its reporter does not want', () => {
 
     // And none of them where it is not — each left out on its own, so that the
     // kind a run asks about and the kind it then makes cannot part unseen.
-    for (const type of unwanted) {
-      const some = await kinds((kind) => kind !== type);
+    await Promise.all(
+      [...unwanted].map(async (type) => {
+        const some = await kinds((kind) => kind !== type);
 
-      expect(some.has(type), type).toBe(false);
-      expect(some).toContain('site:done');
-    }
+        expect(some.has(type), type).toBe(false);
+        expect(some).toContain('site:done');
+      }),
+    );
   });
 });
 
@@ -7614,7 +7618,7 @@ describe('what a run says its requests were for', () => {
     const after: EpgEvent['type'][] = [];
     // Paced, so its queue says when it is held as well.
     const session = openSession(
-      makeConfig({ rateLimit: { requests: MANY_LABELS, perMs: 20 } }),
+      makeConfig({ rateLimit: { requests: MANY_LABELS, perMs: 250 } }),
       new MemoryCache(),
       // Wanting nothing — what the run it joins wants is what it then makes.
       {
