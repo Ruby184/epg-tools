@@ -48,9 +48,6 @@ export interface RunOptions {
    * For a caller that has one already — a test, a long-lived process running
    * several builds, anything that would rather open a database once than once
    * per run. It is the caller's: nothing here closes what it did not open.
-   *
-   * A {@link build} sets this for itself, which is what makes its grab and its
-   * merge share one store instead of asking the config twice.
    */
   cache?: CacheStore;
   /**
@@ -163,8 +160,7 @@ async function driverFor(
  * A driver may hold something open — a database handle, a connection — and a
  * cache made for one run is that run's to close. One handed in through
  * {@link RunOptions.cache} is not: the caller opened it and may well use it
- * again, which is exactly how a `build` gives its grab and its merge the same
- * store.
+ * again.
  */
 async function cacheFor(
   config: EpgConfig,
@@ -636,6 +632,24 @@ export async function* guideStream(
  * cached.
  */
 export async function build(source: ConfigSource, given: RunOptions = {}): Promise<GrabSummary> {
+  return buildWith(source, given, (guide, config) =>
+    writeGuide({
+      ...guide,
+      output: config.output,
+      ...(config.compress !== undefined ? { compress: config.compress } : {}),
+    }),
+  );
+}
+
+/**
+ * {@link build}, its guide written by `write` rather than where the config says —
+ * which is all a `tv_grab_*` program does differently.
+ */
+export async function buildWith(
+  source: ConfigSource,
+  given: RunOptions,
+  write: (guide: BuildGuideOptions, config: EpgConfig) => Promise<void>,
+): Promise<GrabSummary> {
   // Resolved once and passed on: a factory may read the environment or fetch,
   // and the grab and the merge that follows it must agree on one answer.
   const config = await resolveConfigSource(source);
@@ -684,7 +698,7 @@ export async function build(source: ConfigSource, given: RunOptions = {}): Promi
       kept.rethrow();
 
       if (options.signal?.aborted !== true) {
-        await runMerge(resolved, { ...options, now, cache });
+        await write(guideOptions(resolved, options, now, cache), config);
       }
 
       // Once the guide is written, which reads none of those days: one that

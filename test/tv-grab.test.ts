@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import { MemoryCacheDriver } from '../src/cache/main.js';
 import { XmltvDate } from '../src/xmltv/date.js';
 import { defineConfig, type EpgConfig } from '../src/config.js';
 import { envReader, type ConfigContext } from '../src/core/answers.js';
@@ -2080,6 +2081,152 @@ describe('grabbing', () => {
     expect(stdout).toContain('<!DOCTYPE tv SYSTEM "xmltv.dtd">');
     expect(stdout.trimEnd().endsWith('</tv>')).toBe(true);
     expect(stdout.indexOf('<channel')).toBeLessThan(stdout.indexOf('<programme'));
+  });
+
+  it('writes what it just grabbed, out of a cache kept in memory', async () => {
+    const dir = await tempDir();
+    const configFile = await configured(dir);
+
+    const { code, stdout } = await run(config(dir, { cache: { driver: 'memory' } }), [
+      '--config-file',
+      configFile,
+      '--quiet',
+    ]);
+
+    expect(code).toBe(0);
+    expect(stdout).toContain('p-2026-07-17');
+  });
+
+  it('settles the channel lists once for the grab and the guide', async () => {
+    const dir = await tempDir();
+    const configFile = join(dir, 'grabber.conf');
+    let asked = 0;
+
+    await saveGrabberConfig(configFile, { channel: ['one.example.tv', 'gone.example.tv'] });
+
+    const { code, stderr } = await run(
+      config(dir, {
+        sites: [
+          {
+            ...site('one.example.tv'),
+            channels: () => {
+              asked++;
+
+              return [{ xmltvId: 'one.example.tv', siteId: '1' }];
+            },
+          },
+        ],
+      }),
+      // Which asks for them as well, to compare them.
+      ['--config-file', configFile, '--channel-updates', 'ignore'],
+    );
+
+    expect(code).toBe(0);
+    expect(asked).toBe(1);
+    expect(stderr.match(/1 of 2 selected channels are produced by no site/g)).toHaveLength(1);
+  });
+
+  it('prunes old days once the guide is written, whether or not they can be removed', async () => {
+    const dir = await tempDir();
+    const configFile = await configured(dir);
+    const stdout = new Sink();
+    // How much of the guide was out as the cache was asked to prune.
+    const written: boolean[] = [];
+
+    const refusing = config(dir, {
+      cache: {
+        driver: () => {
+          const driver = new MemoryCacheDriver();
+
+          driver.prune = async ({ before }) => {
+            expect(before).toBe('2026-07-17');
+            written.push(stdout.text.endsWith('</tv>'));
+
+            throw new Error('EACCES: permission denied, unlink');
+          };
+
+          return driver;
+        },
+      },
+    });
+
+    await expect(
+      runXmltvGrabber(refusing, {
+        ...META,
+        argv: ['--config-file', configFile, '--quiet'],
+        stdout,
+        stderr: new Sink(),
+      }),
+    ).rejects.toThrow('EACCES: permission denied, unlink');
+    expect(written).toEqual([true]);
+    expect(stdout.text).toContain('p-2026-07-17');
+  });
+
+  it('writes plain XML, however the config compresses its own guide', async () => {
+    const dir = await tempDir();
+    const configFile = await configured(dir);
+
+    const { stdout } = await run(config(dir, { compress: 'gzip' }), [
+      '--config-file',
+      configFile,
+      '--quiet',
+    ]);
+
+    expect(stdout.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+  });
+
+  describe('from its cache alone, with `grab: false`', () => {
+    /** A run of a program that leaves the grabbing to another. */
+    async function serve(source: ConfigSource, configFile: string, signal?: AbortSignal) {
+      const stdout = new Sink();
+      const code = await runXmltvGrabber(source, {
+        ...META,
+        argv: ['--config-file', configFile, '--quiet'],
+        stdout,
+        stderr: new Sink(),
+        grab: false,
+        ...(signal ? { signal } : {}),
+      });
+
+      return { code, stdout: stdout.text };
+    }
+
+    it('writes the guide a grab left, and asks for no day', async () => {
+      const dir = await tempDir();
+      const configFile = await configured(dir);
+      const fetchedDays: string[] = [];
+      const epg = config(dir, { sites: [site('one.example.tv', fetchedDays)] });
+
+      const { stdout } = await run(epg, ['--config-file', configFile, '--quiet']);
+
+      expect(await serve(epg, configFile)).toEqual({ code: 0, stdout });
+      expect(fetchedDays).toEqual(['2026-07-17']);
+    });
+
+    it('writes nothing where it was cancelled before the guide began', async () => {
+      const dir = await tempDir();
+      const configFile = join(dir, 'grabber.conf');
+      const controller = new AbortController();
+      // More than a stream takes in one go, before any programme is come to.
+      const channels = Array.from({ length: 2000 }, (_, index) => ({
+        xmltvId: `c${String(index)}.example.tv`,
+        siteId: '1',
+        name: `Channel ${String(index)}`,
+      }));
+
+      await saveGrabberConfig(configFile, { channel: channels.map(({ xmltvId }) => xmltvId) });
+
+      const stopping: ConfigSource = () => {
+        controller.abort(new Error('SIGTERM received'));
+
+        return config(dir, { sites: [{ ...site('one.example.tv'), channels }] });
+      };
+
+      expect(await serve(stopping, configFile, controller.signal)).toEqual({
+        code: 130,
+        stdout: '',
+      });
+    });
   });
 
   it('produces identical output through --output and through stdout', async () => {

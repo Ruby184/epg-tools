@@ -1169,10 +1169,11 @@ before asking the cache for anything. Which is why a driver needs no `initialize
 of its own to go with `close`: nothing is ever handed a driver that is not ready,
 because it was built by something that could wait.
 
-A `build` asks the config for one cache and hands it to both halves, so a driver
-that opens a database opens it once and `driver: 'memory'` is enough to build a
-whole guide without touching disk. Two commands cannot share that, though: `epg
-grab` and then `epg merge` are two processes, and the second finds nothing.
+A `build`, which a `tv_grab_*` program runs too, asks the config for one cache
+and hands it to both halves, so a driver that opens a database opens it once and
+`driver: 'memory'` is enough to build a whole guide without touching disk. Two
+commands cannot share that, though: `epg grab` and then `epg merge` are two
+processes, and the second finds nothing.
 
 `new FsNdjsonCacheDriver({ dir, signal? })` — the format is the driver, and the
 signal belongs to it rather than to each call, since a driver belongs to one

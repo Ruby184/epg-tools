@@ -15,10 +15,11 @@
  * by construction, as it is from a file or a row; and a programme survives
  * exactly what it would survive in one.
  *
- * Note what per-process means for `build`: its grab and its merge each ask the
- * config for a cache, so a driver made fresh by each of them remembers nothing
- * in between and the guide comes out empty. Return the *same* instance from the
- * factory and the two halves share it:
+ * A `build` asks its config for one cache, which its grab and its merge share,
+ * so the name `'memory'` is enough there. A `runGrab` and a `runMerge` after it
+ * each ask for their own, and a driver made fresh for the second remembers
+ * nothing the first put in: the guide comes out empty. Return the *same*
+ * instance from the factory and the two share it:
  *
  * ```ts
  * const cache = new MemoryCacheDriver();
