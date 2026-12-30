@@ -20,6 +20,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { addDays, wallTimeIn } from '../core/days.js';
 import type { Says } from '../core/events.js';
 import type { XmltvChannel } from '../xmltv/types.js';
 import {
@@ -295,10 +296,12 @@ export function defineTvGrabCommandSite<TData = XmltvChannel>(
    *
    * Worked back out rather than read from a clock again, so every window a run
    * makes counts from the same today — a grab that crosses midnight would
-   * otherwise have one stretch counted from each side of it.
+   * otherwise have one stretch counted from each side of it. Its midnight on the
+   * process's clock, whose calendar `commandWindow` reads it on: UTC's midnight
+   * is still the evening before, anywhere west of it.
    */
   const todayOf = (window: CommandWindow): Date =>
-    new Date(Date.parse(`${window.startDay}T00:00:00Z`) - window.offset * 86_400_000);
+    new Date(wallTimeIn(addDays(window.startDay, -window.offset)));
 
   /** Said once a run, where the grabber said anything: which grabber this is. */
   const introduce = (known: Remembered, log: Says['log']): void => {
