@@ -416,7 +416,9 @@ describe('derivedChannelList', () => {
   it('names a shift the way a playlist does', () => {
     expect(
       derivedChannelList([{ xmltvId: 'skyone.plus1.uk', from: 'skyone.uk', offset: 60 }], named),
-    ).toEqual([{ xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' }]);
+    ).toEqual([
+      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1', rootId: 'skyone.uk', offset: 60 },
+    ]);
   });
 
   it('names a chain from its root, not from what it happens to shift', () => {
@@ -429,8 +431,8 @@ describe('derivedChannelList', () => {
     );
 
     expect(list).toEqual([
-      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' },
-      { xmltvId: 'skyone.plus2.uk', name: 'Sky One +2' },
+      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1', rootId: 'skyone.uk', offset: 60 },
+      { xmltvId: 'skyone.plus2.uk', name: 'Sky One +2', rootId: 'skyone.uk', offset: 120 },
     ]);
   });
 
@@ -442,9 +444,12 @@ describe('derivedChannelList', () => {
 
   // The whole reason the report has to know about these: the report is what
   // sends you to declare one, so it must stop asking once you have.
-  it('is what turns a timeshift hint into a match', () => {
-    const available = [{ xmltvId: 'skyone.uk', siteId: '2', name: 'Sky One' }];
-    const wanted = [{ id: '', name: 'Sky One +1' }];
+  it.each(['Sky One', 'Sky 1'])('is what turns a timeshift hint into a match, for %s', (name) => {
+    const available = [
+      { xmltvId: 'skyone.uk', siteId: '2', name: 'Sky One' },
+      { xmltvId: 'skyone.uk', siteId: '1', name: 'Sky 1' },
+    ];
+    const wanted = [{ id: '', name: `${name} +1` }];
 
     expect(reportChannels(wanted, available).rows[0]?.timeshiftOf).toEqual({
       xmltvId: 'skyone.uk',
@@ -454,14 +459,72 @@ describe('derivedChannelList', () => {
     const derived = derivedChannelList(
       [{ xmltvId: 'skyone.plus1.uk', from: 'skyone.uk', offset: 60 }],
       new Map([['skyone.uk', 'Sky One']]),
-    ).map((channel) => ({ ...channel, siteId: '' }));
-    const after = reportChannels(wanted, [...available, ...derived]);
+    );
 
-    expect(after.rows[0]).toMatchObject({
-      kind: 'name',
-      matched: { xmltvId: 'skyone.plus1.uk' },
-    });
-    expect(after.rows[0]?.timeshiftOf).toBeUndefined();
+    expect(reportChannels(wanted, available, derived).rows).toEqual([
+      {
+        wanted: wanted[0],
+        kind: 'name',
+        matched: { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' },
+      },
+    ]);
+  });
+
+  it('takes only the shift that was asked for, and of several says so', () => {
+    const available = [
+      { xmltvId: 'skyone.uk', siteId: '1', name: 'Sky One' },
+      { xmltvId: 'bbcone.uk', siteId: '2', name: 'BBC One' },
+      { xmltvId: 'bbcone.uk', siteId: '3', name: 'BBC 1 London' },
+    ];
+    const derived = derivedChannelList(
+      [
+        { xmltvId: 'bbcone.plus1.uk', from: 'bbcone.uk', offset: 60 },
+        { xmltvId: 'bbcone.west.uk', from: 'bbcone.uk', offset: 180, name: 'BBC One West' },
+        { xmltvId: 'bbcone.hd.uk', from: 'bbcone.uk', offset: 180, name: 'BBC One for all' },
+        // Four hours on from the channel a site has.
+        { xmltvId: 'bbcone.west.plus1.uk', from: 'bbcone.west.uk', offset: 60 },
+      ],
+      named,
+    );
+    const asked = (name: string) => {
+      const row = reportChannels([{ id: '', name }], available, derived).rows[0]!;
+
+      return row.matched?.xmltvId ?? row.timeshiftOf ?? row.ambiguous;
+    };
+
+    expect(asked('BBC 1 London +1')).toBe('bbcone.plus1.uk');
+    // Another channel's, one the other way, and one that nothing declares.
+    expect(asked('Sky One +1')).toEqual({ xmltvId: 'skyone.uk', offset: 60 });
+    expect(asked('BBC 1 London -1')).toEqual({ xmltvId: 'bbcone.uk', offset: -60 });
+    expect(asked('BBC 1 London +2')).toEqual({ xmltvId: 'bbcone.uk', offset: 120 });
+    expect(asked('BBC 1 London +3')).toEqual(['bbcone.west.uk', 'bbcone.hd.uk']);
+    // By the name of a channel that is itself derived, back to its source too.
+    expect(asked('BBC One West +1')).toBe('bbcone.west.plus1.uk');
+    expect(asked('BBC One West -3')).toBe('bbcone.uk');
+  });
+
+  it('counts a channel whose fields are getters of its class', () => {
+    class Channel {
+      readonly siteId = '1';
+
+      get xmltvId() {
+        return 'one.tv';
+      }
+
+      get name() {
+        return 'One';
+      }
+    }
+
+    const { rows } = reportChannels(
+      [
+        { id: 'one.tv', name: 'Mine' },
+        { id: '', name: 'One HD' },
+      ],
+      [new Channel()],
+    );
+
+    expect(rows.map(({ kind }) => kind)).toEqual(['id', 'name']);
   });
 });
 

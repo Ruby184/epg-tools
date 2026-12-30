@@ -471,11 +471,12 @@ export interface DerivedChannel {
 /**
  * What a function in the configuration is told about the run asking it.
  *
- * The channels every site resolved to, before anything is derived from them,
- * and the run's own `now`. With the same `log` and `warn` a `merge.transform`
- * is given, and going to the same place: a declaration that decides *not* to
- * shift something — a channel whose `+1` the provider dropped — is worth a
- * line, and it is the only line anyone will get about it.
+ * The channels the sites resolved to, as `merge.cover` leaves them and before
+ * anything is derived from them, and the run's own `now`. With the same `log`
+ * and `warn` a `merge.transform` is given, and going to the same place: a
+ * declaration that decides *not* to shift something — a channel whose `+1` the
+ * provider dropped — is worth a line, and it is the only line anyone will get
+ * about it.
  */
 export interface GuideContext extends Says {
   channels: readonly GrabberChannel[];
@@ -497,7 +498,7 @@ export interface GuideContext extends Says {
  * ```ts
  * derived: ({ channels }) =>
  *   channels
- *     .filter((channel) => channel.data?.timeshift === true)
+ *     .filter((channel) => (channel.data as { timeshift?: boolean } | undefined)?.timeshift)
  *     .map((channel) => ({ xmltvId: `${channel.xmltvId}.plus1`, from: channel.xmltvId, offset: 60 })),
  * ```
  */
@@ -515,7 +516,7 @@ export type DerivedChannels =
  *
  * ```ts
  * meta: ({ channels }) => ({
- *   'source-info-name': `${channels.length} channels`,
+ *   sourceInfoName: `${channels.length} channels`,
  *   date: XmltvDate.from(new Date()),
  * }),
  * ```
@@ -578,7 +579,7 @@ export interface BuildGuideOptions {
    * cost no requests: each reads its source's cached days again.
    *
    * A function instead of a list is asked once per run, with the channels the
-   * sites resolved to — see {@link DerivedChannels}.
+   * sites resolved to, as `merge.cover` leaves them — see {@link DerivedChannels}.
    */
   derived?: DerivedChannels;
   /**

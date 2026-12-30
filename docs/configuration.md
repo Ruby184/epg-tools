@@ -157,9 +157,9 @@ export default defineConfig({
 Non-DTD attributes go in `extraAttributes` and are emitted verbatim.
 
 `meta` may also be a **function**, asked the same question [`derived`](#derived-channels)
-is and given the same context — the channels the sites resolved to, this run's
-`now` and `timeZone`, and `log`/`warn`. It is for what cannot be written down ahead of a run
-that decides it:
+is and given the same context — the channels the sites resolved to, as `cover`
+leaves them, this run's `now` and `timeZone`, and `log`/`warn`. It is for what
+cannot be written down ahead of a run that decides it:
 
 ```ts
 export default defineConfig({
@@ -1294,7 +1294,9 @@ epg channels --against playlist.m3u --format json
 `--against` takes an **M3U playlist, a `*.channels.xml`, or an XMLTV guide**,
 sniffed rather than taken from the extension: all three get renamed, and `.xml`
 alone does not say which of the last two a file is. What it is compared against
-is the channels your configured sites can produce.
+is the channels your configured sites can produce — less any that
+[`cover`](#choosing-per-channel) leaves to nobody — and the
+[derived](#derived-channels) ones.
 
 Only what is wrong is printed — a channel matched by id says nothing, which is
 what keeps the output the size of the problem rather than the size of the
@@ -2201,14 +2203,15 @@ the offsets summed, since a shift of a shift is one shift, and it takes its name
 from that root — so a `+2` reads as one.
 
 **A lineup nobody writes down takes a function instead of a list.** It is asked
-once per run, with the channels the sites resolved to — so a `+1` follows a
-lineup that a provider sync rewrites between grabs, which a list cannot:
-`epg serve` reads its configuration once and goes on serving under it.
+once per run, with the channels the sites resolved to, as
+[`cover`](#merge-strategies) leaves them — so a `+1` follows a lineup that a
+provider sync rewrites between grabs, which a list cannot: `epg serve` reads its
+configuration once and goes on serving under it.
 
 ```ts
-derived: ({ channels, warn }) =>
+derived: ({ channels }) =>
   channels
-    .filter((channel) => channel.data?.timeshift === true)
+    .filter((channel) => (channel.data as { timeshift?: boolean } | undefined)?.timeshift)
     .map((channel) => ({
       xmltvId: `${channel.xmltvId}.plus1`,
       from: channel.xmltvId,

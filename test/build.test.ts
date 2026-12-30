@@ -21,6 +21,7 @@ import { defineConfig, type EpgConfig } from '../src/config.js';
 import { emitterReporter } from '../src/core/reporters.js';
 import { parseXmltvString } from '../src/xmltv/main.js';
 import { defineSiteConfig, type SiteConfig } from '../src/grabber/types.js';
+import type { ChannelCoverage } from '../src/merge/types.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 
 /**
@@ -687,6 +688,55 @@ describe('offset', () => {
     const xml = await collect(guideStream(config(dir, { days: 30 }), { now: NOW, offset: -10 }));
 
     expect(xml.includes('start="20260710')).toBe(!prune);
+  });
+
+  it.each([
+    ['runGrab', runGrab],
+    ['build', build],
+  ])('prunes by the window, its zone and every site’s calendar, in %s', async (_name, run) => {
+    const dir = await tempDir();
+    const epgConfig = config(dir, {
+      // Which has a grab settle the lists before it begins, as a build does.
+      channels: ['one.example'],
+      sites: [
+        site([]),
+        {
+          ...site([]),
+          site: 'far.example',
+          dayZone: 'Pacific/Pago_Pago',
+          // Whose days are kept however its list fares.
+          channels: () => {
+            throw new Error('its source is down');
+          },
+        },
+      ],
+    });
+    const cache = await createCacheStore(epgConfig);
+    const pruned = vi.spyOn(cache, 'prune');
+
+    // Still the 16th in New York, whose 15th begins on the 14th in Pago Pago.
+    await run(epgConfig, {
+      now: new Date('2026-07-17T02:00:00.000Z'),
+      offset: -1,
+      timeZone: 'America/New_York',
+      cache,
+    });
+
+    expect(pruned.mock.calls).toEqual([[{ before: '2026-07-14' }]]);
+  });
+
+  it('applies the same window to the grab and the merge', async () => {
+    const dir = await tempDir();
+    const fetchedDays: string[] = [];
+    const epgConfig = config(dir, { sites: [site(fetchedDays)], days: 1 });
+
+    await build(epgConfig, { now: NOW, offset: 2 });
+
+    const xml = await readFile(epgConfig.output, 'utf8');
+
+    expect(fetchedDays).toEqual(['2026-07-19']);
+    expect(xml).toContain('start="20260719060000');
+    expect(xml).not.toContain('start="20260717');
   });
 });
 
@@ -1722,6 +1772,32 @@ describe("cover: 'first'", () => {
     expect(guide).not.toContain('b.example-two');
   });
 
+  it.each<[string, string[] | undefined, number]>([
+    ['channels', undefined, 2],
+    ['selected channels', ['two'], 1],
+  ])('says how many %s a site left to another', async (_what, channels, left) => {
+    const dir = await tempDir();
+    const said: string[] = [];
+    const epg = config(dir, {
+      sites: [covering('a.example', ['one', 'two'], []), covering('b.example', ['one', 'two'], [])],
+      ...(channels ? { channels } : {}),
+      merge: { cover: 'first' },
+    });
+
+    await runGrab(epg, {
+      now: NOW,
+      reporter: (event) => {
+        if (event.type === 'site:note') {
+          said.push(`${event.site}: ${event.message}`);
+        }
+      },
+    });
+
+    expect(said).toEqual([
+      `b.example: ${String(left)} channel(s) left to another site by \`cover\``,
+    ]);
+  });
+
   it('applies to a grab on its own, which is where the requests are', async () => {
     const dir = await tempDir();
     const asked: string[] = [];
@@ -1823,6 +1899,92 @@ describe("cover: 'first'", () => {
     // everybody, so it is said rather than left to look deliberate.
     expect(said.join('\n')).toContain('c.example');
     expect(asked).toEqual([]);
+  });
+});
+
+describe('a build, beside a grab with a merge after it', () => {
+  /** What the functions below were asked, in the order they were. */
+  const asked: string[] = [];
+  const plusOne: EpgConfig['derived'] = ({ channels }) => {
+    asked.push('derived');
+
+    return channels
+      .filter((channel) => (channel.data as { timeshift: boolean }).timeshift)
+      .map(({ xmltvId }) => ({ xmltvId: `${xmltvId}.plus1`, from: xmltvId, offset: 60 }));
+  };
+  const counted: EpgConfig['meta'] = ({ channels }) => {
+    asked.push('meta');
+
+    return { sourceInfoName: `${String(channels.length)} channels` };
+  };
+  const allButTheLast: ChannelCoverage = ({ xmltvId, offers }) => {
+    asked.push(`cover ${xmltvId}`);
+
+    return offers.slice(0, -1);
+  };
+
+  /** A site with one programme a day on each of its channels, `one` alone with a `+1`. */
+  const source = (name: string, hour: string, ids: string[]): SiteConfig<unknown> => ({
+    site: name,
+    channels: ids.map((id) => ({ xmltvId: id, siteId: id, data: { timeshift: id === 'one' } })),
+    request: async ({ day }) => ({ day }),
+    parseDay: ({ at, programme }) => [programme(at(hour), name)],
+  });
+  const sites = [
+    source('a.example', '06:00', ['one', 'two']),
+    source('b.example', '09:00', ['one', 'three']),
+    source('c.example', '12:00', ['one']),
+  ];
+
+  it.each<[string, Partial<EpgConfig>, string[], string[]]>([
+    [
+      'a `derived` function about what `cover` left',
+      { merge: { cover: 'first' }, derived: plusOne },
+      ['derived'],
+      ['one 06:00', 'two 06:00', 'three 09:00', 'one.plus1 07:00'],
+    ],
+    [
+      'a `cover` that keeps several sites about every offer, and not about its answer',
+      { merge: { cover: allButTheLast } },
+      ['cover one'],
+      ['one 06:00', 'one 09:00', 'two 06:00', 'three 09:00'],
+    ],
+    [
+      'a `meta` function about the channels not selected as well',
+      { channels: ['two'], meta: counted },
+      ['meta'],
+      ['two 06:00', '5 channels'],
+    ],
+    [
+      'all three at once',
+      {
+        channels: ['one.plus1', 'two'],
+        merge: { cover: allButTheLast, channelStrategy: 'first-wins' },
+        derived: () => [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }],
+        meta: counted,
+      },
+      ['cover one', 'meta'],
+      ['one 06:00', 'two 06:00', 'one.plus1 07:00', '4 channels'],
+    ],
+  ])('asks %s, once, and writes the same guide', async (_what, asking, asks, holds) => {
+    const [built, merged] = [await tempDir(), await tempDir()];
+    const shared = { sites, timeZone: 'UTC', ...asking };
+
+    asked.length = 0;
+    await build(config(built, shared), { now: NOW });
+    expect(asked).toEqual(asks);
+
+    await runGrab(config(merged, shared), { now: NOW });
+    await runMerge(config(merged, shared), { now: NOW });
+
+    const guide = await readFile(join(built, 'guide.xml'), 'utf8');
+    const { programmes, meta } = parseXmltvString(guide);
+
+    expect([
+      ...programmes.map(({ channel, start }) => `${channel} ${start.toISOString().slice(11, 16)}`),
+      ...(meta?.sourceInfoName === undefined ? [] : [meta.sourceInfoName]),
+    ]).toEqual(holds);
+    expect(guide).toBe(await readFile(join(merged, 'guide.xml'), 'utf8'));
   });
 });
 

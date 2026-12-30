@@ -1927,6 +1927,33 @@ describe('--list-channels', () => {
     expect(stdout).toContain('https://x/l.png');
   });
 
+  it('offers what `cover` leaves, and asks a `derived` function about that', async () => {
+    const dir = await tempDir();
+    const offering = (name: string, label: string): SiteConfig<unknown> => ({
+      ...site('one.example.tv'),
+      site: name,
+      channels: [
+        { xmltvId: 'one.example.tv', siteId: '1', name: label },
+        { xmltvId: 'nobody.example.tv', siteId: '2', name: 'Left to nobody' },
+      ],
+    });
+    const epg = config(dir, {
+      sites: [offering('one.example', 'One'), offering('other.example', 'The other One')],
+      merge: {
+        cover: ({ xmltvId, offers }) => (xmltvId === 'one.example.tv' ? offers.slice(-1) : []),
+      },
+      // One for each time a channel is there, and twice is a mistake.
+      derived: ({ channels }) =>
+        channels.map(({ xmltvId }) => ({ xmltvId: `${xmltvId}.plus1`, from: xmltvId, offset: 60 })),
+    });
+
+    expect(await resolveChannelIds(epg)).toEqual(['one.example.tv', 'one.example.tv.plus1']);
+    expect(await listChannelsXml(epg)).toContain(
+      '<tv><channel id="one.example.tv"><display-name>The other One</display-name></channel>' +
+        '<channel id="one.example.tv.plus1"><display-name>The other One +1</display-name></channel></tv>',
+    );
+  });
+
   it('is exposed directly as listChannelsXml', async () => {
     const xml = await listChannelsXml({ sites: [site('one.example.tv')], output: 'x' });
 

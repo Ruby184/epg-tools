@@ -1,7 +1,7 @@
 import type { EpgConfig } from '../config.js';
-import { resolveChannels } from '../grabber/channels.js';
+import { covered, resolveChannels } from '../grabber/channels.js';
 import { resolveTimeZone } from '../core/days.js';
-import type { GrabberChannel } from '../grabber/types.js';
+import type { AnySiteConfig, GrabberChannel } from '../grabber/types.js';
 import { resolveDeclarations } from '../merge/derive.js';
 import { configured } from '../merge/select.js';
 
@@ -21,31 +21,24 @@ export function applyChannelSelection(config: EpgConfig, selected: Set<string>):
 
 /** Every channel id a config can deliver, in site priority order, deduplicated. */
 export async function resolveChannelIds(config: EpgConfig): Promise<string[]> {
-  // One `Set` and no list beside it: it dedupes and keeps insertion order, which
-  // is the two things the ids are wanted for.
-  const ids = new Set<string>();
-  const channels: GrabberChannel[] = [];
   const timeZone = resolveTimeZone(config.timeZone);
+  const asking = { now: new Date(), timeZone, log: () => {}, warn: () => {} };
+  const listed: AnySiteConfig[] = [];
 
   for (const site of config.sites) {
-    const listed = await resolveChannels(site, { timeZone });
-
-    channels.push(...listed);
-
-    for (const channel of listed) {
-      ids.add(channel.xmltvId);
-    }
+    listed.push({ ...site, channels: await resolveChannels(site, { timeZone }) });
   }
+
+  // As a run has them: what `cover` leaves of the lists.
+  const sites = await covered(listed, config.merge?.cover, asking);
+  const channels = sites.flatMap((site) => site.channels as GrabberChannel[]);
+  // One `Set` and no list beside it: it dedupes and keeps insertion order, which
+  // is the two things the ids are wanted for.
+  const ids = new Set(channels.map((channel) => channel.xmltvId));
 
   // Asked against the lists just read, so a `derived` function offers what this
   // run would build rather than what was written down.
-  const declarations = await configured(config.derived, {
-    channels,
-    now: new Date(),
-    timeZone,
-    log: () => {},
-    warn: () => {},
-  });
+  const declarations = await configured(config.derived, { ...asking, channels });
 
   if (declarations?.length) {
     // After the real ones, and counted the same: a selection offering them, and

@@ -18,7 +18,7 @@ import { resolveTimeZone } from '../core/days.js';
 import { matchChannels } from '../channels/match.js';
 import type { ChannelMatchKind } from '../channels/types.js';
 import type { EpgConfig } from '../config.js';
-import { resolveSites } from '../grabber/channels.js';
+import { covered, resolveSites } from '../grabber/channels.js';
 import type { AnySiteConfig, GrabberChannel } from '../grabber/types.js';
 import { derivedChannelList } from '../merge/derive.js';
 import { configured } from '../merge/select.js';
@@ -46,19 +46,52 @@ export interface ChannelReport {
   rows: ChannelReportRow[];
 }
 
-/** Line the wanted channels up against what the configured sites can produce. */
+/**
+ * Line the wanted channels up against what the configured sites can produce,
+ * and what the config derives from that.
+ */
 export function reportChannels(
   wanted: readonly WantedChannel[],
   available: readonly GrabberChannel[],
+  derived: ReturnType<typeof derivedChannelList> = [],
 ): ChannelReport {
+  // A site's channel is itself, shifted by nothing.
+  const channels = [
+    ...available.map(({ xmltvId, name }) => ({ xmltvId, name, rootId: xmltvId, offset: 0 })),
+    ...derived,
+  ];
   const matches = matchChannels(
     wanted.map((channel) => ({ id: channel.id, name: channel.name, value: channel })),
-    available.map((channel) => ({
+    channels.map((channel) => ({
       id: channel.xmltvId,
       ...(channel.name === undefined ? {} : { name: channel.name }),
       value: channel,
     })),
-  );
+  ).map((match) => {
+    const shift = match.timeshiftOf;
+
+    if (shift === undefined) {
+      return match;
+    }
+
+    // A shift the config makes already is that channel, whichever site's name
+    // for its source it was asked for by. Of several, somebody has to say which.
+    const [matched, ...others] = channels.filter(
+      ({ rootId, offset }) =>
+        rootId === shift.channel.rootId && offset === shift.channel.offset + shift.offset,
+    );
+
+    if (matched === undefined) {
+      return match;
+    }
+
+    // A site's channel is there once for each site that has it.
+    const rivals = others.filter(({ xmltvId }) => xmltvId !== matched.xmltvId);
+
+    return rivals.length === 0
+      ? { ...match, kind: 'name' as const, matched, timeshiftOf: undefined }
+      : { ...match, ambiguous: [matched, ...rivals], timeshiftOf: undefined };
+  });
 
   const rows = matches.map((match): ChannelReportRow => ({
     wanted: match.source,
@@ -197,17 +230,30 @@ export async function reportChannelsCommand(
     ...(options.signal ? { signal: options.signal } : {}),
     timeZone,
   });
-  const available = resolved.flatMap((site) => site.channels as GrabberChannel[]);
+  const asking = {
+    now: new Date(),
+    timeZone,
+    log: () => {},
+    warn: (message: string) => {
+      // Not `stdout`: that is the report, and `--format json` means something
+      // is parsing it. A warning written into the middle of a document is a
+      // warning that breaks whoever it was meant to reach.
+      queueLine(stderr, message);
+    },
+  };
+  // As a run has them: what `cover` leaves of the lists.
+  const left = await covered(resolved, config.merge?.cover, asking);
+  const channels = left.flatMap((site) => site.channels as GrabberChannel[]);
 
   // A derived channel is a channel this guide produces, so the report has to
   // count it. Without it a declared `+1` still reads as "nothing produces
   // this" — the report contradicting the config that answered it.
   //
-  // The name is taken from the first site to offer the channel, which is the
+  // The name is taken from the first site left with the channel, which is the
   // one the merge would build the element from.
   const named = new Map<string, string | undefined>();
 
-  for (const channel of available) {
+  for (const channel of channels) {
     if (!named.has(channel.xmltvId)) {
       named.set(channel.xmltvId, channel.name);
     }
@@ -216,27 +262,16 @@ export async function reportChannelsCommand(
   // A `derived` function is asked here too, against the lists just resolved —
   // the same question a run asks, so the report answers for what a run would
   // build rather than for what is written in the config.
-  const declarations = await configured(config.derived, {
-    channels: available,
-    now: new Date(),
-    timeZone,
-    log: () => {},
-    warn: (message) => {
-      // Not `stdout`: that is the report, and `--format json` means something
-      // is parsing it. A warning written into the middle of a document is a
-      // warning that breaks whoever it was meant to reach.
-      queueLine(stderr, message);
-    },
-  });
-  const derived = declarations?.length
-    ? derivedChannelList(declarations, named).map((channel) => ({
-        ...channel,
-        // No site produces it, so there is no id any site would know it by.
-        siteId: '',
-      }))
-    : [];
+  const declarations = await configured(config.derived, { ...asking, channels });
+  const derived = declarations?.length ? derivedChannelList(declarations, named) : [];
 
-  const report = reportChannels(wanted, [...available, ...derived]);
+  // Each under the name any site has for it, since a playlist may use that of
+  // one `cover` left out — but none that is left to nobody, nor by those names
+  // where `derived` makes a channel in its place.
+  const available = resolved
+    .flatMap((site) => site.channels as GrabberChannel[])
+    .filter((channel) => named.has(channel.xmltvId));
+  const report = reportChannels(wanted, available, derived);
   const written = options.write === true ? fillIds(report, list) : [];
 
   await list.write(options.output);

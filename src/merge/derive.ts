@@ -206,8 +206,8 @@ export interface ResolvedDerived {
  *
  * The one resolver, shared by everything that needs to know what `derived`
  * means: the merge, which goes on to read and shift; the channels report, which
- * only needs the ids and names; and an XMLTV grabber's channel list. They agree
- * because they ask the same function.
+ * needs none of their programmes; and an XMLTV grabber's channel list. They
+ * agree because they ask the same function.
  *
  * `produced` is what the guide already has, and `duplicated` the ids more than
  * one entry answers to — only possible under `channelStrategy: 'keep-all'`.
@@ -276,9 +276,9 @@ export function resolveDeclarations(
 }
 
 /**
- * What each declaration would call itself, for the callers that need the list of
- * channels rather than their programmes — the channels report, and an XMLTV
- * grabber's `--list-channels`.
+ * What each declaration would call itself, and which channel it is how many
+ * minutes on, for the channels report, which needs the list of channels rather
+ * than their programmes.
  *
  * `named` is every channel the guide has, and what it calls itself. The default
  * name is built from the *root's*, so a chain reads `Sky One +2` rather than
@@ -287,7 +287,7 @@ export function resolveDeclarations(
 export function derivedChannelList(
   declarations: readonly DerivedChannel[],
   named: ReadonlyMap<string, string | undefined>,
-): { xmltvId: string; name?: string }[] {
+): { xmltvId: string; name?: string; rootId: string; offset: number }[] {
   const produced = new Set(named.keys());
 
   return resolveDeclarations(declarations, produced, new Set()).map(
@@ -295,7 +295,12 @@ export function derivedChannelList(
       const root = named.get(rootId);
       const name = derivedDisplayName(root, declaration, offsetMinutes) ?? root;
 
-      return { xmltvId: declaration.xmltvId, ...(name === undefined ? {} : { name }) };
+      return {
+        xmltvId: declaration.xmltvId,
+        ...(name === undefined ? {} : { name }),
+        rootId,
+        offset: offsetMinutes,
+      };
     },
   );
 }

@@ -22,6 +22,7 @@ import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 import {
+  covered,
   fellShort,
   grab,
   ReporterError,
@@ -1470,6 +1471,38 @@ describe('grab', () => {
       });
       expect(asked).toEqual(['channels']);
     });
+  });
+
+  it('tells a caller of `covered` how many channels each site left to another', async () => {
+    const offering = (site: string, ...ids: string[]) =>
+      makeConfig({ site, channels: ids.map((id) => channel(id)) });
+    const lost: [string, number][] = [];
+
+    const left = await covered(
+      [
+        offering('a.example', 'one', 'two'),
+        offering('b.example', 'one', 'two', 'three'),
+        offering('c.example', 'three'),
+      ],
+      'first',
+      { now: NOW, log: () => {}, warn: () => {} },
+      (site, count) => lost.push([site, count]),
+    );
+
+    expect(
+      left.map(({ site, channels }) => [
+        site,
+        (channels as GrabberChannel[]).map(({ xmltvId }) => xmltvId),
+      ]),
+    ).toEqual([
+      ['a.example', ['one', 'two']],
+      ['b.example', ['three']],
+      ['c.example', []],
+    ]);
+    expect(lost).toEqual([
+      ['b.example', 2],
+      ['c.example', 1],
+    ]);
   });
 
   describe("a site's own state", () => {

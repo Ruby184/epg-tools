@@ -140,9 +140,10 @@ export interface EpgConfig {
    * a shift of it instead.
    *
    * A **function** is asked once per run, with the channels the sites resolved
-   * to — for a lineup that is not written down here. A list cannot follow one
-   * that changes: `epg serve` reads this configuration once and goes on serving
-   * under it, so a channel added between grabs would never get its `+1`.
+   * to, as `merge.cover` leaves them — for a lineup that is not written down
+   * here. A list cannot follow one that changes: `epg serve` reads this
+   * configuration once and goes on serving under it, so a channel added between
+   * grabs would never get its `+1`.
    */
   derived?: DerivedChannels;
   /**
