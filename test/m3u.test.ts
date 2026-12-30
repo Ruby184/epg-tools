@@ -88,14 +88,17 @@ describe('parseM3uString', () => {
     ]);
   });
 
-  it('keeps a real duration, and attribute order as written', () => {
-    const [entry] = parseM3uString(
-      '#EXTM3U\n#EXTINF:212.5 b="2" a="1" c="3",Song\nhttp://example/s.mp3\n',
-    ).entries;
+  it.each([212.5, 60, 0])(
+    'keeps a real duration, and attribute order as written: %d',
+    (duration) => {
+      const [entry] = parseM3uString(
+        `#EXTM3U\n#EXTINF:${duration} b="2" a="1" c="3",Song\nhttp://example/s.mp3\n`,
+      ).entries;
 
-    expect(entry?.duration).toBe(212.5);
-    expect([...(entry?.attributes.keys() ?? [])]).toEqual(['b', 'a', 'c']);
-  });
+      expect(entry?.duration).toBe(duration);
+      expect([...(entry?.attributes.keys() ?? [])]).toEqual(['b', 'a', 'c']);
+    },
+  );
 
   it('keeps directives whole, splitting on the first colon only', () => {
     const [entry] = parseM3uString(
@@ -189,6 +192,15 @@ describe('where the display name begins', () => {
     expect(entry?.attributes.get('http-user-agent')).toBe('AppleWebKit (KHTML, like Gecko)');
     expect(entry?.attributes.get('group-title')).toBe('News;Docs');
   });
+
+  // Looking for the comma again at every quote would take seconds.
+  it('is quick over a line of nothing but quotes', { timeout: 1000 }, () => {
+    const [entry] = parseM3uString(
+      `#EXTM3U\n#EXTINF:-1 ${'""'.repeat(500_000)},One\nhttp://e/1\n`,
+    ).entries;
+
+    expect(entry?.name).toBe('One');
+  });
 });
 
 describe('what a playlist can be written as', () => {
@@ -216,6 +228,36 @@ describe('what a playlist can be written as', () => {
     const [entry] = parseM3uString('#EXTM3U\n#EXTINF:-1 tvg-chno = 42,One\nhttp://e/1\n').entries;
 
     expect(entry?.attributes).toEqual(attrs({ 'tvg-chno': '42' }));
+  });
+
+  // The first is how nearly every line is written, and the others say the same.
+  it.each([
+    ['as nearly everybody writes it', '-1 tvg-id="a.us" group-title="A, B",One, the good one'],
+    ['with two spaces', '-1 tvg-id="a.us"  group-title="A, B",One, the good one'],
+    ['with a tab', '-1\ttvg-id="a.us" group-title="A, B",One, the good one'],
+    ['with no space', '-1 tvg-id="a.us"group-title="A, B",One, the good one'],
+    ['with a space before the comma', '-1 tvg-id="a.us" group-title="A, B" ,One, the good one'],
+    ['with spaces around an =', '-1 tvg-id = "a.us" group-title="A, B",One, the good one'],
+    ['with an unquoted value', '-1 tvg-id=a.us group-title="A, B",One, the good one'],
+    [
+      'with a word that is no attribute',
+      '-1 tvg-id="a.us" live group-title="A, B",One, the good one',
+    ],
+    ['with a quoted one', '-1 tvg-id="a.us" live "on" group-title="A, B",One, the good one'],
+    ['with a value that has no name', '-1 tvg-id="a.us" ="b" group-title="A, B",One, the good one'],
+  ])('reads an #EXTINF %s', (_label, line) => {
+    expect(parseM3uString(`#EXTM3U\n#EXTINF:${line}\nhttp://e/1\n`)).toEqual({
+      header: { attributes: new Map() },
+      entries: [
+        {
+          url: 'http://e/1',
+          name: 'One, the good one',
+          duration: -1,
+          attributes: attrs({ 'tvg-id': 'a.us', 'group-title': 'A, B' }),
+        },
+      ],
+      warnings: [],
+    });
   });
 
   it('gives the same events however the bytes are split', async () => {
@@ -632,16 +674,18 @@ describe('M3uTag.attributes', () => {
     const extinf = tag('EXTINF', '-1 tvg-id="a.us",One HD, the good one');
 
     expect(extinf.attributes({ from: 2, to: 16 })).toEqual(attrs({ 'tvg-id': 'a.us' }));
+    // Whatever is past the end is not there, the quote that closes a value too.
+    expect(extinf.attributes({ from: 2, to: 12 })).toEqual(attrs({ 'tvg-id': 'a' }));
   });
 
   it('says where a quote was opened and never closed', () => {
     const opened: number[] = [];
 
     expect(
-      tag('EXTM3U', 'a="one" b="never closed').attributes({
+      tag('EXTM3U', 'a="one" b="never closed c=two').attributes({
         onUnterminated: (at) => opened.push(at),
       }),
-    ).toEqual(attrs({ a: 'one', b: 'never closed' }));
+    ).toEqual(attrs({ a: 'one', b: 'never closed c=two' }));
     // The `"` after `b=`, which is where the trouble starts.
     expect(opened).toEqual([10]);
   });
@@ -707,22 +751,24 @@ describe('warnings', () => {
   });
 
   // Only one that never finds an entry at all: a directive *before* an
-  // `#EXTINF` belongs to it — see the block below.
+  // `#EXTINF` belongs to it — see the block above.
   it('reports a directive the playlist ended before an entry could claim', async () => {
-    const events = await parseAll('#EXTM3U\n#EXTINF:-1,One\nhttp://e/1\n#EXTVLCOPT:x=1\n');
+    const events = await parseAll(
+      '#EXTM3U\n#EXTGRP:News\n#EXTINF:-1,One\nhttp://e/1\n#EXTVLCOPT:x=1\n',
+    );
     const [warning] = warningsOf(events);
 
     expect(warning?.code).toBe('orphan-directive');
     expect(warning).toMatchObject({
       message: '#EXTVLCOPT has no #EXTINF to belong to, and is dropped',
-      line: 4,
+      line: 5,
       col: 1,
     });
-    expect(entriesOf(events)[0]?.directives).toBeUndefined();
+    expect(entriesOf(events)[0]?.directives).toEqual([{ name: 'EXTGRP', value: 'News' }]);
   });
 
-  it('reports an unreadable duration and keeps the entry with -1', async () => {
-    const events = await parseAll('#EXTM3U\n#EXTINF:abc tvg-id="a.us",One\nhttp://e/1\n');
+  it.each(['abc', ''])('reports an unreadable duration and keeps the entry: "%s"', async (text) => {
+    const events = await parseAll(`#EXTM3U\n#EXTINF:${text} tvg-id="a.us",One\nhttp://e/1\n`);
 
     expect(warningsOf(events)[0]).toMatchObject({
       code: 'invalid-duration',
@@ -910,8 +956,15 @@ describe('serializing', () => {
     ]);
   });
 
-  it('refuses a bad attribute name on the header too', () => {
-    expect(() => serializeM3uHeader({ attributes: attrs({ 'a b': 'c' }) })).toThrow(TypeError);
+  it('refuses a bad attribute name on the header too, and says which line it is on', () => {
+    const attributes = attrs({ 'a b': 'c' });
+    // One's own object, which may have a name as an entry has.
+    const header = { name: 'My list', attributes };
+
+    expect(() => serializeM3uHeader(header)).toThrow('"a b" on the #EXTM3U line');
+    expect(() => serializeM3uEntry({ ...entry, attributes })).toThrow(
+      '"a b" on the entry "One HD, the good one"',
+    );
   });
 
   it('streams a whole playlist without holding it', async () => {
@@ -941,14 +994,53 @@ describe('serializing', () => {
     }
   });
 
-  it('stops between entries when the signal fires', async () => {
-    const controller = new AbortController();
+  // Entries in hand are not waited for, and nothing else is different for them.
+  describe.each([
+    ['in hand', (entries: Iterable<M3uEntry>) => entries],
+    [
+      'to be waited for',
+      async function* (entries: Iterable<M3uEntry>) {
+        yield* entries;
+      },
+    ],
+  ])('entries %s', (_label, given) => {
+    it('go out a chunk at a time', async () => {
+      const chunks: string[] = [];
 
-    controller.abort();
+      for await (const chunk of writeM3uStream(
+        { entries: given([entry, entry]) },
+        { highWaterMark: 1 },
+      )) {
+        chunks.push(chunk);
+      }
 
-    await expect(
-      collect(writeM3uStream({ entries: [entry] }, { signal: controller.signal })),
-    ).rejects.toThrow();
+      expect(chunks).toEqual([
+        serializeM3uHeader() + serializeM3uEntry(entry),
+        serializeM3uEntry(entry),
+      ]);
+    });
+
+    it('stop between two of them when the signal fires', async () => {
+      const controller = new AbortController();
+      const written: string[] = [];
+      const source = given(
+        (function* () {
+          yield entry;
+          controller.abort();
+          yield entry;
+        })(),
+      );
+
+      await expect(async () => {
+        for await (const chunk of writeM3uStream(
+          { entries: source },
+          { highWaterMark: 1, signal: controller.signal },
+        )) {
+          written.push(chunk);
+        }
+      }).rejects.toThrow('aborted');
+      expect(written).toHaveLength(1);
+    });
   });
 });
 
