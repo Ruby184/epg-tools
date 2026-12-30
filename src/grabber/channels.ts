@@ -560,8 +560,9 @@ export interface ResolveSitesOptions {
    * Without it, the first failure rejects the whole call. With it, one source
    * down costs that source and nothing else — a build grabs the rest and
    * counts the site as one that answered nothing, a server keeps the list it
-   * resolved last, a merge leaves the site out. A cancelled run rejects
-   * either way: a cancel is not a source that failed.
+   * resolved last, a merge leaves the site out. A list that was resolved and
+   * could not be saved is used, and that said. A cancelled run rejects either
+   * way: a cancel is not a source that failed.
    */
   failed?: (site: AnySiteConfig, error: unknown) => AnySiteConfig | undefined;
 }
@@ -640,7 +641,22 @@ export async function resolveSessions(
           // whether that happened — so a merge over a cached list touches
           // nothing. A site whose list failed still has what its `channels`
           // learnt on the way, as a site whose turn failed in a grab does.
-          await state?.save();
+          //
+          // Said rather than thrown, where one site's failure costs only it: the
+          // list is in hand all the same, for a merge or a server to go by, and
+          // a grab saves what the handle still holds in the site's own turn —
+          // as it ends, or before a thread of its own begins on it.
+          await state?.save().catch((error: unknown) => {
+            if (options.failed === undefined || options.signal?.aborted === true) {
+              throw error;
+            }
+
+            emit?.({
+              type: 'site:warning',
+              site: site.site,
+              message: `what it remembered could not be saved: ${errorMessage(error)}`,
+            });
+          });
         }
       }),
     ),

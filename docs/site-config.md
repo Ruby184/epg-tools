@@ -204,6 +204,9 @@ read back different by every run after the one that fetched it. And `--refresh`
 fetches the list whatever is cached, because asking the source is what that flag
 means.
 
+A merge or a server that may only read the cache uses a list it fetched without
+saving it, and says so; whoever needs the list next fetches it again.
+
 **When the source does not answer, the stored list is used, however old.** A
 source that answers `429` or is down for an hour should not take the site's
 whole lineup with it, so a site with a list stored is grabbed and merged with
@@ -429,9 +432,8 @@ worth knowing.
 - Whatever goes in must survive `JSON.stringify` — it is a cache file. A date
   kept there, `at('20:00')` say, reaches the next run as its text, which
   `XmltvDate.parse` reads.
-- A store that remembers nothing (`NoCacheDriver`, a read-only filesystem) hands
-  over an empty `Map` at the start of every run. Nothing breaks; nothing carries
-  over.
+- A store that remembers nothing, as `NoCacheDriver` does, hands over an empty
+  `Map` at the start of every run. Nothing breaks; nothing carries over.
 - Two `epg grab` processes over the same site do not queue behind each other, so
   the last one to finish is the one whose state is kept. It is a cache, not a
   database.

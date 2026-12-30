@@ -539,6 +539,86 @@ describe('a site whose channel list fails', () => {
   });
 });
 
+describe('a site whose fetched channel list cannot be saved', () => {
+  /** A site keeping the list it fetches, of a channel no other site has. */
+  function keeping(): SiteConfig<unknown> {
+    return {
+      ...site([]),
+      site: 'keeping.example',
+      cacheChannels: true,
+      channels: async () => [{ xmltvId: 'two.example', siteId: '2', name: 'Two' }],
+    };
+  }
+
+  /** The run's own store, refusing whatever `keeping.example` would remember. */
+  async function refusingStore(dir: string): Promise<CacheManager> {
+    const store = new CacheManager({
+      driver: new FsNdjsonCacheDriver({ dir: join(dir, 'cache') }),
+    });
+    const setState = store.setState.bind(store);
+
+    vi.spyOn(store, 'setState').mockImplementation(async (name, ...rest) => {
+      if (name === 'keeping.example') {
+        throw new Error('EACCES: permission denied');
+      }
+
+      return setState(name, ...rest);
+    });
+
+    return store;
+  }
+
+  it('costs a build that site’s success, and the guide none of its channels', async () => {
+    const dir = await tempDir();
+    const failed: string[] = [];
+
+    const summary = await build(config(dir, { sites: [keeping(), site([])] }), {
+      now: NOW,
+      cache: await refusingStore(dir),
+      reporter: (event) => {
+        if (event.type === 'site:failed') {
+          failed.push(event.site);
+        }
+      },
+    });
+
+    // As a grab counts it: once, as the site's turn ends.
+    expect(summary).toMatchObject({ fetched: 2, sitesFailed: 1 });
+    expect(failed).toEqual(['keeping.example']);
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.channels.map((channel) => channel.id)).toEqual(['two.example', 'one.example']);
+    expect(guide.programmes).toHaveLength(2);
+  });
+
+  it('leaves a merge that may only read the cache its whole guide, and says so', async () => {
+    const dir = await tempDir();
+    const warnings: string[] = [];
+
+    await runGrab(config(dir, { sites: [keeping(), site([])] }), { now: NOW });
+    // Two days on, when the list is one to fetch again.
+    await runMerge(config(dir, { sites: [keeping(), site([])], days: 3 }), {
+      now: new Date(NOW.getTime() + 2 * 86_400_000),
+      offset: -2,
+      cache: await refusingStore(dir),
+      reporter: (event) => {
+        if (event.type === 'site:warning') {
+          warnings.push(`${event.site} ${event.message}`);
+        }
+      },
+    });
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.channels.map((channel) => channel.id)).toEqual(['two.example', 'one.example']);
+    expect(guide.programmes).toHaveLength(2);
+    expect(warnings).toEqual([
+      'keeping.example what it remembered could not be saved: EACCES: permission denied',
+    ]);
+  });
+});
+
 describe('offset', () => {
   it('moves the grab window without moving "now"', async () => {
     const dir = await tempDir();

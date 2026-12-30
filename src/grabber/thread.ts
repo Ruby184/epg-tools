@@ -503,6 +503,17 @@ export class SiteThreads {
       }
     }
 
+    // What settling its list left unsaved, tried again before its thread reads
+    // the store: saved any later, it would go over what the thread kept there.
+    // Should it fail again, the site has failed, as it would have on this thread.
+    let unsaved: { error: unknown } | undefined;
+
+    try {
+      await settled?.state.save();
+    } catch (error) {
+      unsaved = { error };
+    }
+
     const reader = new CountReader();
     const data: SiteThreadData = {
       module: this.#module,
@@ -543,6 +554,7 @@ export class SiteThreads {
         site: config.site,
         counts: reader,
         ...(settled === undefined ? {} : { settled }),
+        ...(unsaved === undefined ? {} : { unsaved }),
         // A worker picked is one still in the pool, and nothing between the
         // pick and this can hear it go: it is listened to from here.
         whenLost: (lose) => {
@@ -668,6 +680,8 @@ export interface Hosting {
    * was told of them when they were asked.
    */
   settled?: SiteSession;
+  /** Why what its list taught it could not be saved, which its thread cannot know. */
+  unsaved?: { error: unknown };
   /**
    * Listen for the thread going, for as long as the site runs — handed what to
    * call, and answering what stops it.
@@ -708,7 +722,7 @@ export interface Hosting {
  */
 export function hostSite(port: SitePort, run: Run, hosting: Hosting): Promise<() => void> {
   const { cache, emit, localWork, signal, tally, requested } = run;
-  const { site, settled, whenLost, counts: reader } = hosting;
+  const { site, settled, unsaved, whenLost, counts: reader } = hosting;
 
   return new Promise<() => void>((resolve, reject) => {
     /** How far the site's turn has got, each of them once. */
@@ -889,12 +903,22 @@ export function hostSite(port: SitePort, run: Run, hosting: Hosting): Promise<()
             (event as { error: unknown }).error = revived(event.error);
           }
 
-          turn.said ||= event.type === 'site:done';
-          emit(
-            event.type === 'site:done' && settled !== undefined
-              ? withSettled(event, settled)
-              : event,
-          );
+          if (event.type !== 'site:done') {
+            emit(event);
+            break;
+          }
+
+          turn.said = true;
+
+          // Said as a site on the run's own thread says it, as its turn ends —
+          // and once: one that failed over there has counted it, and said why.
+          if (unsaved !== undefined && event.sitesFailed === 0) {
+            event.sitesFailed = 1;
+            tally.sitesFailed++;
+            emit({ type: 'site:failed', site, error: unsaved.error });
+          }
+
+          emit(settled === undefined ? event : withSettled(event, settled));
           break;
         }
         case 'slot':

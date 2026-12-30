@@ -34,6 +34,7 @@ import {
 } from '../src/grabber/main.js';
 import { errorMessage } from '../src/core/error.js';
 import {
+  emitter,
   EVENT_TYPES,
   noCounts,
   type EpgEvent,
@@ -1357,6 +1358,47 @@ describe('grab', () => {
 
     it('rejects, with nothing to say what to do instead', async () => {
       await expect(resolveSites([fine, refusing([])])).rejects.toThrow('429');
+    });
+
+    /** A site that keeps the list it fetches, and a store that will not. */
+    const unsaved = (refuse: () => void) => {
+      const store = new MemoryCache();
+
+      store.setState = async () => {
+        refuse();
+        throw new Error('EACCES: permission denied');
+      };
+
+      return {
+        store,
+        site: makeConfig({ cacheChannels: true, channels: () => [channel('one')] }),
+      };
+    };
+
+    it('rejects for a list it cannot save too, with nothing to say what to do instead', async () => {
+      const { store, site } = unsaved(() => {});
+
+      await expect(resolveSites([fine, site], { store })).rejects.toThrow(
+        'EACCES: permission denied',
+      );
+    });
+
+    it('rejects a run cancelled as a list was saved, and says nothing of the site', async () => {
+      const controller = new AbortController();
+      const { store, site } = unsaved(() => {
+        controller.abort();
+      });
+      const run = collect();
+
+      await expect(
+        resolveSites([fine, site], {
+          store,
+          signal: controller.signal,
+          emit: emitter({ reporter: run.reporter }),
+          failed: () => undefined,
+        }),
+      ).rejects.toThrow('EACCES: permission denied');
+      expect(run.events).toEqual([]);
     });
 
     it('resolves the rest, and leaves out a site it is told to', async () => {

@@ -1267,7 +1267,12 @@ One site's list failing rejects the whole call unless `failed(site, error)`
 says what to do with that site instead: answer a site to use in its place, or
 `undefined` to leave it out. `build`, `runGrab`, `serve` and the merge all pass
 one, so one source down costs that source and nothing else; a cancelled run
-rejects either way. Settling the lists and then grabbing, as `build` does — and
+rejects either way. A list that was fetched but could not be saved is no failure
+there: it is used, with a warning. A `build` or `runGrab` that settled it saves
+it again in the site's own turn, and fails the site where it still cannot be;
+after a `resolveSites` of your own, the next run fetches it again.
+
+Settling the lists and then grabbing, as `build` does — and
 `runGrab` too, whenever it has a selection (`channels`) or a `cover` that
 narrows — hand what failed to `grab` as `failedSites: [{ site, error }]`: each
 is reported and counted as a list that failed in the grab's own hands —
