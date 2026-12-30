@@ -443,8 +443,9 @@ export interface CacheManagerOptions {
   invalidate?: (meta: StoredEntryMeta, key: ChannelDayKey) => boolean;
   /**
    * Where the manager says it removed an entry whose programmes could not be
-   * read — a line cut short, an edit — so that day is grabbed again by the
-   * next run, and is missing from anything built from the cache until then.
+   * read — a line cut short, an edit — so that day is grabbed again by the next
+   * run that covers it, and is missing from anything built from the cache until
+   * then.
    *
    * Only that: an entry removed for a schema this version does not read, or by
    * {@link invalidate}, is what an upgrade or a config asked for, and comes by

@@ -572,9 +572,8 @@ export class SiteRun {
     const [siteState, validators] = await Promise.all([this.#state.bag(), stored]);
 
     this.#siteState = siteState;
-    // Pruned as it is taken on: the days this window covers are the days its
-    // entries survive a prune for, so a validator about anything earlier is one
-    // whose channel-days have gone.
+    // Pruned as it is taken on: a validator about nothing but days before this
+    // window is one nothing will be asked with.
     this.#validators = pruneValidators(validators, this.#resolved.window[0] ?? this.#run.startDay);
 
     // Fetching the channel list is a request to the same source as the rest, so

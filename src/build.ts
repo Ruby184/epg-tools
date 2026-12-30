@@ -522,7 +522,7 @@ async function pruneOldDays(
 
   // Never prune inside the window we just grabbed: a negative offset puts
   // the window start before today, and those days must survive — as must the
-  // day before it, for a site keeping a calendar whose window starts there.
+  // day before it, which the guide reads for what is still on as it begins.
   const timeZone = zoneOf(config, options);
   const startDay = startDayOf(options, now, timeZone);
   const today = dayIn(now, timeZone);

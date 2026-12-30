@@ -75,10 +75,8 @@ export function rememberMd5(state: SiteState, stationID: string, day: string, md
 /**
  * Drop what this run can no longer be asked about, and cap what is left.
  *
- * Mirrors `pruneValidators`: a run prunes cached days before its window, so an
- * md5 for a day earlier than that is one whose entry has gone — and an md5 with
- * no entry behind it is the one thing this must never keep, since "unchanged"
- * would then mean "keep what is not there".
+ * Mirrors `pruneValidators`: a run asks for no day before its window, so an md5
+ * for one is compared with nothing.
  *
  * The cap is enforced **here**, in the one pass that already walks the bag,
  * rather than on every write. Counting on each write would mean either walking

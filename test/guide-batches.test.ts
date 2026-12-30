@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
+import { addDays } from '../src/core/days.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 import { prepareGuide, type GuideBatch } from '../src/merge/guide.js';
 import { byChannel, channelsIn, shaped, through, within } from '../src/merge/stages.js';
@@ -219,8 +220,12 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
 
   async function weekOf(week: readonly string[] = WEEK): Promise<CacheStore> {
     const entries: [string, string, string, XmltvProgramme[]][] = [];
+    // And the day before it, for what is on as the week begins.
+    const days = [addDays(week[0]!, -1), ...week];
 
-    for (const [index, day] of week.entries()) {
+    for (const [place, day] of days.entries()) {
+      const index = place - 1;
+
       entries.push(
         ['a.tv', 'one', day, entry('one', day, index + 1, ZONE)],
         ['a.tv', 'two', day, entry('two', day, index + 5, ZONE)],

@@ -212,8 +212,26 @@ interface Covering {
 
 /** One of a site's own days, read and transformed, and how many more ask. */
 interface HeldDay {
-  list: Promise<XmltvProgramme[] | undefined>;
+  list: Promise<XmltvProgramme[]>;
   left: number;
+}
+
+/** What one site holds for one of the guide's days, on whichever calendar it keeps. */
+interface SourceDay {
+  /** The day's own: its entry or, on another calendar, what begins in it. */
+  own: XmltvProgramme[];
+  /** On another calendar, what the days that cover the guide's first have from before it. */
+  earlier: XmltvProgramme[];
+}
+
+/** Those of a list that start before `time`. */
+function startingBefore(time: number, programmes: readonly XmltvProgramme[]): XmltvProgramme[] {
+  return programmes.filter(({ start }) => start.getTime() < time);
+}
+
+/** Those of a list that start at `time` or later. */
+function startingFrom(time: number, programmes: readonly XmltvProgramme[]): XmltvProgramme[] {
+  return programmes.filter(({ start }) => start.getTime() >= time);
 }
 
 /** `fillGaps`, with its defaults filled in and its numbers checked. */
@@ -414,7 +432,8 @@ export async function prepareGuide(
 ): Promise<PreparedGuide> {
   const now = options.now ?? new Date();
   const timeZone = resolveTimeZone(options.timeZone);
-  const days = [...dayRange(options.startDay ?? dayIn(now, timeZone), options.days ?? 7)];
+  const startDay = options.startDay ?? dayIn(now, timeZone);
+  const days = [...dayRange(startDay, options.days ?? 7)];
   const { channelStrategy, programmeStrategy } = mergeStrategies(options.merge);
   const { cache } = options;
   const emit = emitter(options);
@@ -696,6 +715,49 @@ export async function prepareGuide(
   const windowEnd = days.length > 0 ? bounds.get(days.at(-1)!)!.to : Number.MAX_SAFE_INTEGER;
 
   /**
+   * The guide's first day, where the day before it is read for what is on as the
+   * guide opens — see `readOpening`. Not where that day is still to come: what is
+   * on then is the end of a guide of the days before it, and the two have to add
+   * up to one guide of them all.
+   */
+  const openingDay = startDay <= dayIn(now, timeZone) ? startDay : undefined;
+
+  /**
+   * When a programme ends as the guide will have it, given the one that follows
+   * it: `undefined` where neither says.
+   */
+  const stopOf = (
+    programme: XmltvProgramme,
+    next: XmltvProgramme | undefined,
+  ): XmltvDate | undefined => {
+    const { start, stop } = programme;
+
+    if (next === undefined || next.start.getTime() <= start.getTime()) {
+      return stop;
+    }
+
+    const nextStart = next.start.getTime();
+
+    if (stop !== undefined) {
+      return clipOverlaps && stop.getTime() > nextStart ? next.start : stop;
+    }
+
+    if (fillStopMs === undefined) {
+      return undefined;
+    }
+
+    // The next start, unless the two are further apart than a programme
+    // plausibly runs — a channel that stops for the night leaves a gap, not one
+    // very long programme.
+    return nextStart - start.getTime() <= fillStopMs
+      ? next.start
+      : XmltvDate.from(
+          new Date(start.getTime() + fillStopMs),
+          start.offset === null ? undefined : { offset: start.offset },
+        );
+  };
+
+  /**
    * One programme as the guide will have it, given the one that follows it.
    *
    * The rules only ever need the successor, which the day being held back has
@@ -709,34 +771,16 @@ export async function prepareGuide(
     next: XmltvProgramme | undefined,
     xmltvId: string,
   ): XmltvProgramme | undefined => {
+    const stop = stopOf(programme, next);
     let result = written(programme);
 
-    if (next !== undefined) {
-      const start = programme.start.getTime();
-      const nextStart = next.start.getTime();
-
-      if (programme.stop === undefined) {
-        if (fillStopMs !== undefined && nextStart > start) {
-          // The next start, unless the two are further apart than a programme
-          // plausibly runs — a channel that stops for the night leaves a gap,
-          // not one very long programme.
-          result = {
-            ...result,
-            stop:
-              nextStart - start <= fillStopMs
-                ? next.start
-                : XmltvDate.from(
-                    new Date(start + fillStopMs),
-                    programme.start.offset === null
-                      ? undefined
-                      : { offset: programme.start.offset },
-                  ),
-          };
-        }
-      } else if (clipOverlaps && start < nextStart && programme.stop.getTime() > nextStart) {
+    if (stop !== undefined && stop !== programme.stop) {
+      // One that said when it ends was running over the next.
+      if (programme.stop !== undefined) {
         clipped += 1;
-        result = { ...result, stop: next.start };
       }
+
+      result = { ...result, stop };
     }
 
     if (transform === undefined) {
@@ -824,6 +868,18 @@ export async function prepareGuide(
     return zone;
   };
 
+  /** One entry of the cache, its site's own say over it included: empty, where there is none. */
+  const readEntry = async (
+    source: ChannelSource,
+    channelId: string,
+    day: string,
+  ): Promise<XmltvProgramme[]> =>
+    contribution(
+      source,
+      day,
+      (await cache.read({ site: source.config.site, channelId, day })) ?? [],
+    );
+
   /**
    * For sites keeping one other calendar: which of their own days each of the
    * guide's is read from, and how many of the guide's days read each of those —
@@ -835,10 +891,8 @@ export async function prepareGuide(
    * of a day it does not cover, and read only where it covers they would be in
    * no day of the guide. A neighbour inside the window is one some other day
    * of the guide reads anyway, so this reads nothing more than the window's
-   * own days — each once, and held a day or two longer. Outside it, nothing:
-   * a source on the guide's calendar shows nothing of the day before its
-   * window either, and this keeps a zone on the guide's clock reading exactly
-   * as one would.
+   * own days — each once, and held a day or two longer. The one before the
+   * window is `readOpening`'s to read, as it is on the guide's calendar.
    */
   const coverings = new Map<string, Covering>();
 
@@ -890,7 +944,7 @@ export async function prepareGuide(
     channelId: string,
     day: string,
     uses: number,
-  ): Promise<XmltvProgramme[] | undefined> => {
+  ): Promise<XmltvProgramme[]> => {
     let days = held.get(source);
 
     if (days === undefined) {
@@ -901,12 +955,7 @@ export async function prepareGuide(
     let entry = days.get(day);
 
     if (entry === undefined) {
-      entry = {
-        list: cache
-          .read({ site: source.config.site, channelId, day })
-          .then((list) => (list === undefined ? undefined : contribution(source, day, list))),
-        left: uses,
-      };
+      entry = { list: readEntry(source, channelId, day), left: uses };
       days.set(day, entry);
     }
 
@@ -925,7 +974,7 @@ export async function prepareGuide(
 
   /**
    * What one site holds for one of the guide's days, its own say over it
-   * included — or `undefined` where it holds nothing.
+   * included.
    *
    * The entry for that day, for a site on the guide's calendar. A site keeping
    * another — a source keyed by UTC date — has no entry for the guide's day: it
@@ -937,13 +986,11 @@ export async function prepareGuide(
     source: ChannelSource,
     channelId: string,
     day: string,
-  ): Promise<XmltvProgramme[] | undefined> => {
+  ): Promise<SourceDay> => {
     const zone = zoneOf(source.config);
 
     if (zone === timeZone) {
-      const list = await cache.read({ site: source.config.site, channelId, day });
-
-      return list === undefined ? undefined : contribution(source, day, list);
+      return { own: await readEntry(source, channelId, day), earlier: [] };
     }
 
     // Asked for before anything is awaited, so the days are asked for in the
@@ -952,28 +999,38 @@ export async function prepareGuide(
     const lists = await Promise.all(
       own.get(day)!.map((ownDay) => readOwnDay(source, channelId, ownDay, uses.get(ownDay)!)),
     );
-
-    if (lists.every((list) => list === undefined)) {
-      return undefined;
-    }
-
+    const all = lists.flat();
     const { from, to } = bounds.get(day)!;
-    // The programme already on air as the guide begins, too — which a source
-    // on the guide's calendar would have in its first day, and which
-    // `clampToWindow` drops alike from either.
-    const first = day === days[0];
 
-    return lists
-      .flatMap((list) => list ?? [])
-      .filter((programme) => {
-        const start = programme.start.getTime();
+    return {
+      own: all.filter(({ start }) => start.getTime() >= from && start.getTime() < to),
+      earlier: day === days[0] ? startingBefore(from, all) : [],
+    };
+  };
 
-        return (
-          start < to &&
-          (start >= from ||
-            (first && programme.stop !== undefined && programme.stop.getTime() > from))
-        );
-      });
+  /**
+   * One site's listing as the guide opens: what it has of the first day and, up
+   * to where that begins, of the day before — whose word on anything later is
+   * the older one.
+   *
+   * Only out of the cache: an earlier run left that day there, or nothing did.
+   */
+  const readOpening = async (
+    source: ChannelSource,
+    channelId: string,
+    { own, earlier }: SourceDay,
+  ): Promise<XmltvProgramme[]> => {
+    const [first] = daysCovering([startDay], timeZone, zoneOf(source.config));
+    const eve = await readEntry(source, channelId, addDays(first!, -1));
+    const day = [...earlier, ...own];
+    const begins = Math.min(...day.map(({ start }) => start.getTime()));
+    const lists = [day, startingBefore(begins, eve)];
+
+    // Merged into the first, under a strategy that merges days: what it begins
+    // with may be in the one before as well, some minutes earlier.
+    return listStrategy === 'concat'
+      ? lists.flat()
+      : lists.reduce<XmltvProgramme[]>((all, list) => mergeInto(all, list, match), []);
   };
 
   /**
@@ -997,7 +1054,12 @@ export async function prepareGuide(
   const plan = registry.flatMap((entry) => reading.map((day) => ({ entry, day })));
   const lastDay = reading[reading.length - 1];
 
-  /** One channel-day, as its covering sites have it — priority order kept. */
+  /**
+   * One channel-day, as its covering sites have it: a list of each, priority
+   * order kept. For the day the guide opens with, what they have from `before`
+   * it as well, unless the `own` listing of one of them has begun by then: that
+   * one says what is on.
+   */
   const readChannelDay = async ({
     entry,
     day,
@@ -1007,13 +1069,16 @@ export async function prepareGuide(
   }): Promise<{
     entry: RegistryEntry;
     day: string;
-    lists: XmltvProgramme[][];
-    sites: string[];
+    own: XmltvProgramme[][];
+    before: XmltvProgramme[][] | undefined;
   }> => {
     // A derived channel reads what it shifts. Its source's rows rather than its
     // source's *output*, so the lists stay separate and the merging below does
     // for the derived channel exactly what it does for the channel it shifts.
     const { source: read, offsetMs } = entry.derivedFrom ?? { source: entry, offsetMs: 0 };
+    // When the guide begins, in the times of what is read: a channel an hour
+    // behind its source opens with what that had on an hour before.
+    const opens = windowStart - offsetMs;
 
     // The covering sites' entries for this day are read in parallel — each
     // site's own say over its own programmes applied before they meet anyone
@@ -1023,19 +1088,32 @@ export async function prepareGuide(
     const cached = await Promise.all(
       read.sources.map((source) => readSource(source, read.xmltvId, day)),
     );
+    // What is on as the guide begins as well, of a site on another calendar: the
+    // days read for this one have it, and the day before may go unread.
+    const listed = cached.map(({ own, earlier }) => [
+      ...earlier.filter(({ stop }) => stop !== undefined && stop.getTime() > windowStart),
+      ...own,
+    ]);
+    const begun = listed.some((list) => list.some(({ start }) => start.getTime() <= opens));
+    const shown = (list: XmltvProgramme[]): XmltvProgramme[] =>
+      clamped(offsetMs === 0 ? list : shiftProgrammes(list, offsetMs, entry.xmltvId));
 
-    const lists: XmltvProgramme[][] = [];
-    /** Whose each list is, in step with them. */
-    const sites: string[] = [];
-
-    for (const [index, mine] of cached.entries()) {
-      if (mine !== undefined) {
-        lists.push(clamped(offsetMs === 0 ? mine : shiftProgrammes(mine, offsetMs, entry.xmltvId)));
-        sites.push(read.sources[index]!.config.site);
-      }
+    if (day !== openingDay || begun) {
+      return { entry, day, own: listed.map(shown), before: undefined };
     }
 
-    return { entry, day, lists, sites };
+    const opening = await Promise.all(
+      read.sources.map(async (source, index) =>
+        shown(await readOpening(source, read.xmltvId, cached[index]!)),
+      ),
+    );
+
+    return {
+      entry,
+      day,
+      own: opening.map((list) => startingFrom(windowStart, list)),
+      before: opening.map((list) => startingBefore(windowStart, list)),
+    };
   };
 
   async function* batches(): AsyncGenerator<GuideBatch> {
@@ -1118,17 +1196,12 @@ export async function prepareGuide(
       },
     });
 
-    for await (const { entry, day, lists, sites } of readAhead(
-      plan,
-      Math.max(1, options.readAhead ?? DEFAULT_READ_AHEAD),
-      readChannelDay,
-    )) {
-      // Between channel-days, which is as often as this has anything to say:
-      // a cancelled merge stops here rather than finishing a document nobody
-      // is going to keep. The reads already in the window settle into their
-      // slots and are dropped with it.
-      options.signal?.throwIfAborted();
-
+    /** One day of a channel, a list a site, folded into what is held of the one before. */
+    const fold = (
+      entry: RegistryEntry,
+      lists: XmltvProgramme[][],
+      watch = (origin: MergeOrigin): MergeWatch => watching(entry.xmltvId, origin),
+    ): void => {
       if (listStrategy === 'merge') {
         // Whose each programme is, for a channel more than one site covers —
         // from the first list on, and on a day only one of them answered for,
@@ -1143,7 +1216,9 @@ export async function prepareGuide(
             list,
             match,
             // Made only where it is kept: one source's channel pays nothing.
-            several ? watching(entry.xmltvId, { site: sites[index]!, sites: origins }) : undefined,
+            several
+              ? watch({ site: entry.sources[index]!.config.site, sites: origins })
+              : undefined,
           );
         }
       } else if (listStrategy === 'backfill') {
@@ -1170,6 +1245,32 @@ export async function prepareGuide(
           (a, b) => a.start.getTime() - b.start.getTime(),
         );
       }
+    };
+
+    for await (const { entry, day, own, before } of readAhead(
+      plan,
+      Math.max(1, options.readAhead ?? DEFAULT_READ_AHEAD),
+      readChannelDay,
+    )) {
+      // Between channel-days, which is as often as this has anything to say:
+      // a cancelled merge stops here rather than finishing a document nobody
+      // is going to keep. The reads already in the window settle into their
+      // slots and are dropped with it.
+      options.signal?.throwIfAborted();
+
+      /** What began before the guide, as the day before has it. */
+      let earlier: ReadonlySet<XmltvProgramme> | undefined;
+
+      if (before !== undefined) {
+        // As a day of its own, for the first day's to join as any day's join
+        // those of the one before. What its sources made of each other goes
+        // unsaid: it is no day of the guide. What the first day's make of it is
+        // said, as at any midnight.
+        fold(entry, before, (origin) => ({ origin }));
+        earlier = new Set(pending);
+      }
+
+      fold(entry, own);
 
       // Anything starting before the day just folded in: no later day can
       // reasonably claim it, so it is done.
@@ -1197,6 +1298,21 @@ export async function prepareGuide(
       }
 
       for (const [index, programme] of ready.entries()) {
+        // What follows it on this channel: the next one out, or — for the last
+        // of this batch — the first one still being held. Which is what the day
+        // held back is for, over and above the merging it was added for.
+        const next = ready[index + 1] ?? pending[0];
+
+        // Over as the guide begins, or not known to be on still. Asked here,
+        // once every site has said when it ends and the next one is known. One
+        // the first day has as well was made anew by the merge, and stays.
+        if (
+          earlier?.has(programme) &&
+          (stopOf(programme, next)?.getTime() ?? windowStart) <= windowStart
+        ) {
+          continue;
+        }
+
         // A magazine block published beside the programmes inside it. Dropped
         // before anything else looks at it: it is not overrunning the next
         // programme — which is what `clipOverlaps` fixes — it is describing the
@@ -1208,10 +1324,7 @@ export async function prepareGuide(
           continue;
         }
 
-        // What follows it on this channel: the next one out, or — for the last
-        // of this batch — the first one still being held. Which is what the day
-        // held back is for, over and above the merging it was added for.
-        const finished = finish(programme, ready[index + 1] ?? pending[0], entry.xmltvId);
+        const finished = finish(programme, next, entry.xmltvId);
 
         if (finished === undefined) {
           continue;

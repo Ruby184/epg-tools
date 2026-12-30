@@ -2139,7 +2139,8 @@ describe('grabbing', () => {
           const driver = new MemoryCacheDriver();
 
           driver.prune = async ({ before }) => {
-            expect(before).toBe('2026-07-17');
+            // Not today: what is on as today begins is in the day before.
+            expect(before).toBe('2026-07-16');
             written.push(stdout.text.endsWith('</tv>'));
 
             throw new Error('EACCES: permission denied, unlink');
@@ -2301,7 +2302,18 @@ describe('grabbing', () => {
     // ValidateGrabber reports `notadditive` when they disagree.
     const dir = await tempDir();
     const configFile = await configured(dir);
-    const epg = config(dir);
+    const epg = config(dir, {
+      sites: [
+        {
+          ...site('one.example.tv'),
+          // The film across midnight between them, too, which only one may have.
+          parseDay: ({ day, at, programme }) => [
+            programme(at('06:00'), `day ${day}`).stop(at('23:00')),
+            programme(at('23:00'), `film ${day}`).stop(at('25:30')),
+          ],
+        },
+      ],
+    });
     const args = ['--config-file', configFile, '--quiet'];
 
     const both = await run(epg, [...args, '--offset', '1', '--days', '2']);
@@ -2311,7 +2323,7 @@ describe('grabbing', () => {
     const starts = (xml: string): string[] =>
       [...xml.matchAll(/<programme start="([^"]+)"/g)].map((m) => m[1] as string);
 
-    expect(starts(both.stdout)).toHaveLength(2);
+    expect(starts(both.stdout)).toHaveLength(4);
     expect([...starts(first.stdout), ...starts(second.stdout)].sort()).toEqual(
       starts(both.stdout).sort(),
     );

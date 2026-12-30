@@ -8,7 +8,7 @@ import {
   wallTimeIn,
 } from '../src/core/days.js';
 import { XmltvDateError } from '../src/xmltv/main.js';
-import { siteDayZone, siteWindow } from '../src/grabber/site.js';
+import { earliestDay, siteDayZone, siteWindow } from '../src/grabber/site.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 
 const BRATISLAVA = 'Europe/Bratislava';
@@ -146,11 +146,11 @@ describe('the days of another calendar a run covers', () => {
   });
 });
 
-describe('the days a run asks a site for', () => {
-  /** Only what the window reads of a site: which calendar it keeps. */
-  const keeping = (dayZone: string): SiteConfig<unknown> =>
-    ({ site: 'example.com', dayZone }) as SiteConfig<unknown>;
+/** Only what the window reads of a site: which calendar it keeps. */
+const keeping = (dayZone: string): SiteConfig<unknown> =>
+  ({ site: 'example.com', dayZone }) as SiteConfig<unknown>;
 
+describe('the days a run asks a site for', () => {
   it('reaches back a day while that day is still the source’s today', () => {
     // Half past midnight in Bratislava, 22:30 on the 16th in UTC.
     const now = new Date('2026-07-16T22:30:00.000Z');
@@ -199,5 +199,18 @@ describe('the days a run asks a site for', () => {
     expect(siteWindow(keeping('Mars/Olympus'), '2026-07-17', 1, BRATISLAVA)).toEqual([
       '2026-07-17',
     ]);
+  });
+});
+
+describe('the first day a guide reads', () => {
+  it.each([
+    // The day after the clocks went forward: midnight in London is 23:00 on the
+    // 29th by UTC, so what is on then may be in the 28th's entry.
+    ['2026-03-30', '2026-03-28'],
+    ['2026-07-15', '2026-07-13'],
+    ['2026-10-26', '2026-10-25'],
+    ['2026-01-15', '2026-01-14'],
+  ])('is the one before those that cover %s', (day, first) => {
+    expect(earliestDay([keeping('utc')], day, 'Europe/London')).toBe(first);
   });
 });

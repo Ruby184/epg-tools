@@ -1611,10 +1611,10 @@ with nothing to say about it, one that throws for a date outside the timetable i
 keeps, has nothing there, and the day after is noted as maybe short of its first
 hours — as it is after a day of the window the grid failed for. What is wrong
 with a slot written past midnight is said by the day that files it, and not at
-all where that day is not written. A guide that begins at midnight starts
-with what starts from then: a slot that began the evening before and is still on
-is not in it, as with any source whose listings do not repeat the programme
-spanning midnight.
+all where that day is not written. A slot that began the evening before the
+window and is still on as it begins is in the guide once an earlier run has
+cached that evening, as [with any
+source](./configuration.md#across-the-day-boundary).
 
 **What cannot be placed is left out and said**, once a pass however many
 channel-days the grid gives it for: a slot with no title, an `at` that is no time

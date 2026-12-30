@@ -56,8 +56,10 @@ export interface EpgCacheConfig {
   driver?: CacheDriverName | CacheDriverFactory;
   staleness?: Partial<StalenessPolicy>;
   /**
-   * Remove cached days older than today after a grab — in a `build`, once its
-   * guide is written. Defaults to true.
+   * Remove cached days older than yesterday after a grab — in a `build`, once
+   * its guide is written. Defaults to true.
+   *
+   * Yesterday stays, for what is still on as today begins.
    */
   prune?: boolean;
   /**

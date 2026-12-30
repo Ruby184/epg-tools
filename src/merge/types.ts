@@ -360,9 +360,9 @@ export interface MergeOptions {
    */
   clipOverlaps?: boolean;
   /**
-   * Leave out programmes that start outside the guide's own window. Off by
-   * default: a source that hands back a few hours past the last day is giving
-   * you something, not making a mistake.
+   * Leave out programmes that start outside the guide's own window, the one
+   * still on as it begins included. Off by default: a source that hands back a
+   * few hours past the last day is giving you something, not making a mistake.
    */
   clampToWindow?: boolean;
   /**

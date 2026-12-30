@@ -2107,6 +2107,25 @@ describe('epg', () => {
     expect(moved.stderr).toContain('Unknown command: prune — it is epg cache prune now');
   });
 
+  it('keeps yesterday where no day is named, for what is on as today begins', async () => {
+    const dir = await tempDir();
+    const config = await plainConfig(dir);
+
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-07-16T12:00:00Z') });
+
+    try {
+      await run(['build', '--config', config, '--quiet', '--offset', '-2', '--days', '3']);
+
+      const { code, stdout } = await run(['cache', 'prune', '--config', config]);
+
+      expect(code).toBe(0);
+      // Of the 14th, 15th and 16th, the first.
+      expect(stdout).toBe('Pruned 1 cached entry before 2026-07-15\n');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('merges from the cache without grabbing', async () => {
     const dir = await tempDir();
     const config = await plainConfig(dir);

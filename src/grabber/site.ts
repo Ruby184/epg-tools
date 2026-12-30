@@ -10,7 +10,7 @@
 import { DEFAULT_STALENESS } from '../cache/main.js';
 import type { StalenessPolicy } from '../cache/types.js';
 import { sameClock } from '../xmltv/zone.js';
-import { dayIn, dayRange, daysCovering, resolveTimeZone } from '../core/days.js';
+import { addDays, dayIn, dayRange, daysCovering, resolveTimeZone } from '../core/days.js';
 import { errorMessage } from '../core/error.js';
 import { resolveBatching, type ResolvedBatching } from './planner.js';
 import { LABELS } from './labels.js';
@@ -504,10 +504,10 @@ export function siteWindow(
 }
 
 /**
- * The first day a run still needs of any of its sites — `day` on the run's own
- * calendar, or earlier where a site keeping another calendar starts its window
- * the day before, which a prune must not take even once it is no longer asked
- * for.
+ * The first day a guide starting on `day` reads of any of its sites, which a
+ * prune must not take: the day before, for what is still on as `day` begins —
+ * on the run's own calendar, or as a site keeping another has it, which may
+ * start a day earlier still.
  */
 export function earliestDay(
   sites: readonly AnySiteConfig[],
@@ -517,7 +517,7 @@ export function earliestDay(
   let earliest = day;
 
   for (const site of sites) {
-    const first = siteWindow(site, day, 1, timeZone)[0]!;
+    const first = addDays(siteWindow(site, day, 1, timeZone)[0]!, -1);
 
     if (first < earliest) {
       earliest = first;

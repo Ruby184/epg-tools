@@ -660,16 +660,16 @@ describe('offset', () => {
     const fetchedDays: string[] = [];
     const epgConfig = config(dir, { sites: [site(fetchedDays)], days: 2 });
 
-    await runGrab(epgConfig, { now: NOW, offset: -1 });
+    await runGrab(epgConfig, { now: NOW, offset: -2 });
 
-    expect(fetchedDays).toEqual([YESTERDAY, TODAY]);
+    expect(fetchedDays).toEqual(['2026-07-15', YESTERDAY]);
 
-    // Yesterday is inside the window, so the post-grab prune must spare it —
+    // The 15th is inside the window, so the post-grab prune must spare it —
     // and it must still be readable back out of the cache.
-    const xml = await collect(guideStream(epgConfig, { now: NOW, offset: -1 }));
+    const xml = await collect(guideStream(epgConfig, { now: NOW, offset: -2 }));
 
+    expect(xml).toContain(`start="20260715060000`);
     expect(xml).toContain(`start="20260716060000`);
-    expect(xml).toContain(`start="20260717060000`);
   });
 
   it.each([
@@ -714,7 +714,8 @@ describe('offset', () => {
     const cache = await createCacheStore(epgConfig);
     const pruned = vi.spyOn(cache, 'prune');
 
-    // Still the 16th in New York, whose 15th begins on the 14th in Pago Pago.
+    // Still the 16th in New York. A guide from its 15th reads the 14th as well,
+    // for what is on as it begins, and that begins on the 13th in Pago Pago.
     await run(epgConfig, {
       now: new Date('2026-07-17T02:00:00.000Z'),
       offset: -1,
@@ -722,7 +723,7 @@ describe('offset', () => {
       cache,
     });
 
-    expect(pruned.mock.calls).toEqual([[{ before: '2026-07-14' }]]);
+    expect(pruned.mock.calls).toEqual([[{ before: '2026-07-13' }]]);
   });
 
   it('applies the same window to the grab and the merge', async () => {
@@ -737,6 +738,62 @@ describe('offset', () => {
     expect(fetchedDays).toEqual(['2026-07-19']);
     expect(xml).toContain('start="20260719060000');
     expect(xml).not.toContain('start="20260717');
+  });
+});
+
+describe('what is on as the window begins', () => {
+  /** A day at six and a film across midnight, each filed under the day it starts. */
+  function films(fetchedDays: string[] = []): SiteConfig<unknown> {
+    return {
+      ...site(fetchedDays),
+      parseDay({ day, at, programme }) {
+        return [
+          programme(at('06:00'), `day ${day}`).stop(at('23:00')),
+          programme(at('23:00'), `film ${day}`).stop(at('25:30')),
+        ];
+      },
+    };
+  }
+
+  const titles = async (dir: string): Promise<(string | undefined)[]> =>
+    parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8')).programmes.map(
+      (programme) => programme.title[0]?.value,
+    );
+
+  it.each([
+    ['build', build],
+    [
+      'runGrab and runMerge',
+      async (epgConfig: EpgConfig, options: { now: Date }) => {
+        await runGrab(epgConfig, options);
+        await runMerge(epgConfig, options);
+      },
+    ],
+  ])('is in the guide of every run once an earlier one cached it, in %s', async (_name, run) => {
+    const dir = await tempDir();
+    const fetchedDays: string[] = [];
+    const epgConfig = config(dir, { sites: [films(fetchedDays)] });
+
+    // The first run ever has nothing of the day before, and asks for nothing of it.
+    await run(epgConfig, { now: new Date(`${YESTERDAY}T12:00:00.000Z`) });
+    expect(await titles(dir)).toEqual([`day ${YESTERDAY}`, `film ${YESTERDAY}`]);
+
+    // The next day's does, and so does the one after it that day: the prune
+    // between them leaves yesterday.
+    for (let time = 1; time <= 2; time++) {
+      await run(epgConfig, { now: NOW });
+      expect(await titles(dir)).toEqual([`film ${YESTERDAY}`, `day ${TODAY}`, `film ${TODAY}`]);
+    }
+
+    expect(new Set(fetchedDays)).toEqual(new Set([YESTERDAY, TODAY]));
+
+    // And the day after that, yesterday goes.
+    await run(epgConfig, { now: new Date(`${TOMORROW}T12:00:00.000Z`) });
+    expect(await titles(dir)).toEqual([`film ${TODAY}`, `day ${TOMORROW}`, `film ${TOMORROW}`]);
+    expect(await readdir(join(dir, 'cache', 'example.com', 'one.example'))).toEqual([
+      `${TODAY}.ndjson`,
+      `${TOMORROW}.ndjson`,
+    ]);
   });
 });
 
@@ -1157,7 +1214,25 @@ describe('a run with a time zone', () => {
       ]);
     });
 
-    it('reads only the days the window covers, each once', async () => {
+    it('has what the day before the window ran on into, once a run cached it', async () => {
+      const dir = await tempDir();
+      const epgConfig = config(dir, { sites: [lateNights], timeZone: 'UTC' });
+
+      await build(epgConfig, { now: new Date(`${YESTERDAY}T12:00:00.000Z`) });
+      // Twice, since the first of them prunes.
+      await build(epgConfig, { now: NOW });
+      await build(epgConfig, { now: NOW });
+
+      const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+      // Five in the morning on the 17th there, filed under the 16th.
+      expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'late 2026-07-16',
+        'evening 2026-07-17',
+      ]);
+    });
+
+    it('reads the days the window covers and the one before them, each once', async () => {
       const dir = await tempDir();
       const epgConfig = config(dir, { sites: [lateNights], days: 2, timeZone: 'UTC' });
       const store = await createCacheStore(epgConfig);
@@ -1180,8 +1255,9 @@ describe('a run with a time zone', () => {
 
       await build(epgConfig, { now: NOW, cache: watched });
 
-      // What the grab fetched, and not the day either side of it.
-      expect(read.toSorted()).toEqual(['2026-07-17', '2026-07-18', '2026-07-19']);
+      // What the grab fetched, with the day before it for what is on as the
+      // window begins, and not the day after.
+      expect(read.toSorted()).toEqual(['2026-07-16', '2026-07-17', '2026-07-18', '2026-07-19']);
     });
   });
 
@@ -1221,9 +1297,11 @@ describe('a run with a time zone', () => {
 
       const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
 
-      // The small hours of the 17th come from the UTC 16th; the 17th's own
-      // late programme is the 18th there, and outside the window.
+      // The small hours of the 17th come from the UTC 16th, and with them its
+      // evening, on until they begin; the 17th's own late programme is the 18th
+      // there, and outside the window.
       expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'evening 2026-07-16',
         'small hours after 2026-07-16',
         'evening 2026-07-17',
       ]);
@@ -1317,6 +1395,7 @@ describe('a run with a time zone', () => {
       const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
 
       expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'evening 2026-07-16',
         'small hours after 2026-07-16',
         'evening 2026-07-17',
       ]);
@@ -1505,12 +1584,12 @@ describe('cancellation', () => {
     const cache = new CacheManager({
       driver: new FsNdjsonCacheDriver({ dir: join(dir, 'cache') }),
     });
-    const stale = { site: 'example.com', channelId: 'one.example', day: YESTERDAY };
+    const stale = { site: 'example.com', channelId: 'one.example', day: '2026-07-10' };
 
     await cache.write(stale, [
       {
         channel: 'one.example',
-        start: XmltvDate.from(new Date(`${YESTERDAY}T06:00:00.000Z`)),
+        start: XmltvDate.from(new Date(`${stale.day}T06:00:00.000Z`)),
         title: [{ value: 'old' }],
       },
     ]);
@@ -2456,7 +2535,7 @@ describe('a cache that cannot be read or made', () => {
     expect(warnings).toEqual([
       expect.stringMatching(
         new RegExp(
-          `^example\\.com: one\\.example ${TODAY}: removed from the cache, its programmes unreadable \\(.+\\) — the day is grabbed again by the next run$`,
+          `^example\\.com: one\\.example ${TODAY}: removed from the cache, its programmes unreadable \\(.+\\) — the day is grabbed again by the next run that covers it$`,
         ),
       ),
     ]);

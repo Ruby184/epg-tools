@@ -626,13 +626,14 @@ describe('serveGuide', () => {
 
     await (await fetch(server.url)).text();
 
-    // 200 keys over one day, so several questions rather than one of 200.
+    // 200 keys over one day, and as many of the day before for what is on as it
+    // begins, so several questions rather than one of 400.
     expect(asked.length).toBeGreaterThan(1);
     expect(Math.max(...asked)).toBeLessThanOrEqual(64);
     // And bounded: not every batch started at once.
     expect(mostOpenAtOnce).toBeLessThanOrEqual(8);
     // Every key still answered for, in order — the fingerprint depends on it.
-    expect(asked.reduce((sum, n) => sum + n, 0)).toBe(ids.length);
+    expect(asked.reduce((sum, n) => sum + n, 0)).toBe(2 * ids.length);
   });
 
   it('does not settle the validator until the whole window has', async () => {

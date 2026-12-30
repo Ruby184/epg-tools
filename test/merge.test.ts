@@ -2394,6 +2394,562 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     });
   });
 
+  describe('what is on as the guide begins', () => {
+    const BEFORE = '2026-01-14';
+    const site = makeSite('site-a.sk', [{ xmltvId: 'X', siteId: 'a-x' }]);
+
+    /** A programme by day of January and time of day: `'14 23:30'`. */
+    const on = (start: string, stop: string | undefined, title: string, lang?: string) => {
+      const at = (time: string) => `2026-01-${time.replace(' ', 'T')}:00Z`;
+
+      return prog(
+        'X',
+        at(start),
+        title,
+        lang,
+        stop === undefined ? {} : { stop: XmltvDate.from(new Date(at(stop))) },
+      );
+    };
+
+    /**
+     * The guide of the 15th, out of what a site has of the 14th and of the 15th:
+     * a line a programme, with the channel's id before it where that is not `X`.
+     */
+    const guide = async (
+      before: XmltvProgramme[] | undefined,
+      day: XmltvProgramme[] | undefined,
+      options: Partial<BuildGuideOptions> = {},
+    ): Promise<string[]> => {
+      const output = await generate({
+        sites: [site],
+        cache: createFakeCache({
+          ...(before ? { [`site-a.sk|X|${BEFORE}`]: before } : {}),
+          ...(day ? { [`site-a.sk|X|${DAY}`]: day } : {}),
+        }),
+        days: 1,
+        startDay: DAY,
+        now: NOW,
+        ...options,
+      });
+      const time = (stamp: string | undefined) =>
+        stamp?.replace(/^\d{6}(\d\d)(\d\d)(\d\d)\d\d.*/, '$1 $2:$3') ?? 'no stop';
+
+      return [
+        ...output.matchAll(
+          /<programme start="([^"]*)"(?: stop="([^"]*)")? channel="([^"]*)"[^>]*>\s*<title[^>]*>([^<]*)/g,
+        ),
+      ].map(
+        ([, start, stop, channel, title]) =>
+          `${channel === 'X' ? '' : `${channel} `}${time(start)} – ${time(stop)} ${title}`,
+      );
+    };
+
+    /** The same guide of two sites, each by what it has of the 14th and of the 15th. */
+    const guideOfTwo = (
+      first: [before: XmltvProgramme[], day: XmltvProgramme[]],
+      second: [before: XmltvProgramme[], day: XmltvProgramme[]],
+      options: Partial<BuildGuideOptions> = {},
+    ): Promise<string[]> =>
+      guide(undefined, undefined, {
+        sites: [siteA, siteB],
+        cache: createFakeCache({
+          [`site-a.sk|X|${BEFORE}`]: first[0],
+          [`site-a.sk|X|${DAY}`]: first[1],
+          [`site-b.com|X|${BEFORE}`]: second[0],
+          [`site-b.com|X|${DAY}`]: second[1],
+        }),
+        ...options,
+      });
+
+    const news = on('14 22:00', '14 23:30', 'News');
+    const film = on('14 23:30', '15 01:10', 'Film');
+    const night = on('15 01:10', '15 06:00', 'Night');
+    const morning = on('15 06:00', '15 12:00', 'Morning');
+    const fromFilmOn = [
+      '14 23:30 – 15 01:10 Film',
+      '15 01:10 – 15 06:00 Night',
+      '15 06:00 – 15 12:00 Morning',
+    ];
+
+    const strategies: NonNullable<BuildGuideOptions['merge']>[] = [
+      {},
+      { programmeStrategy: 'backfill' },
+      { programmeStrategy: 'concat' },
+      { channelStrategy: 'first-wins' },
+      { channelStrategy: 'keep-all' },
+    ];
+    /** The same site with its days on a clock five hours behind the guide's. */
+    const newYork: SiteConfig<unknown> = { ...site, dayZone: 'America/New_York' };
+
+    it.each(strategies)(
+      'is in it once, however the source draws its days, under %j',
+      async (merge) => {
+        // Filed under the day it starts.
+        expect(await guide([news, film], [night, morning], { merge })).toEqual(fromFilmOn);
+        // A day from six to six, with the whole night in the day before.
+        expect(await guide([news, film, night], [morning], { merge })).toEqual(fromFilmOn);
+        // One that says what spans midnight in both days.
+        expect(await guide([news, film], [film, night, morning], { merge })).toEqual(fromFilmOn);
+        // And one that lists them in no order.
+        expect(await guide([film, news], [night, film, morning], { merge })).toEqual(fromFilmOn);
+      },
+    );
+
+    it.each(strategies)(
+      'is in it once from a site on another calendar, under %j',
+      async (merge) => {
+        // Over two days, the second of which reads the first one's entries again.
+        expect(
+          await guide([news, film, night], [morning], { merge, days: 2, sites: [newYork] }),
+        ).toEqual(fromFilmOn);
+        // With nothing of the first, whose entries have the second's too.
+        expect(
+          await guide(undefined, [on('16 01:00', '16 03:00', 'Film')], {
+            merge,
+            days: 2,
+            sites: [newYork],
+          }),
+        ).toEqual(['16 01:00 – 16 03:00 Film']);
+        // For a channel an hour behind it, which opens with the news.
+        expect(
+          await guide([news, film, night], undefined, {
+            merge,
+            sites: [newYork],
+            derived: [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
+          }),
+        ).toEqual([
+          ...fromFilmOn.slice(0, 2),
+          'X.plus1 14 23:00 – 15 00:30 News',
+          'X.plus1 15 00:30 – 15 02:10 Film',
+          'X.plus1 15 02:10 – 15 07:00 Night',
+        ]);
+      },
+    );
+
+    it.each([{}, { programmeStrategy: 'backfill' }] as const)(
+      'is followed once by what both days have, under %j',
+      async (merge) => {
+        expect(await guide([news, film, night], [night, morning], { merge })).toEqual(fromFilmOn);
+      },
+    );
+
+    // Not `keep-all`, which refuses to shift a channel that two sites have.
+    it.each(strategies.slice(0, -1))(
+      'is the same however two sites draw their days, unless one has begun by then, under %j',
+      async (merge) => {
+        /** Each programme under the day it starts. */
+        const filed = {
+          dayZone: 'UTC',
+          before: [news, film],
+          day: [night, morning],
+          /** Whether the 15th says what is on by midnight. */
+          begun: false,
+        };
+        const ways = [
+          filed,
+          // From six to six, by the guide's clock and by one an hour ahead of it.
+          { dayZone: 'UTC', before: [news, film, night], day: [morning], begun: false },
+          {
+            dayZone: 'Europe/Bratislava',
+            before: [news, film, night],
+            day: [morning],
+            begun: false,
+          },
+          // Running on into what the next one says again.
+          { dayZone: 'UTC', before: [news, film, night], day: [night, morning], begun: false },
+          // With what spans midnight in both.
+          { dayZone: 'UTC', before: [news, film], day: [film, night, morning], begun: true },
+          // By clocks on which one day has the evening and the night.
+          { dayZone: 'America/New_York', before: [news, film, night], day: [morning], begun: true },
+          { dayZone: 'Asia/Tokyo', before: [], day: [news, film, night, morning], begun: true },
+        ];
+        /** The same as the second site has it: two minutes on, by names of its own. */
+        const theirs = (programme: XmltvProgramme): XmltvProgramme => ({
+          ...programme,
+          start: XmltvDate.from(new Date(programme.start.getTime() + 120_000)),
+          stop: XmltvDate.from(new Date(programme.stop!.getTime() + 120_000)),
+          title: [{ value: `Their ${programme.title[0]!.value}` }],
+        });
+        const from = (
+          startDay: string,
+          days: number,
+          first: typeof filed,
+          second: typeof filed,
+        ): Promise<string[]> =>
+          guideOfTwo(
+            [first.before, first.day],
+            [second.before.map(theirs), second.day.map(theirs)],
+            {
+              merge,
+              startDay,
+              days,
+              sites: [
+                { ...siteA, dayZone: first.dayZone },
+                { ...siteB, dayZone: second.dayZone },
+              ],
+              derived: [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
+            },
+          );
+        // What a guide from the day before has of that midnight on.
+        const midnight = (await from(BEFORE, 2, filed, filed)).filter(
+          (line) => !/ – (?:14 |15 00:00)/.test(line),
+        );
+
+        for (const [index, first] of ways.entries()) {
+          for (const [other, second] of ways.entries()) {
+            // Where a site has said what is on by midnight, that is what `X` opens
+            // with: only the channel an hour behind it looks further back then.
+            const compared = first.begun || second.begun ? /^X\.plus1 / : /^/;
+
+            expect(
+              (await from(DAY, 1, first, second)).filter((line) => compared.test(line)),
+              `way ${index} beside way ${other}`,
+            ).toEqual(midnight.filter((line) => compared.test(line)));
+          }
+        }
+      },
+    );
+
+    it.each(strategies)(
+      'is followed by what the day itself has, where the one before has it otherwise, under %j',
+      async (merge) => {
+        // As it was planned then, by a source whose days run on into the next.
+        const planned = [on('15 01:10', '15 03:00', 'Repeat'), on('15 03:00', '15 06:00', 'Loop')];
+
+        expect(await guide([news, film, ...planned], [night, morning], { merge })).toEqual(
+          fromFilmOn,
+        );
+        // From before midnight on, for a channel an hour behind.
+        expect(
+          await guide(
+            [news, on('14 23:40', '15 01:10', 'Concert'), ...planned],
+            [film, night, morning],
+            { merge, derived: [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }] },
+          ),
+        ).toEqual([
+          ...fromFilmOn,
+          'X.plus1 14 23:00 – 15 00:30 News',
+          'X.plus1 15 00:30 – 15 02:10 Film',
+          'X.plus1 15 02:10 – 15 07:00 Night',
+          'X.plus1 15 07:00 – 15 13:00 Morning',
+        ]);
+      },
+    );
+
+    it('comes from the day before those that cover the guide’s first, on another calendar', async () => {
+      // The 15th begins on the 14th in New York, of which nothing is cached.
+      const cache = createFakeCache({
+        'site-a.sk|X|2026-01-13': [on('14 03:00', '15 02:00', 'Marathon')],
+      });
+
+      expect(await guide(undefined, undefined, { cache, sites: [newYork] })).toEqual([
+        '14 03:00 – 15 02:00 Marathon',
+      ]);
+    });
+
+    it('goes by when `fillStop` ends a programme that says no stop', async () => {
+      const bare = [on('14 22:00', undefined, 'News'), on('14 23:30', undefined, 'Film')];
+
+      expect(await guide(bare, [night])).toEqual([
+        '14 23:30 – 15 01:10 Film',
+        '15 01:10 – 15 06:00 Night',
+      ]);
+      // Six hours at most, so the evening's last one is over by midnight.
+      expect(await guide([on('14 17:30', undefined, 'Last')], [morning])).toEqual([
+        '15 06:00 – 15 12:00 Morning',
+      ]);
+      // And with nothing to go by, nothing is taken to be on.
+      expect(await guide(bare, [night], { merge: { fillStop: false } })).toEqual([
+        '15 01:10 – 15 06:00 Night',
+      ]);
+      expect(await guide(bare, undefined)).toEqual([]);
+      // Nor is what starts within the guide asked when it ends.
+      expect(
+        await guide([...bare, on('15 01:10', undefined, 'Night')], [morning], {
+          merge: { fillStop: false },
+        }),
+      ).toEqual(['15 01:10 – no stop Night', '15 06:00 – 15 12:00 Morning']);
+    });
+
+    it('is not one that others followed before the guide began, on another calendar', async () => {
+      // Which begins at midnight in New York, five in UTC, with most of the UTC
+      // night over.
+      expect(
+        await guide(
+          [on('14 23:30', undefined, 'News')],
+          [on('15 00:00', '15 04:30', 'Film'), morning],
+          { timeZone: 'America/New_York', sites: [{ ...site, dayZone: 'UTC' }] },
+        ),
+      ).toEqual(fromFilmOn.slice(2));
+    });
+
+    it('is in it once where the source’s two days are minutes apart', async () => {
+      expect(
+        await guide(
+          [news, on('14 23:58', '15 01:10', 'Film')],
+          [on('15 00:02', '15 01:10', 'Film'), night],
+        ),
+      ).toEqual(['15 00:02 – 15 01:10 Film', '15 01:10 – 15 06:00 Night']);
+      // As is what a day from six to six begins with.
+      expect(
+        await guide(
+          [film, on('15 01:10', '15 05:58', 'Night'), on('15 05:58', '15 12:00', 'Morning')],
+          [on('15 06:02', '15 12:00', 'Morning')],
+        ),
+      ).toEqual([
+        '14 23:30 – 15 01:10 Film',
+        '15 01:10 – 15 05:58 Night',
+        '15 06:02 – 15 12:00 Morning',
+      ]);
+      // And of two sites, one of which has it begin within the guide: it is in
+      // that one's day still, where neither says when it ends.
+      expect(
+        await guideOfTwo(
+          [[on('14 23:58', undefined, 'Film')], []],
+          [[], [on('15 00:02', undefined, 'Film')]],
+        ),
+      ).toEqual(['14 23:58 – no stop Film']);
+    });
+
+    it('is the part that is on, of a block listed beside its parts', async () => {
+      const block = on('14 20:00', '15 01:10', 'Block');
+      const opening = on('14 20:10', '14 22:00', 'Opening');
+
+      // Cut where its first part begins or, uncut, dropped for the parts inside it.
+      for (const merge of [{}, { clipOverlaps: false }]) {
+        expect(await guide([block, opening, news, film], [night], { merge })).toEqual(
+          fromFilmOn.slice(0, 2),
+        );
+      }
+    });
+
+    it('is all a channel an hour ahead has from before it, on another calendar too', async () => {
+      const early = [on('14 23:30', '15 00:20', 'Film'), on('15 00:20', '15 00:50', 'Clips')];
+
+      for (const dayZone of ['UTC', 'Europe/Bratislava']) {
+        expect(
+          await guide([news, ...early, on('15 00:50', '15 06:00', 'Night')], [morning], {
+            sites: [{ ...site, dayZone }],
+            derived: [{ xmltvId: 'X.minus1', from: 'X', offset: -60 }],
+          }),
+        ).toEqual([
+          '14 23:30 – 15 00:20 Film',
+          '15 00:20 – 15 00:50 Clips',
+          '15 00:50 – 15 06:00 Night',
+          '15 06:00 – 15 12:00 Morning',
+          'X.minus1 14 23:50 – 15 05:00 Night',
+          'X.minus1 15 05:00 – 15 11:00 Morning',
+        ]);
+      }
+    });
+
+    it('is there with nothing in the day itself, and is nothing with nothing left of the one before', async () => {
+      expect(await guide([news, film, night], undefined)).toEqual(fromFilmOn.slice(0, 2));
+      expect(await guide([news, film, night], [])).toEqual(fromFilmOn.slice(0, 2));
+      expect(await guide(undefined, [morning])).toEqual(fromFilmOn.slice(2));
+      // Over just as the guide begins, on either calendar.
+      for (const sites of [[site], [newYork]]) {
+        expect(await guide([on('14 22:00', '15 00:00', 'News')], [morning], { sites })).toEqual(
+          fromFilmOn.slice(2),
+        );
+      }
+    });
+
+    it('is left out of a guide clamped to its window, and the night after it is not', async () => {
+      expect(
+        await guide([news, film, night], [morning], { merge: { clampToWindow: true } }),
+      ).toEqual(fromFilmOn.slice(1));
+    });
+
+    it('is no gap to fill', async () => {
+      const merge = { fillGaps: { blockMs: 86_400_000, title: 'Nothing' } };
+
+      expect(await guide([news, film], [morning], { merge })).toEqual([
+        '14 23:30 – 15 01:10 Film',
+        '15 01:10 – 15 06:00 Nothing',
+        '15 06:00 – 15 12:00 Morning',
+        '15 12:00 – 16 00:00 Nothing',
+      ]);
+      // One with no end known is not in the guide, so the whole day is a gap.
+      expect(await guide([on('14 23:30', undefined, 'Film')], undefined, { merge })).toEqual([
+        '15 00:00 – 16 00:00 Nothing',
+      ]);
+    });
+
+    it('is left to the guide of the days before, for one that starts on a day to come', async () => {
+      const cache = createFakeCache({
+        [`site-a.sk|X|${DAY}`]: [morning, on('15 23:30', '16 01:10', 'Film')],
+        'site-a.sk|X|2026-01-16': [on('16 01:10', '16 06:00', 'Night')],
+      });
+      const today = await guide(undefined, undefined, { cache });
+      const tomorrow = await guide(undefined, undefined, { cache, startDay: '2026-01-16' });
+
+      expect(tomorrow).toEqual(['16 01:10 – 16 06:00 Night']);
+      // Which together are the guide of both.
+      expect([...today, ...tomorrow]).toEqual(
+        await guide(undefined, undefined, { cache, days: 2 }),
+      );
+      // On another calendar it is in the days that cover the first, which are read.
+      expect(
+        await guide(undefined, undefined, { cache, startDay: '2026-01-16', sites: [newYork] }),
+      ).toEqual(['15 23:30 – 16 01:10 Film', '16 01:10 – 16 06:00 Night']);
+      // And a guide of a day gone by has it.
+      expect(await guide([film], [night], { now: new Date('2026-01-17T05:00:00.000Z') })).toEqual(
+        fromFilmOn.slice(0, 2),
+      );
+    });
+
+    it('is one programme of every site that filed it under the day before', async () => {
+      const output = await generate({
+        sites: [siteA, siteB],
+        cache: createFakeCache({
+          [`site-a.sk|X|${BEFORE}`]: [on('14 23:30', '15 01:10', 'Nočný film', 'sk')],
+          [`site-b.com|X|${BEFORE}`]: [on('14 23:30', '15 01:10', 'Night film', 'en')],
+        }),
+        days: 1,
+        startDay: DAY,
+        now: NOW,
+      });
+
+      expect(output.match(/<programme/g)).toHaveLength(1);
+      expect(output).toContain('Nočný film');
+      expect(output).toContain('Night film');
+    });
+
+    it.each([{}, { programmeStrategy: 'backfill' }, { programmeStrategy: 'concat' }] as const)(
+      'is what the day itself has, where one of the sites has it begun, under %j',
+      async (merge) => {
+        // Two minutes later than the other, which has it and the night after it
+        // under the 14th.
+        const late = on('14 23:32', '15 01:12', 'Late film');
+
+        expect(await guideOfTwo([[news, film, night], [morning]], [[], [late]], { merge })).toEqual(
+          ['14 23:32 – 15 01:12 Late film', '15 06:00 – 15 12:00 Morning'],
+        );
+        // Begun with the guide, to the minute.
+        const clips = on('15 00:00', '15 01:10', 'Clips');
+
+        expect(await guideOfTwo([[film, night], [morning]], [[], [clips]], { merge })).toEqual([
+          '15 00:00 – 15 01:10 Clips',
+          '15 06:00 – 15 12:00 Morning',
+        ]);
+        // A block, of which the other has the parts.
+        const block = on('14 23:00', '15 06:00', 'Block');
+        const parts = [on('15 01:10', '15 03:00', 'One'), on('15 03:00', '15 06:00', 'Two')];
+
+        expect(await guideOfTwo([[film, ...parts], [morning]], [[], [block]], { merge })).toEqual([
+          '14 23:00 – 15 06:00 Block',
+          '15 06:00 – 15 12:00 Morning',
+        ]);
+      },
+    );
+
+    it('is one programme of a site that has the day begun with it and one on another calendar', async () => {
+      // Whose 14th has an hour of Bratislava's 15th.
+      const output = await generate({
+        sites: [siteA, { ...siteB, dayZone: 'UTC' }],
+        cache: createFakeCache({
+          [`site-a.sk|X|${DAY}`]: [on('14 22:30', '15 00:10', 'Nočný film', 'sk')],
+          [`site-b.com|X|${BEFORE}`]: [on('14 22:30', '15 00:10', 'Night film', 'en')],
+        }),
+        days: 1,
+        startDay: DAY,
+        now: NOW,
+        timeZone: 'Europe/Bratislava',
+      });
+
+      expect(output.match(/<programme/g)).toHaveLength(1);
+      expect(output).toContain('Nočný film');
+      expect(output).toContain('Night film');
+    });
+
+    it('is over by when any of the sites says so', async () => {
+      expect(
+        await guideOfTwo(
+          [[on('14 22:30', undefined, 'Film')], [morning]],
+          [[on('14 22:30', '14 23:15', 'Film')], []],
+        ),
+      ).toEqual(fromFilmOn.slice(2));
+    });
+
+    it.each([
+      ['says no stop', undefined],
+      ['says one', '15 01:10'],
+    ])('keeps nothing of another site’s out where it %s, under backfill', async (_name, stop) => {
+      expect(
+        await guideOfTwo(
+          [[on('14 22:00', stop, 'Film')], [morning]],
+          [[], [on('15 00:30', '15 02:00', 'Repeat'), on('15 02:00', '15 06:00', 'Loop')]],
+          { merge: { programmeStrategy: 'backfill' } },
+        ),
+      ).toEqual([
+        '14 22:00 – 15 00:30 Film',
+        '15 00:30 – 15 02:00 Repeat',
+        '15 02:00 – 15 06:00 Loop',
+        '15 06:00 – 15 12:00 Morning',
+      ]);
+    });
+
+    it('leaves what the sites made of the day before unsaid', async () => {
+      const report = collectEvents();
+      const block = on('14 20:00', '15 01:10', 'Block');
+      const opening = on('14 20:10', '14 22:00', 'Opening');
+
+      expect(
+        await guideOfTwo(
+          [[block, opening, news, on('14 23:40', '15 01:10', 'Film')], []],
+          // The same news, and the film ten minutes from the other's.
+          [[news, film], [night]],
+          { reporter: report.reporter },
+        ),
+      ).toEqual(['14 23:40 – 15 01:10 Film', '15 01:10 – 15 06:00 Night']);
+      expect(report.of('merge:unmatched')).toEqual([]);
+      expect(report.of('merge:summary')).toEqual([
+        expect.objectContaining({ combined: 0, nearMiss: 0, containers: 0, clipped: 0 }),
+      ]);
+    });
+
+    it('goes through its site’s transform as the day it was kept under', async () => {
+      const seen: string[] = [];
+      const watching: SiteConfig<unknown> = {
+        ...site,
+        transform(programme, { day }) {
+          seen.push(`${day} ${programme.title[0]!.value}`);
+
+          return programme;
+        },
+      };
+
+      await guide([news, film], [night], { sites: [watching] });
+
+      expect(seen).toEqual([`${DAY} Night`, `${BEFORE} News`, `${BEFORE} Film`]);
+    });
+
+    it('is asked of the day before only where the day itself begins later', async () => {
+      const daysRead = async (day: XmltvProgramme[]): Promise<string[]> => {
+        const read: string[] = [];
+        const cache = createFakeCache({ [`site-a.sk|X|${DAY}`]: day });
+
+        await guide(undefined, undefined, {
+          cache: {
+            ...cache,
+            read: (key) => {
+              read.push(key.day);
+
+              return cache.read(key);
+            },
+          },
+        });
+
+        return read;
+      };
+
+      expect(await daysRead([night])).toEqual([DAY, BEFORE]);
+      expect(await daysRead([on('15 00:00', '15 01:10', 'Film'), night])).toEqual([DAY]);
+      expect(await daysRead([film, night])).toEqual([DAY]);
+    });
+  });
+
   describe('cleaning up the output', () => {
     const NEXT_DAY = '2026-01-16';
 
@@ -3146,6 +3702,47 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
           'X.plus1 20260115013000',
         ]);
       });
+
+      it.each([
+        ['the guide’s calendar', undefined, 3],
+        // Where the 14th runs to five in the morning of the 15th.
+        ['another', 'America/New_York', 5],
+      ])(
+        'begins with what its source had on by its offset before the guide, on %s',
+        async (_name, dayZone, onTheFourteenth) => {
+          const listing = [
+            prog('X', '2026-01-14T22:15:00Z', 'News'),
+            prog('X', '2026-01-14T22:45:00Z', 'Film'),
+            prog('X', '2026-01-14T23:30:00Z', 'Late'),
+            prog('X', '2026-01-15T00:00:00Z', 'First'),
+            prog('X', '2026-01-15T00:30:00Z', 'Second'),
+          ];
+          const output = await guide(
+            [
+              { xmltvId: 'X.plus1', from: 'X', offset: 60 },
+              { xmltvId: 'X.minus1', from: 'X', offset: -60 },
+            ],
+            withDays({
+              'site-a.sk|X|2026-01-14': listing.slice(0, onTheFourteenth),
+              [`site-a.sk|X|${DAY}`]: listing.slice(onTheFourteenth),
+            }),
+            { sites: [dayZone === undefined ? site : { ...site, dayZone }] },
+          );
+
+          expect(aired(output)).toEqual([
+            'X 20260115000000',
+            'X 20260115003000',
+            // The film, on at eleven.
+            'X.plus1 20260114234500',
+            'X.plus1 20260115003000',
+            'X.plus1 20260115010000',
+            'X.plus1 20260115013000',
+            // Its first hour spills in front of the guide.
+            'X.minus1 20260114230000',
+            'X.minus1 20260114233000',
+          ]);
+        },
+      );
     });
   });
 
@@ -3197,8 +3794,12 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         now: NOW,
       });
 
-      // Every channel-day, each read once, in the order it is written.
-      expect(order).toEqual(CHANNELS.flatMap((id) => DAYS.map((day) => `${id} ${day}`)));
+      // Every channel-day, each read once, in the order it is written — and the
+      // day before a channel's first, once that is found to begin at ten.
+      expect(order).toEqual([
+        ...CHANNELS.flatMap((id) => DAYS.map((day) => `${id} ${day}`)),
+        ...CHANNELS.map((id) => `${id} 2026-01-14`),
+      ]);
       // And they overlapped: strictly serial reads are what this replaces.
       expect(peak()).toBeGreaterThan(1);
 

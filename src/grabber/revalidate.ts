@@ -57,9 +57,9 @@ export interface Validator {
   /**
    * The last day the request covered.
    *
-   * What a validator's lifetime hangs on: a run prunes cached days before its
-   * window, so the same comparison drops the validators whose channel-days have
-   * gone. One string, and no reverse index to keep.
+   * What a validator's lifetime hangs on: a run asks for no day before its
+   * window, so comparing this with the window's first day drops the validators
+   * nothing will ask with. One string, and no reverse index to keep.
    */
   lastDay: string;
 }
@@ -111,10 +111,9 @@ export const MAX_VALIDATORS = 10_000;
 /**
  * Drop the validators whose channel-days have left the window.
  *
- * A run prunes cached days before `windowStart`, so a validator for a request
- * that covered nothing later is one whose entries have gone — and asking
- * conditionally about entries that are not there is exactly what `mayKeep`
- * refuses. Done as the group is loaded: one pass, oldest first, no second sweep.
+ * A run asks for no day before `windowStart`, so a validator for a request that
+ * covered nothing later is one nothing will ask with. Done as the group is
+ * loaded: one pass, oldest first, no second sweep.
  */
 export function pruneValidators(
   validators: TrackedMap<Validator>,

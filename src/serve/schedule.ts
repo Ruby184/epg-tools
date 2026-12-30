@@ -32,11 +32,14 @@ import { GrabberError } from '../core/error.js';
  * question that can be answered from outside by looking.
  */
 export interface GuideCached {
-  /** Channel-days the cache holds for the window. `0` is nothing to serve. */
+  /** Channel-days the cache holds for the window, `0` with nothing of it cached. */
   present: number;
   /** How many it would hold if every site had answered for every day. */
   expected: number;
-  /** The newest `grabbedAt` among them, or `undefined` with nothing cached. */
+  /**
+   * The newest `grabbedAt` among them and those of the day before the window, or
+   * `undefined` with nothing of the window cached.
+   */
   grabbedAt?: Date;
 }
 

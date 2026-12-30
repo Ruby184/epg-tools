@@ -224,9 +224,12 @@ export type NodeResponse = ServerResponse | Http2ServerResponse;
  * stop.
  */
 export interface GuideHealth {
-  /** Whether anything at all is cached to serve. */
+  /** Whether anything of the window is cached. */
   ok: boolean;
-  /** The newest `grabbedAt` in the window, or `null` with nothing cached. */
+  /**
+   * The newest `grabbedAt` in the window or the day before it, which the guide
+   * reads too, or `null` with nothing of the window cached.
+   */
   grabbedAt: string | null;
   /** How old that is, in seconds — `null` for the same reason. */
   ageSeconds: number | null;
@@ -522,7 +525,7 @@ export interface GuideHandler {
 /** What the cache says the guide would be, without generating it. */
 interface Fingerprint {
   etag: string;
-  /** The newest `grabbedAt` in the window, to the second. */
+  /** The newest `grabbedAt` in the window or the day before it, to the second. */
   lastModified: Date;
   /**
    * How many of the window's channel-days the cache actually holds, against how
@@ -536,6 +539,12 @@ interface Fingerprint {
   expected: number;
 }
 
+/** The channel-days a guide reads: its window's and, for each channel, the one `before` them. */
+interface GuideKeys {
+  window: ChannelDayKey[];
+  before: ChannelDayKey[];
+}
+
 /**
  * The channel-days a guide is made of — the same grid the merge will read.
  *
@@ -547,8 +556,8 @@ function keysFor(
   sites: AnySiteConfig[],
   window: { startDay: string; days: string[] },
   timeZone: string,
-): ChannelDayKey[] {
-  const keys: ChannelDayKey[] = [];
+): GuideKeys {
+  const keys: GuideKeys = { window: [], before: [] };
 
   for (const site of sites) {
     // The guide's window for every site, whatever its own `days`, since that is
@@ -556,11 +565,14 @@ function keysFor(
     // its leading day included: one already cached is read whether or not a
     // grab would still ask for it.
     const own = siteWindow(site, window.startDay, window.days.length, timeZone);
+    const eve = addDays(siteWindow(site, window.startDay, 1, timeZone)[0]!, -1);
 
     for (const channel of site.channels as GrabberChannel[]) {
       for (const day of own) {
-        keys.push({ site: site.site, channelId: channel.xmltvId, day });
+        keys.window.push({ site: site.site, channelId: channel.xmltvId, day });
       }
+
+      keys.before.push({ site: site.site, channelId: channel.xmltvId, day: eve });
     }
   }
 
@@ -701,14 +713,18 @@ const END_OF_ENTRY = '|';
  * Metadata only — no payloads, no parsing, no serializing. How much that saves
  * depends on the driver, and by more than one might guess: see
  * {@link SWEEP_KEYS_PER_ASK}.
+ *
+ * The day before the window is read by the guide for what is on as it begins, so
+ * a change there is the guide's too. No grab is asked for it, though, so it is
+ * none of the share that is present.
  */
 async function fingerprintOf(
   cache: CacheStore,
-  keys: ChannelDayKey[],
+  keys: GuideKeys,
   window: string,
   shape: string,
 ): Promise<Fingerprint> {
-  const metas = await metasOf(cache, keys);
+  const metas = await metasOf(cache, [...keys.window, ...keys.before]);
   /**
    * Every entry's own state, rather than the newest of them.
    *
@@ -728,7 +744,7 @@ async function fingerprintOf(
   let newest = 0;
   let present = 0;
 
-  for (const meta of metas) {
+  for (const [index, meta] of metas.entries()) {
     if (meta === undefined) {
       // An empty field, so the gap keeps its place — which is what carries how
       // many entries there are and which ones they were. One appearing as
@@ -738,7 +754,10 @@ async function fingerprintOf(
     }
 
     content.update(`${meta.grabbedAt}:${meta.programmeCount}${END_OF_ENTRY}`);
-    present++;
+
+    if (index < keys.window.length) {
+      present++;
+    }
 
     const at = Date.parse(meta.grabbedAt);
 
@@ -763,7 +782,7 @@ async function fingerprintOf(
     etag: `W/"${content.digest('base64url').slice(0, 16)}-${window}-${shape}"`,
     lastModified,
     present,
-    expected: metas.length,
+    expected: keys.window.length,
   };
 }
 
@@ -1544,9 +1563,9 @@ export async function createGuideHandler(
     // check cost what a `304` costs.
     const { print } = await current(now, { resolving: false });
     const window = windowOf(now);
-    // The one unambiguous "cannot do its job": nothing at all is cached, so
-    // there is no guide to serve. How stale is too stale is the operator's
-    // judgement and not this server's, so age is reported and not ruled on.
+    // The one unambiguous "cannot do its job": nothing of the window is cached.
+    // How stale is too stale is the operator's judgement and not this server's,
+    // so age is reported and not ruled on.
     const ok = print.present > 0;
 
     return {

@@ -601,10 +601,10 @@ opened is closed by `close()`. Each overrides the config's `serve` field of the
 same name, where there is one.
 
 The validator is the cache's, not the document's: a guide is a generator, so
-hashing its bytes would mean buffering it. What is read per poll is the window's
-metadata — no payloads, no parsing, no serializing — at most once per
-`revalidateMs`, once for however many polls arrive together, and in bounded
-batches rather than as one enormous question.
+hashing its bytes would mean buffering it. What is read per poll is the metadata
+of the window and of the day before it — no payloads, no parsing, no serializing
+— at most once per `revalidateMs`, once for however many polls arrive together,
+and in bounded batches rather than as one enormous question.
 
 What that saves depends on the driver by more than one would guess: over 3,500
 channel-days a `304` costs 250ms on the default file cache against 36ms on
@@ -1108,7 +1108,7 @@ already refused never reaches it.
 
 `warn(message, key)` on `CacheManager` is where it says it removed an entry
 whose codec said it was damaged — a line cut short, an edit — so the day is
-missing from anything built from the cache until the next run grabs it again.
+missing from anything built from the cache until the next run that covers it.
 Only that: an entry removed for a schema this version does not read, or by
 `invalidate`, is what an upgrade or a config asked for. A run passes it on as a
 `site:warning` of the site whose day it was, whether a grab came across it or a
@@ -1171,8 +1171,9 @@ because it was built by something that could wait.
 
 A `build`, which a `tv_grab_*` program runs too, asks the config for one cache
 and hands it to both halves, so a driver that opens a database opens it once and
-`driver: 'memory'` is enough to build a whole guide without touching disk. Two
-commands cannot share that, though: `epg grab` and then `epg merge` are two
+`driver: 'memory'` is enough to build a guide without touching disk, though it
+never has [the day before the window](./configuration.md#across-the-day-boundary).
+Two commands cannot share that: `epg grab` and then `epg merge` are two
 processes, and the second finds nothing.
 
 `new FsNdjsonCacheDriver({ dir, signal? })` — the format is the driver, and the

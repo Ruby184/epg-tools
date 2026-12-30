@@ -321,6 +321,96 @@ describe('createGuideHandler', () => {
     ]);
   });
 
+  it('serves what is on as the day begins, and moves its tag with the day before that has it', async () => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const before = { site: 'example.tv', channelId: 'one', day: '2026-09-02' };
+    const late = (title: string): XmltvProgramme => ({
+      channel: 'one',
+      start: XmltvDate.from(new Date('2026-09-02T22:00:00.000Z')),
+      stop: XmltvDate.from(new Date('2026-09-03T06:00:00.000Z')),
+      title: [{ value: title }],
+    });
+    const handler = await handlerFor(configFor(['one']), cache, { revalidateMs: 0 });
+    const poll = async (etag?: string) => {
+      const answer = await handler.answer({
+        headers: etag === undefined ? {} : { 'if-none-match': etag },
+        route: 'guide',
+      });
+      let xml = '';
+
+      for await (const chunk of (answer.body ?? []) as AsyncIterable<Uint8Array>) {
+        xml += Buffer.from(chunk).toString();
+      }
+
+      return {
+        status: answer.status,
+        etag: answer.headers.etag,
+        lastModified: answer.headers['last-modified'],
+        titles: [...xml.matchAll(/<title[^>]*>([^<]*)/g)].map(([, title]) => title),
+      };
+    };
+
+    const without = await poll();
+    expect(without.titles).toEqual(['Show']);
+
+    // Grabbed last, as by a run with a negative offset.
+    await cache.write(before, [late('Night loop')], { grabbedAt: '2026-09-03T04:30:00.000Z' });
+
+    const withIt = await poll(without.etag);
+    expect(withIt).toMatchObject({
+      status: 200,
+      lastModified: 'Thu, 03 Sep 2026 04:30:00 GMT',
+      titles: ['Night loop', 'Show'],
+    });
+    expect((await poll(withIt.etag)).status).toBe(304);
+  });
+
+  it('asks for every entry once, of a site on another calendar too', async () => {
+    const cache = await cacheWith({});
+    const asked = vi.spyOn(cache, 'getMetas');
+    const config = configFor(['one']);
+    const handler = await handlerFor(
+      {
+        ...config,
+        sites: config.sites.map((site) => ({ ...site, dayZone: 'America/New_York' })),
+        timeZone: 'UTC',
+      },
+      cache,
+    );
+
+    await handler.answer({ headers: {}, route: 'health' });
+
+    // The days that cover the window there, and the one before them.
+    expect(asked.mock.calls.flatMap(([keys]) => keys.map(({ day }) => day))).toEqual([
+      '2026-09-02',
+      '2026-09-03',
+      '2026-09-01',
+    ]);
+  });
+
+  it('counts no day before the window as something to serve', async () => {
+    // All that is left of yesterday's one-day window: nothing for a guide of
+    // today, so the health check fails and an empty server's grab is due.
+    const cache = await cacheWith({});
+    await cache.write(
+      { site: 'example.tv', channelId: 'one', day: '2026-09-02' },
+      [
+        {
+          ...programme('one', 6),
+          start: XmltvDate.from(new Date('2026-09-02T06:00:00.000Z')),
+          stop: XmltvDate.from(new Date('2026-09-02T07:00:00.000Z')),
+        },
+      ],
+      { grabbedAt: '2026-09-02T04:00:00.000Z' },
+    );
+
+    const handler = await handlerFor(configFor(['one']), cache);
+    const { status, body } = await handler.answer({ headers: {}, route: 'health' });
+
+    expect(status).toBe(503);
+    expect(body).toMatchObject({ ok: false, counts: { present: 0, expected: 1 } });
+  });
+
   it('serves the window that starts on the zone’s today', async () => {
     // Half past midnight on the 3rd in Bratislava, still the 2nd in UTC.
     const late = new Date('2026-09-02T22:30:00.000Z');

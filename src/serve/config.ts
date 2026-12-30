@@ -96,11 +96,11 @@ export interface EpgServeConfig {
    * Where a container's healthcheck can ask whether this is serving anything.
    *
    * Defaults to `/health`; `false` switches it off. It answers **503** only
-   * when nothing at all is cached — the one unambiguous "cannot do its job" —
-   * so a healthcheck fails until the first grab lands and passes after. How
-   * stale is too stale is a judgement this server does not make: the age and
-   * the share of the window that is present are reported, and what to alert on
-   * is yours.
+   * when nothing of the window is cached — the one unambiguous "cannot do its
+   * job" — so a healthcheck fails until the first grab lands and passes after.
+   * How stale is too stale is a judgement this server does not make: the age
+   * and the share of the window that is present are reported, and what to alert
+   * on is yours.
    *
    * Aggregates only, never a site or channel name — the same line
    * {@link EpgServeConfig.host} draws by binding to loopback.

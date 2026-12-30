@@ -2778,7 +2778,7 @@ describe('a look inside the cache', () => {
       expect(await driver.readMeta(key)).toBeUndefined();
       expect(warned).toEqual([
         'one 2026-07-17: removed from the cache, its programmes unreadable (cut short) — ' +
-          'the day is grabbed again by the next run',
+          'the day is grabbed again by the next run that covers it',
       ]);
     }
   });

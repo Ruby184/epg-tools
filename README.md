@@ -162,7 +162,7 @@ epg filter guide.xml --channels my-60.m3u -o small.xml  # keep 60 of 900
 epg channels --against playlist.m3u   # which wanted channels will get no guide
 epg cache stats      # how much is cached, per site
 epg cache show <site>  # what is cached for a site, as XMLTV
-epg cache prune      # drop cached days older than today
+epg cache prune      # drop cached days older than yesterday
 epg init-grabber tv_grab_sk_example   # write an XMLTV grabber for this config
 epg build -d 14 -o public/epg.xml
 epg build --offset 1 # start the window tomorrow instead of today
@@ -189,7 +189,7 @@ into place, so a reader never sees half a guide.
 | `--dry-run` | `grab`/`build` only: [say what a run would fetch](./docs/configuration.md#what-a-run-would-do), and stop — `--format json` for a machine-readable one |
 | `--explain <what>` | [list on stderr](./docs/configuration.md#what-a-run-said-explained), once the run is done, what it said of one thing and what that most likely means: `unmatched` for `build`/`merge` — the programmes that nearly merged, and what would join them; `empty`, `requests` or `held` for `build`/`grab`. Repeatable |
 | `--threads[=n]` | `build`/`grab`/`serve`: run the sites in [worker threads](./docs/configuration.md#sites-in-threads-of-their-own), one per core or at most `n`; `--no-threads` overrides a config that asks for them |
-| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default today |
+| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default yesterday |
 | `--keys` | `cache state` with a group only: the keys it holds, not what it holds |
 | `--log-level <l>` | how much to report: `error`, `warn`, `info` (default) or `debug` |
 | `-v, --verbose` | same as `--log-level debug`; `-q, --quiet` is `--log-level error` |

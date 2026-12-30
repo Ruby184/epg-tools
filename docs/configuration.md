@@ -190,9 +190,9 @@ that follows the lineup still moves the tag, because the lineup does.
 | field | type | default | what it is |
 |---|---|---|---|
 | `dir` | `string` | `.epg-cache` in the working directory | Cache root. **Make it absolute** if the config is also used by a [grabber](./tv-grab.md), which runs from wherever it is called. |
-| `driver` | `'ndjson' \| 'xmltv' \| 'sqlite' \| 'memory' \| CacheDriverFactory` | `'ndjson'` | Where and how cached days are kept. Both names are **one file** per channel-day under `dir`, its own meta included. `ndjson` writes `<day>.ndjson`: a meta line (`grabbedAt`, `programmeCount`, and the two versions [an entry records about itself](./api.md#what-an-entry-says-about-itself)), then one JSON programme per line, with dates in XMLTV form (`20260807203000 +0200`) so the offset the source wrote them in and how precise it was both survive. `xmltv` writes `<day>.xml`, one small indented document — its root element carrying `date` as XMLTV means it, and its meta in a [processing instruction](./xmltv.md#processing-instructions) rather than in an attribute no DTD defines. Whether an entry then validates is down to the listing in it: a cache keeps whatever the site produced, [provider extensions](#provider-extensions) included, and the merge reads them back — so leaving them out is a decision for the guide, not for the cache. Pick it when something other than this package reads the cache. A driver reads **its own** entries only, so switching means starting the cache again. `sqlite` keeps the whole cache in one `cache.sqlite` under `dir` instead of a file per channel-day — worth it at thousands of channels, where a directory tree is tens of thousands of inodes to walk and back up; it needs Node 24 (or 22.5 with `--experimental-sqlite`), and is [loaded only when named](./api.md#epg-toolscachesqlite). `memory` keeps entries only as long as the process, which is enough for a `build` or a `tv_grab_*` program — whose grab and merge share one cache — and nothing for two commands, since `epg grab` and then `epg merge` would find the second one empty. Or pass a function returning a [driver of your own](./api.md#a-driver-of-your-own) — `({ dir, signal }) => driver`, or a [builder](./api.md#epg-toolscache) that takes your options and returns one — which is how a cache ends up in a database, a bucket, or nowhere at all. It may await, so opening a connection belongs there. |
+| `driver` | `'ndjson' \| 'xmltv' \| 'sqlite' \| 'memory' \| CacheDriverFactory` | `'ndjson'` | Where and how cached days are kept. Both names are **one file** per channel-day under `dir`, its own meta included. `ndjson` writes `<day>.ndjson`: a meta line (`grabbedAt`, `programmeCount`, and the two versions [an entry records about itself](./api.md#what-an-entry-says-about-itself)), then one JSON programme per line, with dates in XMLTV form (`20260807203000 +0200`) so the offset the source wrote them in and how precise it was both survive. `xmltv` writes `<day>.xml`, one small indented document — its root element carrying `date` as XMLTV means it, and its meta in a [processing instruction](./xmltv.md#processing-instructions) rather than in an attribute no DTD defines. Whether an entry then validates is down to the listing in it: a cache keeps whatever the site produced, [provider extensions](#provider-extensions) included, and the merge reads them back — so leaving them out is a decision for the guide, not for the cache. Pick it when something other than this package reads the cache. A driver reads **its own** entries only, so switching means starting the cache again. `sqlite` keeps the whole cache in one `cache.sqlite` under `dir` instead of a file per channel-day — worth it at thousands of channels, where a directory tree is tens of thousands of inodes to walk and back up; it needs Node 24 (or 22.5 with `--experimental-sqlite`), and is [loaded only when named](./api.md#epg-toolscachesqlite). `memory` keeps entries only as long as the process, which is enough for a `build` or a `tv_grab_*` program — whose grab and merge share one cache, though it never has [the day before the window](#across-the-day-boundary) — and nothing for two commands, since `epg grab` and then `epg merge` would find the second one empty. Or pass a function returning a [driver of your own](./api.md#a-driver-of-your-own) — `({ dir, signal }) => driver`, or a [builder](./api.md#epg-toolscache) that takes your options and returns one — which is how a cache ends up in a database, a bucket, or nowhere at all. It may await, so opening a connection belongs there. |
 | `staleness` | `Partial<StalenessPolicy>` | `{ refetchAll: false, alwaysRefetchDays: 1, maxAgeDays: 7, emptyMaxAgeDays: 1 }` | When a cached day is refetched. `refetchAll` is what `--refresh` sets: every day in the window is fetched whatever the cache holds, and it reaches days behind today, which `alwaysRefetchDays` never does. `alwaysRefetchDays: 1` means today only, `2` today and tomorrow, `0` never force-refetch. `maxAgeDays` busts anything grabbed longer ago than that, and `emptyMaxAgeDays` does the same for an entry that came back with **no programmes** — a source that was briefly broken is asked again the next day instead of leaving a hole for a week, while a channel that genuinely has nothing on costs one request a day rather than one per run. `0` refetches an empty day on any later run; a value as large as `maxAgeDays` turns the distinction off. |
-| `prune` | `boolean` | `true` | Remove cached days older than today after a grab — in a `build`, once its guide is written. |
+| `prune` | `boolean` | `true` | Remove cached days older than yesterday after a grab — in a `build`, once its guide is written. Yesterday stays for [what is still on as today begins](#across-the-day-boundary). |
 | `invalidate` | `(meta, key) => boolean` | — | One more reason a cached entry is void. The stored shape is [already checked](./api.md#what-an-entry-says-about-itself), so this is for what that cannot describe: a release whose *grabbing* changed rather than its storing, a site whose channel ids were renamed, a cache to be emptied gradually. Return `true` and the entry goes, so the day reads as never grabbed. |
 
 ## CLI reference
@@ -208,7 +208,7 @@ epg channels --against playlist.m3u  # which wanted channels will get no guide
 epg filter guide.xml --channels my-60.m3u -o small.xml  # subset a guide you have
 epg cache stats      # how much is cached, per site
 epg cache show example.tv   # what is cached for a site, as XMLTV
-epg cache prune      # drop cached days older than today
+epg cache prune      # drop cached days older than yesterday
 epg init-grabber tv_grab_sk_example   # write an XMLTV grabber for this config
 epg build -d 14 -o public/epg.xml
 epg build --offset 1 # start the window tomorrow instead of today
@@ -249,7 +249,7 @@ epg build -o /home/hts/.hts/tvheadend/epggrab/xmltv.sock  # write into a socket
 | `--against <file>` | `channels` only: what you want a guide for — an M3U playlist, a `*.channels.xml` or an XMLTV guide |
 | `--write` | `channels` only: write the ids the report suggested back into `--against`, in place — or to `-o` |
 | `--check` | `channels` only: exit 1 unless every wanted channel matched by id |
-| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default today |
+| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default yesterday |
 | `--keys` | `cache state` with a group only: the keys it holds, not what it holds — see [looking inside the cache](#looking-inside-the-cache) |
 | `--log-level <l>` | how much to report: `error`, `warn`, `info` (default) or `debug` |
 | `-v, --verbose` | same as `--log-level debug` — every channel-day |
@@ -674,11 +674,11 @@ merge, and `--reporter text -v` shows which of the two a poll got.
 
 **What decides it.** A guide is a stream, so its bytes cannot be hashed without
 buffering the document this package exists not to buffer. The cache answers
-instead: the newest `grabbedAt` across the window, with how many entries are in
-it. That reading is metadata only — no payloads, no parsing, no serializing —
-worked out at most once a second, and once for however many polls arrive
-together. The second is `revalidateMs`, an option to `serveGuide` and
-`createGuideHandler` rather than a config field or a flag.
+instead: when each entry of the window and of the day before it was grabbed, and
+how many programmes it has. That reading is metadata only — no payloads, no
+parsing, no serializing — worked out at most once a second, and once for however
+many polls arrive together. The second is `revalidateMs`, an option to
+`serveGuide` and `createGuideHandler` rather than a config field or a flag.
 
 **How much that actually saves is a driver question**, and by more than you
 would guess. Measured over 3,500 channel-days (500 channels × 7 days, 84,000
@@ -986,9 +986,9 @@ so that one resolves as any first request would.
 against how many it would hold if every site had answered for every day. That is
 the number to alert on — a guide can be fresh and most of the way missing.
 
-`ok` is narrow on purpose. It is `false`, with a **503**, only when nothing at
-all is cached: the one unambiguous "cannot do its job", so a healthcheck fails
-until the first grab lands and passes after. How stale is too stale is your
+`ok` is narrow on purpose. It is `false`, with a **503**, only when nothing of
+the window is cached: the one unambiguous "cannot do its job", so a healthcheck
+fails until the first grab lands and passes after. How stale is too stale is your
 judgement, not this server's, so the age is reported and not ruled on. With
 nothing cached `grabbedAt` is `null` rather than 1970.
 
@@ -1582,8 +1582,8 @@ export default defineConfig({
 ```
 
 Today is where the window starts, which days `alwaysRefetchDays` fetches again,
-what `epg try` asks for and where a prune stops; and the window's days run
-from midnight to midnight on that clock when the guide is
+what `epg try` asks for and, a day back, where a prune stops; and the window's
+days run from midnight to midnight on that clock when the guide is
 [clamped](#cleaning-up-the-output) to them. Left out, it is the process's own
 zone — what `TZ` says, and UTC in a container that sets none — and a schedule's
 `at` is read on the same clock, so the two cannot disagree. Set it when the
@@ -1640,9 +1640,9 @@ request — and no old cache has to be deleted by hand.
 
 Everything else is served from disk. A run says how many channel-days came back
 empty (`Grab done: 42 fetched (3 empty), …`), since nothing else would: no
-request failed, and the entries are cached like any other. Old days are pruned
-automatically after a grab, and by `epg build` or a `tv_grab_*` program once its
-guide is written (disable with `cache.prune: false`).
+request failed, and the entries are cached like any other. Days older than
+yesterday are pruned automatically after a grab, and by `epg build` or a
+`tv_grab_*` program once its guide is written (disable with `cache.prune: false`).
 
 A refetched channel-day need not mean a download. A site with
 [`conditionalGet`](./site-config.md#asking-only-when-it-is-worth-it) asks the
@@ -1993,7 +1993,7 @@ fix both because it has the programme that follows:
 | `fillStop` | `true` (cap 6 h) | A programme with no `stop` gets the next one's start — capped, so the gap where a channel goes off air for the night stays a gap instead of becoming one nine-hour programme. `{ maxMs: 1_800_000 }` for a cap of your own, `false` to leave ends missing. |
 | `clipOverlaps` | `true` | A `stop` that reaches past the next programme's start is pulled back to it. |
 | `dropContainers` | `true` | Drop a programme that wholly contains two or more others — a magazine block published beside its own parts. `clipOverlaps` cannot reach it, and without this the guide genuinely overlaps. |
-| `clampToWindow` | `false` | Leave out programmes starting outside the guide's window. Off, because a source handing back a few hours past the last day is giving you something. |
+| `clampToWindow` | `false` | Leave out programmes starting outside the guide's window, [the one still on as it begins](#across-the-day-boundary) included. Off, because a source handing back a few hours past the last day is giving you something. |
 | `fillGaps` | `false` | Put a placeholder where the schedule says nothing — see [filling the gaps](#filling-the-gaps). The one rule here that **invents**, which is why it is off. |
 | `transform` | — | The last word on every programme: `(programme, { xmltvId, next, timeZone, log, warn }) => programme \| null`. |
 
@@ -2155,6 +2155,17 @@ appears once, and programmes come out in start order across the boundary (under
 The working set is two days of one channel — flat in the size of the guide,
 whichever way.
 
+The guide's first day has one before it as well, and what is still on as the
+guide begins is in that day's entry: a film from 23:00 to 01:30, or the whole
+night of a source whose day runs 06:00 to 06:00. So where nothing a channel has
+for the first day has begun by midnight, the guide reads the day before it too,
+each source's up to where its first day begins, and a prune keeps that day.
+Nothing is requested for it: an earlier run left it in the cache, and the very
+first run does without. So does a guide that starts on a day still to come
+(`--offset 1`), since what is on as that day begins is the end of a guide of the
+days before it. A site on [another calendar](#which-day-is-today) may have it in
+either case: the day of its own that covers the first hours began before them.
+
 Cache entries are read **ahead of the writer**, `localConcurrency` of them at a
 time (`readAhead` on `generateGuide` directly). A merge is otherwise all
 waiting: read a channel-day, write it, read the next — and since writing is
@@ -2235,12 +2246,13 @@ source's cached days again, so a channel with three derivations is read four
 times, and each site's `transform` runs over the same rows four times. Write
 transforms that do not care how often they run.
 
-**The hole at one end.** A `+1` channel's first hour would have to come from the
-day *before* the window, which was never grabbed — so the guide's first hour of
-a `+1` channel is empty, and its last hour spills past the end (kept by default,
-like any spill; `clampToWindow` removes it). A negative offset mirrors both.
-Grab a day more than you publish — `days: 8` with `clampToWindow: true` — for a
-derived channel with no hole in it.
+**The hole at one end.** A `-1` channel's last hour would have to come from the
+day *after* the window, which was never grabbed — so the guide's last hour of a
+`-1` channel is empty. Make the guide a day longer than you need (`days: 8`), and
+the hole is in the day you do not. A `+1` channel's first hour comes from the day
+*before* the window, which [the guide reads](#across-the-day-boundary) once an
+earlier run has cached it, and its last hour spills past the end (kept by
+default, like any spill; `clampToWindow` removes it).
 
 **Limits.** An offset must be under a day: the merge holds a day back and emits
 what no later day can reach, and a bigger shift would spend the margin that
