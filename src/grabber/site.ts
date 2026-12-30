@@ -90,7 +90,7 @@ export function isStreamSite(config: AnySiteConfig): config is StreamSiteConfig<
 }
 
 /** What arrived instead, so a message about a mandatory member can name it. */
-function received(value: unknown): string {
+export function received(value: unknown): string {
   if (value === null) {
     return 'null';
   }

@@ -1,23 +1,19 @@
+import { fromRecord } from '../src/cache/codec.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { describe, expect, it } from 'vitest';
+import { inspect, isDeepStrictEqual } from 'node:util';
+import { describe, expect, it, vi } from 'vitest';
 import {
   escapeXml,
   escapeXmlAttribute,
   escapeXmlText,
-  formatXmltvDate,
-  getXmltvOffset,
-  getXmltvPrecision,
-  parseXmltvDate,
-  xmltvDate,
   xmltvZone,
   xmltvZoneOffset,
-  zonedXmltvDate,
-  setXmltvZone,
   XmltvDateError,
   serializeChannel,
   serializeProgramme,
@@ -107,59 +103,59 @@ describe('escapeXml', () => {
   });
 });
 
-describe('xmltv dates', () => {
+describe('XmltvDate', () => {
   it('formats in UTC', () => {
-    expect(formatXmltvDate(new Date('2026-07-17T20:30:05Z'))).toBe('20260717203005 +0000');
+    expect(XmltvDate.format(new Date('2026-07-17T20:30:05Z'))).toBe('20260717203005 +0000');
   });
 
   it('round-trips', () => {
     const date = new Date('2026-07-17T20:30:05Z');
-    expect(parseXmltvDate(formatXmltvDate(date)).getTime()).toBe(date.getTime());
+    expect(XmltvDate.parse(XmltvDate.format(date)).getTime()).toBe(date.getTime());
   });
 
   it('parses non-UTC offsets', () => {
-    expect(parseXmltvDate('20260717203000 +0200').toISOString()).toBe('2026-07-17T18:30:00.000Z');
-    expect(parseXmltvDate('20260717203000 -0130').toISOString()).toBe('2026-07-17T22:00:00.000Z');
+    expect(XmltvDate.parse('20260717203000 +0200').toISOString()).toBe('2026-07-17T18:30:00.000Z');
+    expect(XmltvDate.parse('20260717203000 -0130').toISOString()).toBe('2026-07-17T22:00:00.000Z');
   });
 
   it('parses truncated forms as UTC', () => {
-    expect(parseXmltvDate('202607172030').toISOString()).toBe('2026-07-17T20:30:00.000Z');
-    expect(parseXmltvDate('20260717').toISOString()).toBe('2026-07-17T00:00:00.000Z');
+    expect(XmltvDate.parse('202607172030').toISOString()).toBe('2026-07-17T20:30:00.000Z');
+    expect(XmltvDate.parse('20260717').toISOString()).toBe('2026-07-17T00:00:00.000Z');
   });
 
   it('parses the DTD example forms, including named timezones', () => {
     // Substring precision (YYYYMM) — assumed UTC.
-    expect(parseXmltvDate('200209').toISOString()).toBe('2002-09-01T00:00:00.000Z');
-    expect(getXmltvPrecision(parseXmltvDate('200209'))).toBe(6);
+    expect(XmltvDate.parse('200209').toISOString()).toBe('2002-09-01T00:00:00.000Z');
+    expect(XmltvDate.parse('200209').precision).toBe(6);
     // Numeric offset.
-    expect(parseXmltvDate('19880523083000 +0300').toISOString()).toBe('1988-05-23T05:30:00.000Z');
+    expect(XmltvDate.parse('19880523083000 +0300').toISOString()).toBe('1988-05-23T05:30:00.000Z');
 
     // Unambiguous named UTC zones resolve to an explicit +0000.
     for (const tz of ['GMT', 'UTC', 'UT', 'Z']) {
-      const d = parseXmltvDate(`200007281733 ${tz}`);
+      const d = XmltvDate.parse(`200007281733 ${tz}`);
       expect(d.toISOString()).toBe('2000-07-28T17:33:00.000Z');
-      expect(getXmltvOffset(d)).toBe(0);
+      expect(d.offset).toBe(0);
     }
-    expect(parseXmltvDate('200007281733Z').toISOString()).toBe('2000-07-28T17:33:00.000Z');
+    expect(XmltvDate.parse('200007281733Z').toISOString()).toBe('2000-07-28T17:33:00.000Z');
 
     // An unmapped named zone is rejected so it can be seen and fixed.
-    expect(() => parseXmltvDate('200007281733 BST')).toThrow(XmltvDateError);
+    expect(() => XmltvDate.parse('200007281733 BST')).toThrow(XmltvDateError);
   });
 
   it('resolves named timezones from a supplied offset map, and rejects unmapped ones', () => {
     const tz = { BST: 60, CET: 60, CEST: 120, EST: -300 };
 
     // BST == +0100 (per the DTD): 17:33 local → 16:33 UTC, offset preserved.
-    const bst = parseXmltvDate('200007281733 BST', tz);
+    const bst = XmltvDate.parse('200007281733 BST', tz);
     expect(bst.toISOString()).toBe('2000-07-28T16:33:00.000Z');
-    expect(getXmltvOffset(bst)).toBe(60);
+    expect(bst.offset).toBe(60);
 
     // Lower-case abbreviation in the value still matches the uppercase key.
-    expect(getXmltvOffset(parseXmltvDate('200007281733 est', tz))).toBe(-300);
+    expect(XmltvDate.parse('200007281733 est', tz).offset).toBe(-300);
 
     // A zone absent from the map is rejected, naming the offender and where.
     try {
-      parseXmltvDate('200007281733 PST', tz);
+      XmltvDate.parse('200007281733 PST', tz);
       expect.unreachable();
     } catch (error) {
       expect(error).toBeInstanceOf(XmltvDateError);
@@ -170,18 +166,18 @@ describe('xmltv dates', () => {
     }
 
     // Built-in UTC zones resolve even without a map.
-    expect(getXmltvOffset(parseXmltvDate('200007281733 GMT', tz))).toBe(0);
+    expect(XmltvDate.parse('200007281733 GMT', tz).offset).toBe(0);
   });
 
   it('throws on garbage', () => {
-    expect(() => parseXmltvDate('not a date')).toThrow(TypeError);
+    expect(() => XmltvDate.parse('not a date')).toThrow(TypeError);
   });
 
   it('rejects structurally valid but out-of-range dates instead of rolling them over', () => {
-    expect(() => parseXmltvDate('20261345')).toThrow(TypeError); // month 13
-    expect(() => parseXmltvDate('20260230')).toThrow(TypeError); // Feb 30
-    expect(() => parseXmltvDate('20260717250000')).toThrow(TypeError); // hour 25
-    expect(() => parseXmltvDate('20260717206000')).toThrow(TypeError); // minute 60
+    expect(() => XmltvDate.parse('20261345')).toThrow(TypeError); // month 13
+    expect(() => XmltvDate.parse('20260230')).toThrow(TypeError); // Feb 30
+    expect(() => XmltvDate.parse('20260717250000')).toThrow(TypeError); // hour 25
+    expect(() => XmltvDate.parse('20260717206000')).toThrow(TypeError); // minute 60
   });
 
   it('reports the reason and the index within the value on invalid dates', () => {
@@ -194,7 +190,7 @@ describe('xmltv dates', () => {
 
     for (const [value, reason, index] of cases) {
       try {
-        parseXmltvDate(value);
+        XmltvDate.parse(value);
         expect.unreachable(`expected ${value} to throw`);
       } catch (error) {
         expect(error).toBeInstanceOf(XmltvDateError);
@@ -204,79 +200,430 @@ describe('xmltv dates', () => {
     }
   });
 
-  it('xmltvDate throws on values that produce an Invalid Date', () => {
-    expect(() => xmltvDate(Number.NaN)).toThrow(TypeError);
-    expect(() => xmltvDate(new Date('nope'))).toThrow(TypeError);
-    expect(() => xmltvDate('20261345')).toThrow(TypeError);
+  it('refuses what is no instant', () => {
+    expect(() => XmltvDate.from(Number.NaN)).toThrow(TypeError);
+    expect(() => XmltvDate.from(new Date('nope'))).toThrow(TypeError);
+    expect(() => XmltvDate.from('20261345')).toThrow(TypeError);
   });
 
-  it('preserves the source offset on the Date and re-emits it', () => {
-    expect(getXmltvOffset(parseXmltvDate('20260717203000 +0200'))).toBe(120);
-    expect(getXmltvOffset(parseXmltvDate('20260717203000 -0130'))).toBe(-90);
-    // UTC is offset 0, whether written as an explicit +0000 or omitted entirely
-    // (both format identically, so nothing is stored and 0 is the default).
-    expect(getXmltvOffset(parseXmltvDate('20260717203000 +0000'))).toBe(0);
-    expect(getXmltvOffset(parseXmltvDate('202607172030'))).toBe(0);
+  it('keeps the offset the text gave, and writes it back', () => {
+    expect(XmltvDate.parse('20260717203000 +0200').offset).toBe(120);
+    expect(XmltvDate.parse('20260717203000 -0130').offset).toBe(-90);
+    // A +0000 the text said is an offset of 0; none said is `null`. Both are
+    // UTC, and both are written with the offset, which some readers would
+    // otherwise take for their own local time.
+    expect(XmltvDate.parse('20260717203000 +0000').offset).toBe(0);
+    expect(XmltvDate.parse('202607172030').offset).toBeNull();
+    expect(XmltvDate.parse('202607172030').text).toBe('202607172030 +0000');
 
     // Same wall-clock string comes back out, not a UTC-normalized one.
-    expect(formatXmltvDate(parseXmltvDate('20260717203000 +0200'))).toBe('20260717203000 +0200');
-    expect(formatXmltvDate(parseXmltvDate('20260717203000 -0130'))).toBe('20260717203000 -0130');
+    expect(XmltvDate.format(XmltvDate.parse('20260717203000 +0200'))).toBe('20260717203000 +0200');
+    expect(XmltvDate.format(XmltvDate.parse('20260717203000 -0130'))).toBe('20260717203000 -0130');
   });
 
   it('preserves the source precision and truncates the output to match', () => {
-    expect(getXmltvPrecision(parseXmltvDate('2026'))).toBe(4);
-    expect(getXmltvPrecision(parseXmltvDate('20260717'))).toBe(8);
-    expect(getXmltvPrecision(parseXmltvDate('20260717203000'))).toBe(14);
+    expect(XmltvDate.parse('2026').precision).toBe(4);
+    expect(XmltvDate.parse('20260717').precision).toBe(8);
+    expect(XmltvDate.parse('20260717203000').precision).toBe(14);
 
     // `<date>`-style: no offset suffix, only the significant fields.
-    expect(formatXmltvDate(parseXmltvDate('2026'), { offset: false })).toBe('2026');
-    expect(formatXmltvDate(parseXmltvDate('20260717'), { offset: false })).toBe('20260717');
+    expect(XmltvDate.format(XmltvDate.parse('2026'), { offset: false })).toBe('2026');
+    expect(XmltvDate.format(XmltvDate.parse('20260717'), { offset: false })).toBe('20260717');
   });
 
   it('reads a short number as the calendar date it plainly is', () => {
     // What a source hands over as `{ year: 2025 }`, and what used to arrive as
     // half past midnight on the 1st of January 1970.
-    expect(formatXmltvDate(xmltvDate(2025), { offset: false })).toBe('2025');
-    expect(formatXmltvDate(xmltvDate(202_503), { offset: false })).toBe('202503');
-    expect(formatXmltvDate(xmltvDate(20_250_102), { offset: false })).toBe('20250102');
+    expect(XmltvDate.format(XmltvDate.from(2025), { offset: false })).toBe('2025');
+    expect(XmltvDate.format(XmltvDate.from(202_503), { offset: false })).toBe('202503');
+    expect(XmltvDate.format(XmltvDate.from(20_250_102), { offset: false })).toBe('20250102');
 
     // The same answer the string gives, which is the whole rule.
-    expect(xmltvDate(2025).getTime()).toBe(xmltvDate('2025').getTime());
-    expect(getXmltvPrecision(xmltvDate(2025))).toBe(4);
+    expect(XmltvDate.from(2025).getTime()).toBe(XmltvDate.from('2025').getTime());
+    expect(XmltvDate.from(2025).precision).toBe(4);
 
     // And ten digits and up are still what they have always been: a real
     // timestamp begins there, and a calendar reading of one would be absurd.
-    expect(xmltvDate(1_216_081_800).getTime()).toBe(1_216_081_800_000);
+    expect(XmltvDate.from(1_216_081_800).getTime()).toBe(1_216_081_800_000);
     // Nine digits is neither an XMLTV date form nor a plausible calendar
     // reading, so it stays a timestamp too.
-    expect(xmltvDate(123_456_789).getTime()).toBe(123_456_789_000);
+    expect(XmltvDate.from(123_456_789).getTime()).toBe(123_456_789_000);
     // A month nobody has: refused rather than quietly read as seconds.
-    expect(() => xmltvDate(20_261_345)).toThrow();
+    expect(() => XmltvDate.from(20_261_345)).toThrow();
   });
 
-  it('xmltvDate factory accepts unix seconds, strings, and flag options', () => {
-    expect(xmltvDate(1_216_081_800).getTime()).toBe(1_216_081_800_000);
-    expect(xmltvDate('20260717203000 +0200').getTime()).toBe(Date.UTC(2026, 6, 17, 18, 30));
+  it('makes one from unix seconds, a string or a Date, with the offset and digits asked for', () => {
+    expect(XmltvDate.from(1_216_081_800).getTime()).toBe(1_216_081_800_000);
+    expect(XmltvDate.from('20260717203000 +0200').getTime()).toBe(Date.UTC(2026, 6, 17, 18, 30));
 
-    const flagged = xmltvDate('20260717', { offset: 120, precision: 8 });
-    expect(getXmltvOffset(flagged)).toBe(120);
-    expect(getXmltvPrecision(flagged)).toBe(8);
-    expect(formatXmltvDate(flagged)).toBe('20260717 +0200');
+    // A Date is an instant and nothing more: no offset, every digit.
+    const bare = XmltvDate.from(new Date('2026-07-17T18:30:00Z'));
+    expect(bare.offset).toBeNull();
+    expect(bare.precision).toBe(14);
 
-    // Flags on a Date input are carried over, options override.
-    expect(getXmltvOffset(xmltvDate(parseXmltvDate('20260717203000 +0200')))).toBe(120);
-    expect(getXmltvOffset(xmltvDate(parseXmltvDate('20260717203000 +0200'), { offset: 0 }))).toBe(
-      0,
+    const asked = XmltvDate.from('20260717', { offset: 120, precision: 8 });
+    expect(asked.offset).toBe(120);
+    expect(asked.precision).toBe(8);
+    expect(XmltvDate.format(asked)).toBe('20260717 +0200');
+
+    // An XmltvDate's own are kept, the options' win, and nothing to change is
+    // the same date back.
+    const given = XmltvDate.parse('20260717203000 +0200');
+    expect(XmltvDate.from(given)).toBe(given);
+    expect(XmltvDate.from(given, { offset: 120, precision: 14 })).toBe(given);
+    expect(XmltvDate.from(given, { offset: 0 }).offset).toBe(0);
+    expect(XmltvDate.from(given, { offset: 0 }).getTime()).toBe(given.getTime());
+  });
+
+  it('is made by its statics alone, where no types say so either', () => {
+    const Loose = XmltvDate as unknown as new (...given: unknown[]) => XmltvDate;
+
+    expect(() => new Loose('20260717200000 +0200')).toThrow(/made by XmltvDate.parse, from or/);
+    // As a Date is made: a year, a month, a day, an hour.
+    expect(() => new Loose(2026, 6, 17, 20)).toThrow(TypeError);
+    // And as this one is, but for what only its statics have.
+    expect(() => new Loose(Date.UTC(2026, 6, 17), 120, 14)).toThrow(TypeError);
+  });
+
+  it('refuses an offset or a precision XMLTV cannot write', () => {
+    const date = XmltvDate.parse('20260717203000 +0200');
+
+    expect(() => XmltvDate.from(date, { offset: 24 * 60 })).toThrow(/within ±23:59/);
+    expect(() => XmltvDate.from(date, { offset: -24 * 60 })).toThrow(/within ±23:59/);
+    expect(() => XmltvDate.from(date, { offset: 1.5 })).toThrow(/whole minutes/);
+    expect(() => XmltvDate.from(date, { precision: 7 as never })).toThrow(/is not 4, 6, 8/);
+    expect(() => date.format({ precision: 16 as never })).toThrow(/is not 4, 6, 8/);
+    // Text out of JSON is shown as text: the number it spells would be fine.
+    expect(() => XmltvDate.from(date, { offset: '60' as never })).toThrow('offset: "60" is not');
+    expect(() => date.format({ precision: '8' as never })).toThrow('precision: "8" is not');
+    expect(() => date.shift('60000' as never)).toThrow('shift: "60000" milliseconds');
+  });
+
+  it('refuses a year XMLTV has no four digits for, and says what was given', () => {
+    // Milliseconds where seconds belong: the year 58512.
+    expect(() => XmltvDate.from(1_784_311_200_000)).toThrow(
+      'Invalid date value: 1784311200000 is not a unix timestamp in seconds',
+    );
+    expect(() => XmltvDate.from(Number.POSITIVE_INFINITY)).toThrow(/Infinity is not a unix/);
+    // How some sources write a date they have not got.
+    expect(() => XmltvDate.from(new Date('0001-01-01T00:00:00Z'))).toThrow(
+      'Invalid date value: 0001-01-01T00:00:00.000Z is outside the years 0100–9999',
+    );
+    expect(() => XmltvDate.from(new Date(Number.NaN))).toThrow(/received an Invalid Date/);
+
+    // And one with no end: the last second there is, which is the year 10000
+    // already in a zone east of UTC — where it is left as it was given.
+    const never = XmltvDate.from(new Date('9999-12-31T23:59:59Z'));
+
+    expect(never.inZone('Europe/Bratislava')).toBe(never);
+    expect(never.inZone('America/New_York').text).toBe('99991231185959 -0500');
+    // Where it is written is where its year has to be one of them.
+    expect(() => XmltvDate.from(never, { offset: 60 })).toThrow(
+      '9999-12-31T23:59:59.000Z is outside the years 0100–9999 at +01:00',
+    );
+    expect(XmltvDate.from(new Date('9999-12-31T23:59:59-05:00'), { offset: -300 }).text).toBe(
+      '99991231235959 -0500',
+    );
+    // As a timestamp too, which is one all the same.
+    expect(XmltvDate.from(253_402_318_799, { offset: -300 }).text).toBe('99991231235959 -0500');
+    expect(() => XmltvDate.from(253_402_300_799, { offset: 60 })).toThrow(
+      '9999-12-31T23:59:59.000Z is outside the years 0100–9999 at +01:00',
+    );
+    expect(() => never.shift(1000)).toThrow(
+      '1000 milliseconds from 99991231235959 +0000 is outside the years 0100–9999',
+    );
+    // An hour on is the year 10000 in UTC, and not yet where it is written.
+    expect(XmltvDate.parse('99991231190000 -0500').shift(3_600_000).text).toBe(
+      '99991231200000 -0500',
+    );
+  });
+
+  it('writes the form it was given as JSON: no offset where none was said', () => {
+    expect(JSON.stringify(XmltvDate.parse('202607172030'))).toBe('"202607172030"');
+    expect(JSON.stringify(XmltvDate.parse('20260717203000 +0000'))).toBe('"20260717203000 +0000"');
+    expect(JSON.stringify(XmltvDate.parse('2026'))).toBe('"2026"');
+    expect(JSON.stringify(XmltvDate.from(new Date('2026-07-17T18:30:05Z')))).toBe(
+      '"20260717183005"',
+    );
+
+    // Which the parser reads back as the date it was.
+    for (const text of ['202607172030', '20260717203000 +0000', '2026', '20260717 -0130']) {
+      const date = XmltvDate.parse(text);
+      expect(XmltvDate.parse(date.toJSON())).toEqual(date);
+    }
+  });
+
+  it('formats itself with or without the offset, at its digits or fewer', () => {
+    const date = XmltvDate.parse('20260717203005 +0200');
+
+    expect(date.text).toBe('20260717203005 +0200');
+    expect(`${date}`).toBe('20260717203005 +0200');
+    expect(date.format()).toBe('20260717203005 +0200');
+    expect(date.format({ offset: false })).toBe('20260717203005');
+    expect(date.format({ precision: 8 })).toBe('20260717 +0200');
+    expect(date.format({ offset: false, precision: 4 })).toBe('2026');
+    // More digits than it was given, where they are asked for.
+    expect(XmltvDate.parse('20260717 +0200').format({ precision: 14 })).toBe(
+      '20260717000000 +0200',
+    );
+    // Asked of any Date, which has no offset of its own.
+    expect(XmltvDate.format(new Date('2026-07-17T18:30:05Z'), { precision: 12 })).toBe(
+      '202607171830 +0000',
+    );
+  });
+
+  it('reads a datetime the same however it is written', () => {
+    const date = XmltvDate.parse('20260717203000 +0200');
+
+    expect(XmltvDate.parse(' 20260717203000+0200\n')).toEqual(date);
+    expect(XmltvDate.parse('20260717203000 CEST', { CEST: 120 })).toEqual(date);
+  });
+
+  it('refuses to be cloned, rather than coming out as a plain object', () => {
+    const start = XmltvDate.parse('20260717203000 +0200');
+    const programme = { channel: 'one', start, title: [{ value: 'News' }] };
+
+    // Said by name, with the way that works.
+    expect(() => structuredClone(start)).toThrow(/XmltvDate: copy a programme through JSON/);
+    expect(() => structuredClone(programme)).toThrow(DOMException);
+
+    const { port1 } = new MessageChannel();
+
+    expect(() => port1.postMessage(programme)).toThrow(/XmltvDate/);
+    port1.close();
+
+    // Which is this one.
+    expect(fromRecord(JSON.parse(JSON.stringify(programme)))).toEqual(programme);
+  });
+
+  it('shifts by whole units at its own digits, and at every digit otherwise', () => {
+    const hour = XmltvDate.parse('2026071720 +0200');
+    const later = hour.shift(3_600_000);
+
+    expect(later.text).toBe('2026071721 +0200');
+    expect(hour.shift(90_000).precision).toBe(14);
+    expect(hour.shift(90_000).text).toBe('20260717200130 +0200');
+    // A length in seconds after a time given to the minute, as a context's `at` is.
+    expect(XmltvDate.parse('202607172000 +0200').shift(5_430_000).text).toBe(
+      '20260717213030 +0200',
+    );
+    // A new date; the one shifted is as it was.
+    expect(hour.text).toBe('2026071720 +0200');
+    // A year has no whole number of hours, and is a year still where it stays.
+    expect(XmltvDate.parse('2026').shift(3_600_000).text).toBe('20260101010000 +0000');
+    expect(XmltvDate.parse('2026').shift(0).text).toBe('2026 +0000');
+    // Given no offset, it is given none by moving.
+    expect(XmltvDate.parse('2026071720').shift(3_600_000)).toEqual(XmltvDate.parse('2026071721'));
+  });
+
+  it('shifts to a date there is, and says so where there is none', () => {
+    const start = XmltvDate.parse('20260717200000 +0200');
+
+    // What a length its source left out comes to.
+    expect(() => start.shift(Number.NaN)).toThrow(
+      'Invalid shift: NaN milliseconds from 20260717200000 +0200 is no date',
+    );
+    expect(() => start.shift(1e20)).toThrow(TypeError);
+    // To the millisecond, which is as fine as an instant is.
+    expect(start.shift(0.5)).toEqual(start);
+  });
+
+  it('moves to an offset that its digits cannot say at every digit, rather than to another instant', () => {
+    // Midnight UTC is two in the morning in Bratislava: eight digits there
+    // would say midnight there, two hours earlier.
+    const day = XmltvDate.parse('20260717');
+    const there = day.inZone('Europe/Bratislava');
+
+    expect(there.getTime()).toBe(day.getTime());
+    expect(there.text).toBe('20260717020000 +0200');
+    expect(XmltvDate.from(day, { offset: 120 }).text).toBe('20260717020000 +0200');
+    // Whole minutes stay whole minutes in any zone, which is what a context's
+    // `at` is.
+    expect(XmltvDate.parse('202607172030').inZone('Asia/Kolkata').text).toBe('202607180200 +0530');
+    // And a precision asked for is the caller's to have.
+    expect(XmltvDate.from(day, { offset: 120, precision: 8 }).text).toBe('20260717 +0200');
+  });
+
+  it('keeps its digits where the clock does not move, a year’s and a month’s included', () => {
+    // From no offset to `+0000`, which is the same clock.
+    expect(XmltvDate.parse('200209').inZone('UTC').text).toBe('200209 +0000');
+    expect(XmltvDate.from(XmltvDate.parse('2026'), { offset: 0 }).text).toBe('2026 +0000');
+
+    // The digits asked for, too, of an instant that does not fall on them.
+    const evening = XmltvDate.from(new Date('2026-06-01T15:00:00Z'), { precision: 8 });
+
+    expect(evening.inZone('UTC').text).toBe('20260601 +0000');
+  });
+
+  it('is a value: compared by its instant, and never changed', () => {
+    const early = XmltvDate.parse('20260717200000 +0200');
+    const late = XmltvDate.parse('20260717210000 +0200');
+
+    expect(early < late).toBe(true);
+    expect(+late - +early).toBe(3_600_000);
+    // The instant, not the clock: 18:00Z, said as 20:00, is before 19:00Z.
+    expect(early < XmltvDate.parse('20260717190000 +0000')).toBe(true);
+    expect(early.toISOString()).toBe('2026-07-17T18:00:00.000Z');
+
+    // A Date of its own, whatever is done to it.
+    const date = early.toDate();
+    expect(date.getTime()).toBe(early.getTime());
+    date.setUTCHours(0);
+    expect(early.toISOString()).toBe('2026-07-17T18:00:00.000Z');
+
+    expect(() => {
+      (early as { offset: number | null }).offset = 60;
+    }).toThrow(TypeError);
+  });
+
+  it('takes the dates of another installed copy of the package for its own', async () => {
+    vi.resetModules();
+
+    const { XmltvDate: Theirs } = await import('../src/xmltv/date.js');
+    const text = '20260717200000 +0200';
+    const theirs = Theirs.parse(text);
+
+    expect(Theirs).not.toBe(XmltvDate);
+    expect(theirs instanceof XmltvDate).toBe(true);
+    expect(new Date() instanceof XmltvDate).toBe(false);
+    expect({} instanceof XmltvDate).toBe(false);
+
+    expect(XmltvDate.from(theirs, { precision: 12 }).text).toBe('202607172000 +0200');
+    expect(XmltvDate.format(theirs)).toBe(text);
+    // And the same in a test, which looks inside.
+    expect(theirs).toEqual(XmltvDate.parse(text));
+    expect(theirs).not.toEqual(XmltvDate.parse('20260717200100 +0200'));
+    expect(() => structuredClone(theirs)).toThrow(/XmltvDate: copy a programme through JSON/);
+  });
+
+  it('shows in a console as the form it was given', () => {
+    expect(inspect(XmltvDate.parse('20260717200000 +0200'))).toBe(
+      'XmltvDate [20260717200000 +0200]',
+    );
+    expect(inspect(XmltvDate.from(new Date('2026-07-17T18:30:05Z')))).toBe(
+      'XmltvDate [20260717183005]',
+    );
+    expect(inspect({ date: XmltvDate.parse('2026') })).toBe('{ date: XmltvDate [2026] }');
+    // In a Date's colour, where there is colour.
+    expect(inspect(XmltvDate.parse('2026'), { colors: true })).toBe(
+      'XmltvDate [\u001B[35m2026\u001B[39m]',
+    );
+  });
+
+  // Node.js has Temporal from 26; on 22 and 24 these are left to the next test.
+  const temporal = typeof Temporal !== 'undefined';
+
+  it.skipIf(!temporal)(
+    'gives a Temporal.Instant, and a ZonedDateTime on the clock it was written on',
+    () => {
+      const date = XmltvDate.parse('20260717200000 +0200');
+
+      expect(date.toTemporalInstant().epochMilliseconds).toBe(date.getTime());
+
+      const own = date.toZonedDateTime();
+
+      expect([own.hour, own.offset, own.timeZoneId]).toEqual([20, '+02:00', '+02:00']);
+      expect(XmltvDate.parse('20260717200000 -0130').toZonedDateTime().offset).toBe('-01:30');
+
+      // One given no offset is UTC; and a zone asked for is the zone's clock.
+      const bare = XmltvDate.parse('202607171800').toZonedDateTime();
+
+      expect([bare.hour, bare.timeZoneId]).toEqual([18, 'UTC']);
+
+      const there = date.toZonedDateTime('America/New_York');
+
+      expect([there.hour, there.timeZoneId]).toEqual([14, 'America/New_York']);
+    },
+  );
+
+  it.skipIf(!temporal)(
+    'takes a Temporal.Instant as a bare instant, and a ZonedDateTime with its offset',
+    () => {
+      expect(XmltvDate.from(Temporal.Instant.from('2026-07-17T18:00:00Z'))).toEqual(
+        XmltvDate.from(new Date('2026-07-17T18:00:00Z')),
+      );
+
+      const zoned = Temporal.ZonedDateTime.from('2026-07-17T20:00[Europe/Bratislava]');
+
+      expect(XmltvDate.from(zoned).text).toBe('20260717200000 +0200');
+      expect(XmltvDate.from(zoned, { precision: 12 }).text).toBe('202607172000 +0200');
+      // One that is at UTC says so, where an Instant says nothing.
+      expect(XmltvDate.from(zoned.withTimeZone('UTC')).offset).toBe(0);
+      // A zone's local mean time, before its first standard one, is no whole
+      // number of minutes, which is all XMLTV writes.
+      expect(() =>
+        XmltvDate.from(Temporal.ZonedDateTime.from('1880-01-01T00:00[Europe/Bratislava]')),
+      ).toThrow(/whole minutes/);
+
+      // The year XMLTV can write is the one where it is written, as with a Date.
+      const last = Temporal.ZonedDateTime.from('9999-12-31T23:59:59-05:00[-05:00]');
+
+      expect(XmltvDate.from(last).text).toBe('99991231235959 -0500');
+      expect(XmltvDate.from(last.toInstant(), { offset: -300 }).text).toBe('99991231235959 -0500');
+      expect(() => XmltvDate.from(last, { offset: 0 })).toThrow('at +00:00');
+      expect(() => XmltvDate.from(last.toInstant())).toThrow(/outside the years 0100–9999$/);
+
+      const past = Temporal.ZonedDateTime.from('+010000-01-01T00:59:59+01:00[+01:00]');
+
+      expect(() => XmltvDate.from(past)).toThrow('at +01:00');
+      expect(XmltvDate.from(past, { offset: 0 }).text).toBe('99991231235959 +0000');
+    },
+  );
+
+  it('says so where there is no Temporal, and what it takes when given what it does not', () => {
+    expect(() => XmltvDate.from({} as never)).toThrow(/expected an XmltvDate, a Date/);
+
+    vi.stubGlobal('Temporal', undefined);
+
+    try {
+      expect(() => XmltvDate.parse('2026').toTemporalInstant()).toThrow(
+        /no Temporal: Node.js has it from version 26/,
+      );
+      expect(() => XmltvDate.parse('2026').toZonedDateTime()).toThrow(/no Temporal/);
+      expect(() => XmltvDate.from({} as never)).toThrow(/expected an XmltvDate, a Date/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('is equal in a test only to a date at the same instant, offset and digits', () => {
+    const date = XmltvDate.parse('20260717200000 +0200');
+    const same = XmltvDate.from(new Date('2026-07-17T18:00:00Z'), { offset: 120 });
+
+    // One asked for its text, which it then keeps, and one not.
+    expect(date.text).toBe('20260717200000 +0200');
+    expect(same).not.toBe(date);
+    expect(same).toStrictEqual(date);
+    expect(date).not.toEqual(XmltvDate.parse('20260717190000 +0100')); // the offset
+    expect(XmltvDate.parse('2026 +0000')).not.toEqual(XmltvDate.parse('2026')); // whether one was given
+    expect(date).not.toEqual(XmltvDate.from(date, { precision: 12 })); // the digits
+    expect(date).not.toEqual(XmltvDate.parse('20260717200100 +0200')); // the instant
+    expect(date).not.toEqual({});
+
+    // Inside a programme, matched whole or in part, and whatever compares them:
+    // each finds its own way in, and none can see a `#private` field.
+    const programme = { channel: 'one', start: date };
+    const later = { start: XmltvDate.parse('20260717200100 +0200') };
+
+    expect(programme).toMatchObject({ start: same });
+    expect(programme).not.toMatchObject(later);
+    expect(programme).not.toEqual({ channel: 'one', ...later });
+    expect(programme).not.toEqual(expect.objectContaining(later));
+    expect(isDeepStrictEqual(date, same)).toBe(true);
+    expect(isDeepStrictEqual(date, later.start)).toBe(false);
+    // An instant its digits leave out is still another instant.
+    expect(XmltvDate.from(new Date(0), { precision: 8 })).not.toEqual(
+      XmltvDate.from(new Date(1000), { precision: 8 }),
     );
   });
 });
 
 const maximalProgramme: XmltvProgramme = {
   channel: 'one.example.tv',
-  start: new Date('2026-07-17T20:30:00Z'),
-  stop: new Date('2026-07-17T22:00:00Z'),
-  pdcStart: new Date('2026-07-17T20:29:00Z'),
-  vpsStart: new Date('2026-07-17T20:30:00Z'),
+  start: XmltvDate.parse('20260717203000 +0000'),
+  stop: XmltvDate.parse('20260717220000 +0000'),
+  pdcStart: XmltvDate.parse('20260717202900 +0000'),
+  vpsStart: XmltvDate.parse('20260717203000 +0000'),
   showview: '123-456',
   videoplus: '987654',
   clumpidx: '0/2',
@@ -305,7 +652,7 @@ const maximalProgramme: XmltvProgramme = {
     ],
     presenter: ['Milan Moderátor'],
   },
-  date: parseXmltvDate('2026'),
+  date: XmltvDate.parse('2026'),
   category: [
     { value: 'News', lang: 'en' },
     { value: 'Správy', lang: 'sk' },
@@ -320,7 +667,10 @@ const maximalProgramme: XmltvProgramme = {
   episodeNum: [{ system: 'xmltv_ns', value: '0.5.' }],
   video: { present: true, colour: false, aspect: '16:9', quality: 'HDTV' },
   audio: { present: true, stereo: 'dolby digital' },
-  previouslyShown: { start: new Date('2026-07-10T20:30:00Z'), channel: 'one.example.tv' },
+  previouslyShown: {
+    start: XmltvDate.parse('20260710203000 +0000'),
+    channel: 'one.example.tv',
+  },
   premiere: { value: 'Premiéra', lang: 'sk' },
   lastChance: true,
   new: true,
@@ -380,7 +730,7 @@ describe('serialize', () => {
       const xml = serializeProgramme(
         {
           channel: 'one.example.tv',
-          start: new Date('2026-07-17T20:30:00Z'),
+          start: XmltvDate.from(new Date('2026-07-17T20:30:00Z')),
           title: [{ value: 'A' }],
           icon: [{ src: 'stills/a.png' }],
           image: [{ value: '/art/a.jpg', type: 'poster' }],
@@ -524,9 +874,9 @@ describe('serialize', () => {
   it('round-trips a start offset and a precision-truncated <date> through serialize/parse', () => {
     const xml = serializeProgramme({
       channel: 'x',
-      start: parseXmltvDate('20260717203000 +0200'),
+      start: XmltvDate.parse('20260717203000 +0200'),
       title: [{ value: 'T' }],
-      date: parseXmltvDate('1999'),
+      date: XmltvDate.parse('1999'),
     });
 
     // Offset kept on start; <date> emitted bare (no time, no offset).
@@ -534,15 +884,15 @@ describe('serialize', () => {
     expect(xml).toContain('<date>1999</date>');
 
     const parsed = parseXmltvString(`<tv>${xml}</tv>`).programmes[0]!;
-    expect(getXmltvOffset(parsed.start)).toBe(120);
+    expect(parsed.start.offset ?? 0).toBe(120);
     expect(parsed.start.getTime()).toBe(Date.UTC(2026, 6, 17, 18, 30));
-    expect(getXmltvPrecision(parsed.date!)).toBe(4);
+    expect(parsed.date!.precision).toBe(4);
   });
 
   it('omits absent optional fields', () => {
     const xml = serializeProgramme({
       channel: 'x',
-      start: new Date('2026-07-17T00:00:00Z'),
+      start: XmltvDate.from(new Date('2026-07-17T00:00:00Z')),
       title: [{ value: 'T' }],
     });
     expect(xml).not.toContain('<desc');
@@ -697,7 +1047,7 @@ describe('provider extensions on the way out', () => {
     const xml = serializeProgramme(
       {
         channel: 'one.example.tv',
-        start: new Date('2026-07-17T20:30:00Z'),
+        start: XmltvDate.from(new Date('2026-07-17T20:30:00Z')),
         title: [{ value: 'News' }],
         credits: { extra: [{ name: 'award', value: 'Emmy' }] },
         video: { extra: [{ name: 'hdr', value: 'dolby-vision' }] },
@@ -780,7 +1130,7 @@ describe('writeXmltvStream', () => {
     const xml = await collect(
       writeXmltvStream({
         meta: {
-          date: new Date('2026-07-17T00:00:00Z'),
+          date: XmltvDate.from(new Date('2026-07-17T00:00:00Z')),
           generatorInfoName: 'epg-tools',
           sourceInfoName: 'Test & Source',
         },
@@ -850,7 +1200,7 @@ describe.skipIf(!xmllintAvailable)('DTD validity (xmllint against official xmltv
     const xml = await collect(
       writeXmltvStream({
         meta: {
-          date: new Date('2026-07-17T00:00:00Z'),
+          date: XmltvDate.from(new Date('2026-07-17T00:00:00Z')),
           sourceInfoName: 'Test Source',
           sourceInfoUrl: 'https://example.tv',
           sourceDataUrl: 'https://example.tv/data',
@@ -862,7 +1212,7 @@ describe.skipIf(!xmllintAvailable)('DTD validity (xmllint against official xmltv
           maximalProgramme,
           {
             channel: 'two.example.tv',
-            start: new Date('2026-07-18T06:00:00Z'),
+            start: XmltvDate.from(new Date('2026-07-18T06:00:00Z')),
             title: [{ value: 'Minimal' }],
           },
         ],
@@ -986,12 +1336,14 @@ describe('warnings', () => {
 
   it('resolves named timezones via the timezones parse option, and warns on unmapped ones', () => {
     const xml =
-      '<tv><programme start="20260717203000 BST" channel="c"><title>T</title></programme></tv>';
+      '<tv><programme start="20260717203000 BST" stop="20260717210000 BST" channel="c">' +
+      '<title>T</title></programme></tv>';
 
     // With a mapping the programme parses and the offset is preserved.
     const mapped = parseXmltvString(xml, { timezones: { BST: 60 } });
     expect(mapped.programmes).toHaveLength(1);
-    expect(getXmltvOffset(mapped.programmes[0]!.start)).toBe(60);
+    expect(mapped.programmes[0]!.start.offset).toBe(60);
+    expect(mapped.programmes[0]!.stop!.text).toBe('20260717210000 +0100');
     expect(mapped.warnings).toEqual([]);
 
     // Without it the unknown zone drops the programme with a naming warning.
@@ -1444,7 +1796,11 @@ describe('processing instructions', () => {
         ],
         channels: [],
         programmes: [
-          { channel: 'c', start: new Date('2026-07-17T20:00:00Z'), title: [{ value: 'T' }] },
+          {
+            channel: 'c',
+            start: XmltvDate.from(new Date('2026-07-17T20:00:00Z')),
+            title: [{ value: 'T' }],
+          },
         ],
       }),
     );
@@ -1594,7 +1950,11 @@ describe('processing instructions', () => {
         { indent: 2 },
       ),
       serializeProgramme(
-        { channel: 'c', start: new Date('2026-07-17T20:00:00Z'), title: [{ value: 'T' }] },
+        {
+          channel: 'c',
+          start: XmltvDate.from(new Date('2026-07-17T20:00:00Z')),
+          title: [{ value: 'T' }],
+        },
         { indent: 2 },
       ),
       serializeDocumentFooter({ indent: 2 }),
@@ -1677,7 +2037,7 @@ describe('cancelling', () => {
 
   const oneProgramme = {
     channel: 'c',
-    start: new Date('2026-07-17T20:00:00Z'),
+    start: XmltvDate.from(new Date('2026-07-17T20:00:00Z')),
     title: [{ value: 'T' }],
   };
 
@@ -1854,13 +2214,16 @@ describe('parseXmltvStream', () => {
   it('round-trips a rich document across awkward chunk boundaries', async () => {
     const simple: XmltvProgramme = {
       channel: 'two.example.tv',
-      start: new Date('2026-07-18T06:00:00Z'),
+      start: XmltvDate.parse('20260718060000 +0000'),
       title: [{ value: 'Ráno' }],
     };
 
     const xml = await collect(
       writeXmltvStream({
-        meta: { generatorInfoName: 'epg-tools', date: new Date('2026-07-17T00:00:00Z') },
+        meta: {
+          generatorInfoName: 'epg-tools',
+          date: XmltvDate.parse('20260717000000 +0000'),
+        },
         channels,
         programmes: [maximalProgramme, simple],
       }),
@@ -1871,7 +2234,7 @@ describe('parseXmltvStream', () => {
 
       expect(events[0]).toEqual({
         type: 'meta',
-        value: { generatorInfoName: 'epg-tools', date: new Date('2026-07-17T00:00:00Z') },
+        value: { generatorInfoName: 'epg-tools', date: XmltvDate.parse('20260717000000 +0000') },
       });
 
       const parsedChannels = events.filter((e) => e.type === 'channel').map((e) => e.value);
@@ -1940,7 +2303,7 @@ describe('parseXmltvStream', () => {
     const programme = events.find((e) => e.type === 'programme')?.value as XmltvProgramme;
     expect(programme).toEqual({
       channel: 'c',
-      start: new Date('2026-07-17T20:00:00Z'),
+      start: XmltvDate.parse('20260717200000 +0000'),
       title: [{ value: 'T' }],
       video: { present: true, aspect: '16:9' },
       extra: [
@@ -1952,7 +2315,7 @@ describe('parseXmltvStream', () => {
   describe('provider extensions (tvheadend-style)', () => {
     const extended: XmltvProgramme = {
       channel: 'one.example.tv',
-      start: new Date('2026-07-17T20:30:00Z'),
+      start: XmltvDate.parse('20260717203000 +0000'),
       title: [{ value: 'Show' }],
       category: [{ value: 'Dokumentárny film', lang: 'sk', extraAttributes: { eit: '0x23' } }],
       extraAttributes: { uniqueID: 'ev-123456' },
@@ -2113,7 +2476,7 @@ describe('parseXmltvStream', () => {
     it('round-trips extension attributes on every element type', async () => {
       const deep: XmltvProgramme = {
         channel: 'one.example.tv',
-        start: new Date('2026-07-17T20:30:00Z'),
+        start: XmltvDate.parse('20260717203000 +0000'),
         title: [{ value: 'Deep' }],
         credits: {
           director: [{ value: 'Dir', extraAttributes: { imdb: 'nm1' } }],
@@ -2266,8 +2629,8 @@ describe('parseXmltvString', () => {
     expect(doc.warnings).toEqual([]);
     expect(doc.channels).toEqual([{ id: '', displayName: [{ value: 'Only Channel' }] }]);
     expect(doc.programmes).toEqual([
-      { channel: '', start: parseXmltvDate('20260717200000 +0000'), title: [{ value: 'A' }] },
-      { channel: '', start: parseXmltvDate('20260717210000 +0000'), title: [{ value: 'B' }] },
+      { channel: '', start: XmltvDate.parse('20260717200000 +0000'), title: [{ value: 'A' }] },
+      { channel: '', start: XmltvDate.parse('20260717210000 +0000'), title: [{ value: 'B' }] },
     ]);
   });
 
@@ -2401,7 +2764,7 @@ describe('real-world fixture (epg-parser basic.xml)', () => {
 
     // Multi-line root tag: attributes spanning newlines still parse.
     expect(whole.meta).toEqual({
-      date: parseXmltvDate('20220401000000 +0000'),
+      date: XmltvDate.parse('20220401000000 +0000'),
       sourceInfoName: 'example',
       sourceInfoUrl: 'example.com',
       sourceDataUrl: 'example.com/a',
@@ -2443,8 +2806,8 @@ describe('real-world fixture (epg-parser basic.xml)', () => {
     // real-world compatibility check.
     expect(programmes[0]).toEqual({
       channel: 'I10436.labs.zap2it.com',
-      start: parseXmltvDate('20080715003000 -0600'),
-      stop: parseXmltvDate('20080715010000 -0600'),
+      start: XmltvDate.parse('20080715003000 -0600'),
+      stop: XmltvDate.parse('20080715010000 -0600'),
       title: [{ value: 'NOW on PBS', lang: 'en' }],
       subTitle: [{ value: 'Pilot', lang: 'en' }],
       desc: [
@@ -2454,7 +2817,7 @@ describe('real-world fixture (epg-parser basic.xml)', () => {
           lang: 'en',
         },
       ],
-      date: parseXmltvDate('20080711'),
+      date: XmltvDate.parse('20080711'),
       category: [
         { value: 'Newsmagazine', lang: 'en' },
         { value: 'Interview', lang: 'en' },
@@ -2477,7 +2840,7 @@ describe('real-world fixture (epg-parser basic.xml)', () => {
       ],
       video: { present: true, colour: false, aspect: '16:9', quality: 'HDTV' },
       audio: { present: true, stereo: 'Dolby Digital' },
-      previouslyShown: { start: parseXmltvDate('20080711000000'), channel: 'channel-two.tv' },
+      previouslyShown: { start: XmltvDate.parse('20080711000000'), channel: 'channel-two.tv' },
       premiere: { value: 'First time on British TV' },
       lastChance: { value: 'Last time on this channel', lang: 'en' },
       new: true,
@@ -2582,8 +2945,8 @@ describe('real-world fixture (epg-parser basic.xml)', () => {
     // is still useful, so it is kept rather than dropped or warned about.)
     expect(programmes[1]).toEqual({
       channel: 'I10759.labs.zap2it.com',
-      start: parseXmltvDate('20080715010000 -0600'),
-      stop: parseXmltvDate('20080715023000 -0600'),
+      start: XmltvDate.parse('20080715010000 -0600'),
+      stop: XmltvDate.parse('20080715023000 -0600'),
       title: [],
     });
   });
@@ -2816,31 +3179,42 @@ describe('node stream transforms', () => {
       },
     );
 
-    // Re-serialized output parses back to the same channels and programmes.
+    // Re-serialized output parses back to the same channels and programmes —
+    // but for the one date the source gave without an offset, which the writer
+    // says, so it comes back as +0000: the same instant, now with its offset.
     const original = parseXmltvString(source.toString('utf8'));
     const roundTripped = parseXmltvString(xml);
+    const [first, ...rest] = original.programmes;
+    const shown = first!.previouslyShown!;
+    expect(shown.start!.offset).toBeNull();
     expect(roundTripped.channels).toEqual(original.channels);
-    expect(roundTripped.programmes).toEqual(original.programmes);
+    expect(roundTripped.programmes).toEqual([
+      {
+        ...first,
+        previouslyShown: { ...shown, start: XmltvDate.from(shown.start!, { offset: 0 }) },
+      },
+      ...rest,
+    ]);
   });
 });
 
 describe('named time zones', () => {
   const bratislava = 'Europe/Bratislava';
 
-  describe('zonedXmltvDate', () => {
+  describe('XmltvDate.zoned', () => {
     it("reads a wall clock in the zone it was written in, not the machine's", () => {
-      const summer = zonedXmltvDate('2026-07-17 20:00', bratislava);
-      const winter = zonedXmltvDate('2026-12-25 18:30', bratislava);
+      const summer = XmltvDate.zoned('2026-07-17 20:00', bratislava);
+      const winter = XmltvDate.zoned('2026-12-25 18:30', bratislava);
 
       // The instant is what the guide is merged by; the offset is what it is
       // written with. Both come from the zone rather than from `TZ`.
       expect(summer.toISOString()).toBe('2026-07-17T18:00:00.000Z');
-      expect(getXmltvOffset(summer)).toBe(120);
-      expect(formatXmltvDate(summer)).toBe('202607172000 +0200');
+      expect(summer.offset ?? 0).toBe(120);
+      expect(XmltvDate.format(summer)).toBe('202607172000 +0200');
 
       expect(winter.toISOString()).toBe('2026-12-25T17:30:00.000Z');
-      expect(getXmltvOffset(winter)).toBe(60);
-      expect(formatXmltvDate(winter)).toBe('202612251830 +0100');
+      expect(winter.offset ?? 0).toBe(60);
+      expect(XmltvDate.format(winter)).toBe('202612251830 +0100');
     });
 
     it.each([
@@ -2853,25 +3227,25 @@ describe('named time zones', () => {
       ['2026-07', 6, '202607 +0200'],
       ['2026', 4, '2026 +0100'],
     ])('takes %j and keeps how much of it was said', (local, precision, formatted) => {
-      const date = zonedXmltvDate(local, bratislava);
+      const date = XmltvDate.zoned(local, bratislava);
 
-      expect(getXmltvPrecision(date)).toBe(precision);
-      expect(formatXmltvDate(date)).toBe(formatted);
+      expect(date.precision).toBe(precision);
+      expect(XmltvDate.format(date)).toBe(formatted);
     });
 
     it('takes the first of an hour the clocks repeated', () => {
       // 03:00 becomes 02:00 that night, so 02:30 happens twice. A guide is read
       // forwards, so it means the first — and the two differ by an hour.
-      const repeated = zonedXmltvDate('2026-10-25 02:30', bratislava);
+      const repeated = XmltvDate.zoned('2026-10-25 02:30', bratislava);
 
       expect(repeated.toISOString()).toBe('2026-10-25T00:30:00.000Z');
-      expect(getXmltvOffset(repeated)).toBe(120);
+      expect(repeated.offset ?? 0).toBe(120);
 
       // Either side of the change is unambiguous and comes out as written.
-      expect(zonedXmltvDate('2026-10-25 01:30', bratislava).toISOString()).toBe(
+      expect(XmltvDate.zoned('2026-10-25 01:30', bratislava).toISOString()).toBe(
         '2026-10-24T23:30:00.000Z',
       );
-      expect(zonedXmltvDate('2026-10-25 03:30', bratislava).toISOString()).toBe(
+      expect(XmltvDate.zoned('2026-10-25 03:30', bratislava).toISOString()).toBe(
         '2026-10-25T02:30:00.000Z',
       );
     });
@@ -2879,15 +3253,50 @@ describe('named time zones', () => {
     it('moves an hour the clocks skipped forward by the gap', () => {
       // 02:00 becomes 03:00, so 02:30 never happened. It reads as 03:30, which
       // keeps the night in order and the gaps the length the source gave them.
-      const skipped = zonedXmltvDate('2026-03-29 02:30', bratislava);
+      const skipped = XmltvDate.zoned('2026-03-29 02:30', bratislava);
 
       expect(skipped.toISOString()).toBe('2026-03-29T01:30:00.000Z');
-      expect(getXmltvOffset(skipped)).toBe(120);
-      expect(formatXmltvDate(skipped)).toBe('202603290330 +0200');
+      expect(skipped.offset ?? 0).toBe(120);
+      expect(XmltvDate.format(skipped)).toBe('202603290330 +0200');
 
-      expect(zonedXmltvDate('2026-03-29 01:30', bratislava).toISOString()).toBe(
+      expect(XmltvDate.zoned('2026-03-29 01:30', bratislava).toISOString()).toBe(
         '2026-03-29T00:30:00.000Z',
       );
+    });
+
+    it('begins a day whose midnight the clocks skipped at the hour it does begin', () => {
+      // Cairo's clocks go forward at midnight. Eight digits would say midnight
+      // at the new offset: an hour before the day began, and another instant.
+      const day = XmltvDate.zoned('2026-04-24', 'Africa/Cairo');
+
+      expect(day.toISOString()).toBe('2026-04-23T22:00:00.000Z');
+      expect(day.text).toBe('20260424010000 +0300');
+      expect(XmltvDate.zoned('2026-04-25', 'Africa/Cairo').text).toBe('20260425 +0300');
+      // An hour skipped by an hour is a whole hour still, and by half of one is not.
+      expect(XmltvDate.zoned('2026-03-29 02', bratislava).text).toBe('2026032903 +0200');
+      expect(XmltvDate.zoned('2026-10-04 02', 'Australia/Lord_Howe').text).toBe(
+        '20261004023000 +1100',
+      );
+    });
+
+    it('is written as the date it is, whatever the day, the zone and the digits', () => {
+      const wrong: string[] = [];
+
+      for (const zone of [bratislava, 'Africa/Cairo', 'America/Havana', 'Australia/Lord_Howe']) {
+        for (let day = Date.UTC(2026, 0, 1); day < Date.UTC(2027, 0, 1); day += 86_400_000) {
+          const local = new Date(day).toISOString().slice(0, 10);
+
+          for (const given of [local.slice(0, 7), local, `${local} 02`, `${local} 02:30`]) {
+            const date = XmltvDate.zoned(given, zone);
+
+            if (XmltvDate.parse(date.toJSON()).getTime() !== date.getTime()) {
+              wrong.push(`${given} ${zone}: ${date.toJSON()} is not ${date.toISOString()}`);
+            }
+          }
+        }
+      }
+
+      expect(wrong).toEqual([]);
     });
 
     // The hour after each change, on the hour, is the change's own instant — and
@@ -2900,10 +3309,10 @@ describe('named time zones', () => {
       [bratislava, '2026-03-29 02:00', '2026-03-29T01:00:00.000Z', '202603290300 +0200'],
       ['America/New_York', '2026-03-08 03:00', '2026-03-08T07:00:00.000Z', '202603080300 -0400'],
     ])('reads %s %s on the right side of the change', (zone, local, instant, formatted) => {
-      const date = zonedXmltvDate(local, zone);
+      const date = XmltvDate.zoned(local, zone);
 
       expect(date.toISOString()).toBe(instant);
-      expect(formatXmltvDate(date)).toBe(formatted);
+      expect(XmltvDate.format(date)).toBe(formatted);
     });
 
     it('changes offset at the very instant the clocks do', () => {
@@ -2923,10 +3332,10 @@ describe('named time zones', () => {
       ['Australia/Sydney', '2026-07-17 22:00', '2026-07-17T12:00:00.000Z', 600],
       ['UTC', '2026-07-17 20:00', '2026-07-17T20:00:00.000Z', 0],
     ])('handles %s at %s', (zone, local, instant, offset) => {
-      const date = zonedXmltvDate(local, zone);
+      const date = XmltvDate.zoned(local, zone);
 
       expect(date.toISOString()).toBe(instant);
-      expect(getXmltvOffset(date)).toBe(offset);
+      expect(date.offset ?? 0).toBe(offset);
     });
 
     it.each([
@@ -2938,12 +3347,23 @@ describe('named time zones', () => {
       '0099-01-01',
       'yesterday',
       '',
+      // What JSON has for a time a source did not give, or gave as a number.
+      null,
+      20_260_717,
     ])('refuses %j', (local) => {
-      expect(() => zonedXmltvDate(local, bratislava)).toThrow(XmltvDateError);
+      expect(() => XmltvDate.zoned(local as string, bratislava)).toThrow(XmltvDateError);
+    });
+
+    it('says a number is one, where its digits as text would be a time', () => {
+      expect(XmltvDate.zoned('20260717', bratislava).text).toBe('20260717 +0200');
+      expect(() => XmltvDate.zoned(20_260_717 as never, bratislava)).toThrow(
+        'Invalid XMLTV date "20260717": expected a local datetime with no offset, ' +
+          'such as "2026-07-17 20:00", as text and not as a number (at index 0)',
+      );
     });
 
     it('names the zone it cannot find', () => {
-      expect(() => zonedXmltvDate('2026-07-17 20:00', 'Europe/Nowhere')).toThrow(
+      expect(() => XmltvDate.zoned('2026-07-17 20:00', 'Europe/Nowhere')).toThrow(
         /Unknown time zone "Europe\/Nowhere"/,
       );
     });
@@ -2955,62 +3375,66 @@ describe('named time zones', () => {
 
       // The same abbreviation, worth an hour more in July than in January —
       // which is what a source stamping every datetime `CET` actually means.
-      expect(parseXmltvDate('20260717200000 CET', timezones).toISOString()).toBe(
+      expect(XmltvDate.parse('20260717200000 CET', timezones).toISOString()).toBe(
         '2026-07-17T18:00:00.000Z',
       );
-      expect(parseXmltvDate('20261225183000 CET', timezones).toISOString()).toBe(
+      expect(XmltvDate.parse('20261225183000 CET', timezones).toISOString()).toBe(
         '2026-12-25T17:30:00.000Z',
       );
-      expect(getXmltvOffset(parseXmltvDate('20260717200000 CET', timezones))).toBe(120);
+      expect(XmltvDate.parse('20260717200000 CET', timezones).offset ?? 0).toBe(120);
     });
 
-    it('agrees with zonedXmltvDate about the awkward hours', () => {
+    it('agrees with XmltvDate.zoned about the awkward hours', () => {
       const timezones = { CET: xmltvZone(bratislava) };
 
       for (const local of ['20261025023000', '20260329023000', '20260717200000']) {
-        expect(parseXmltvDate(`${local} CET`, timezones).getTime(), local).toBe(
-          zonedXmltvDate(local, bratislava).getTime(),
+        expect(XmltvDate.parse(`${local} CET`, timezones).getTime(), local).toBe(
+          XmltvDate.zoned(local, bratislava).getTime(),
         );
       }
     });
 
     it('keeps the digits it was given for an hour that never happened', () => {
-      const skipped = parseXmltvDate('20260329023000 CET', { CET: xmltvZone(bratislava) });
+      const skipped = XmltvDate.parse('20260329023000 CET', { CET: xmltvZone(bratislava) });
 
-      // The same moment `zonedXmltvDate` reads it as, written the only way a
+      // The same moment `XmltvDate.zoned` reads it as, written the only way a
       // parsed datetime can be: the digits as they came, and the offset from
       // before the change — a parser cannot move the clock it was handed.
       expect(skipped.toISOString()).toBe('2026-03-29T01:30:00.000Z');
-      expect(formatXmltvDate(skipped)).toBe('20260329023000 +0100');
-      expect(formatXmltvDate(zonedXmltvDate('20260329023000', bratislava))).toBe(
+      expect(XmltvDate.format(skipped)).toBe('20260329023000 +0100');
+      expect(XmltvDate.format(XmltvDate.zoned('20260329023000', bratislava))).toBe(
         '20260329033000 +0200',
       );
     });
 
     it('still takes a fixed offset, and refuses one that is not an offset', () => {
-      expect(parseXmltvDate('20260717200000 CEST', { CEST: 120 }).toISOString()).toBe(
+      expect(XmltvDate.parse('20260717200000 CEST', { CEST: 120 }).toISOString()).toBe(
         '2026-07-17T18:00:00.000Z',
       );
-      expect(() => parseXmltvDate('20260717200000 NUTS', { NUTS: () => Number.NaN })).toThrow(
+      // One worth nothing is an offset given, not none.
+      expect(XmltvDate.parse('20260117180000 WET', { WET: 0 }).offset).toBe(0);
+      expect(() => XmltvDate.parse('20260717200000 NUTS', { NUTS: () => Number.NaN })).toThrow(
         /not an offset in minutes/,
       );
     });
   });
 
-  describe('setXmltvZone', () => {
+  describe('inZone', () => {
     it('leaves the instant alone and says where to read it', () => {
-      const instant = new Date('2026-07-17T18:00:00.000Z');
-      const local = setXmltvZone(instant, bratislava);
+      const instant = XmltvDate.from(new Date('2026-07-17T18:00:00.000Z'));
+      const local = instant.inZone(bratislava);
 
-      expect(local).toBe(instant);
-      expect(local.getTime()).toBe(Date.parse('2026-07-17T18:00:00.000Z'));
-      expect(formatXmltvDate(local)).toBe('20260717200000 +0200');
+      expect(local.getTime()).toBe(instant.getTime());
+      expect(local.offset).toBe(120);
+      expect(XmltvDate.format(local)).toBe('20260717200000 +0200');
+      expect(instant.offset).toBeNull(); // a new date; the one asked is as it was
+      expect(local.inZone(bratislava)).toBe(local); // already read there
     });
 
     it('gives the same zone a different offset in winter', () => {
-      expect(formatXmltvDate(setXmltvZone(new Date('2026-12-25T17:30:00.000Z'), bratislava))).toBe(
-        '20261225183000 +0100',
-      );
+      expect(
+        XmltvDate.format(XmltvDate.from(new Date('2026-12-25T17:30:00.000Z')).inZone(bratislava)),
+      ).toBe('20261225183000 +0100');
     });
   });
 

@@ -23,9 +23,8 @@
  *   1ms of the main thread's time, against 12 for the same bytes sent as a
  *   string, which the main thread copies and a file write encodes again. A store that keeps
  *   something no thread can make is sent lines — each programme's record as
- *   JSON, because a `Date` copied to another thread loses the offset and the
- *   precision this package keeps on it — and handed programmes read back from
- *   them.
+ *   JSON, because an `XmltvDate` cannot be copied to another thread — and handed
+ *   programmes read back from them.
  * - **events**, said on the main thread, where the reporter is — an error made
  *   plain on the way, since copying one keeps neither its name nor anything a
  *   library hung on it.
@@ -247,7 +246,7 @@ function plainEvent(event: EpgEventInput): EpgEventInput {
  * Send something to the other side, whatever a site put in it.
  *
  * A site's `log` and `warn` take fields of its own, which may hold something no
- * thread can be handed — a function, a socket — and what it throws, or what a
+ * thread can be handed — a function, an `XmltvDate` — and what it throws, or what a
  * run is cancelled with, may hold one too, as itself or as an error's `cause`.
  * As the JSON reporter does with them: what survives JSON goes as JSON, and
  * what does not is named in place of its value (see `SaidFields`) — never a

@@ -3,7 +3,13 @@
     "target": "ES2023",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2023", "ES2024.Collection", "ES2024.Promise", "ESNext.Disposable"],
+    "lib": [
+      "ES2023",
+      "ES2024.Collection",
+      "ES2024.Promise",
+      "ESNext.Disposable",
+      "ESNext.Temporal"
+    ],
     "types": ["node"],
     "strict": true,
     "noUncheckedIndexedAccess": true,

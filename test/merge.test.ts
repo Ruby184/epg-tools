@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import type { CacheStore, ChannelDayKey } from '../src/cache/types.js';
 import type { EpgEvent } from '../src/core/events.js';
 import type { GrabberChannel, SiteConfig } from '../src/grabber/types.js';
@@ -10,7 +11,6 @@ import { mergeChannels } from '../src/merge/channel.js';
 import { mergeProgrammeLists, mergeProgrammes, resolveMatch } from '../src/merge/programme.js';
 import { normalizeTitle } from '../src/merge/text.js';
 import { DEFAULT_UNION, ResolvedUnion, resolveUnion } from '../src/merge/union.js';
-import { parseXmltvDate } from '../src/xmltv/main.js';
 import type { BuildGuideOptions, MergeUnion } from '../src/merge/types.js';
 import type { XmltvChannel, XmltvProgramme } from '../src/xmltv/types.js';
 import { collect as collectEvents } from './reporting.js';
@@ -30,7 +30,7 @@ function prog(
 ): XmltvProgramme {
   return {
     channel,
-    start: new Date(start),
+    start: XmltvDate.from(new Date(start)),
     title: [lang ? { value: title, lang } : { value: title }],
     ...extras,
   };
@@ -95,7 +95,7 @@ describe('mergeProgrammes', () => {
   it('unions multi-language text arrays and dedupes identical (lang, value) pairs', () => {
     const base: XmltvProgramme = {
       channel: 'X',
-      start: new Date('2026-01-15T10:00:00Z'),
+      start: XmltvDate.from(new Date('2026-01-15T10:00:00Z')),
       title: [{ value: 'Správy', lang: 'sk' }],
       desc: [{ value: 'Popis', lang: 'sk' }],
       category: [
@@ -105,7 +105,7 @@ describe('mergeProgrammes', () => {
     };
     const extra: XmltvProgramme = {
       channel: 'X',
-      start: new Date('2026-01-15T10:00:00Z'),
+      start: XmltvDate.from(new Date('2026-01-15T10:00:00Z')),
       title: [
         { value: 'News', lang: 'en' },
         { value: 'Správy', lang: 'sk' },
@@ -139,17 +139,17 @@ describe('mergeProgrammes', () => {
   it('prefers base scalars and falls back to extra when base lacks them', () => {
     const base: XmltvProgramme = {
       channel: 'X',
-      start: new Date('2026-01-15T10:00:00Z'),
-      stop: new Date('2026-01-15T11:00:00Z'),
+      start: XmltvDate.from(new Date('2026-01-15T10:00:00Z')),
+      stop: XmltvDate.from(new Date('2026-01-15T11:00:00Z')),
       title: [{ value: 'A' }],
-      date: parseXmltvDate('2020'),
+      date: XmltvDate.parse('2020'),
     };
     const extra: XmltvProgramme = {
       channel: 'Y',
-      start: new Date('2026-01-15T10:00:00Z'),
-      stop: new Date('2026-01-15T11:30:00Z'),
+      start: XmltvDate.from(new Date('2026-01-15T10:00:00Z')),
+      stop: XmltvDate.from(new Date('2026-01-15T11:30:00Z')),
       title: [{ value: 'B' }],
-      date: parseXmltvDate('2021'),
+      date: XmltvDate.parse('2021'),
       language: { value: 'en' },
       new: true,
       length: { units: 'minutes', value: 60 },
@@ -159,8 +159,8 @@ describe('mergeProgrammes', () => {
 
     expect(merged).not.toBe(base);
     expect(merged.channel).toBe('X');
-    expect(merged.stop).toEqual(new Date('2026-01-15T11:00:00Z'));
-    expect(merged.date).toEqual(parseXmltvDate('2020'));
+    expect(merged.stop).toEqual(base.stop);
+    expect(merged.date).toEqual(XmltvDate.parse('2020'));
     // Base lacks these, so extra fills in.
     expect(merged.language).toEqual({ value: 'en' });
     expect(merged.new).toBe(true);
@@ -268,7 +268,7 @@ describe('mergeProgrammes', () => {
 });
 
 describe('merge.union', () => {
-  const at = new Date('2026-01-15T20:00:00Z');
+  const at = XmltvDate.from(new Date('2026-01-15T20:00:00Z'));
   /** Two programmes for one broadcast, carrying `base` and `extra`'s texts. */
   const merge = (
     base: Partial<XmltvProgramme>,
@@ -789,7 +789,7 @@ describe('mergeProgrammeLists', () => {
 describe('why two programmes did not match', () => {
   const at = (start: string, title: string, stop?: string): XmltvProgramme => ({
     ...prog('X', start, title),
-    ...(stop === undefined ? {} : { stop: parseXmltvDate(stop) }),
+    ...(stop === undefined ? {} : { stop: XmltvDate.parse(stop) }),
   });
   const why = (match: ReturnType<typeof resolveMatch>, a: XmltvProgramme, b: XmltvProgramme) =>
     match.apart(a, b);
@@ -912,12 +912,12 @@ describe('mergeProgrammeLists start tolerance', () => {
       [
         [
           prog('X', '2026-01-15T20:00:00Z', 'Film', 'sk', {
-            stop: new Date('2026-01-15T21:50:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T21:50:00Z')),
           }),
         ],
         [
           prog('X', '2026-01-15T20:02:00Z', 'film ', 'en', {
-            stop: new Date('2026-01-15T21:50:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T21:50:00Z')),
           }),
         ],
       ],
@@ -1098,12 +1098,12 @@ describe('mergeProgrammeLists start tolerance', () => {
         [
           [
             prog('X', '2026-01-15T20:00:00Z', 'Klip', 'sk', {
-              stop: new Date('2026-01-15T20:03:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T20:03:00Z')),
             }),
           ],
           [
             prog('X', '2026-01-15T20:03:00Z', 'Klip', 'sk', {
-              stop: new Date('2026-01-15T20:06:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T20:06:00Z')),
             }),
           ],
         ],
@@ -1119,12 +1119,12 @@ describe('mergeProgrammeLists start tolerance', () => {
           [
             [
               prog('X', '2026-01-15T20:00:00Z', 'Film', 'sk', {
-                stop: new Date('2026-01-15T21:50:00Z'),
+                stop: XmltvDate.from(new Date('2026-01-15T21:50:00Z')),
               }),
             ],
             [
               prog('X', '2026-01-15T20:04:00Z', 'Film', 'en', {
-                stop: new Date('2026-01-15T21:50:00Z'),
+                stop: XmltvDate.from(new Date('2026-01-15T21:50:00Z')),
               }),
             ],
           ],
@@ -1280,7 +1280,7 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
 
     const span = (start: string, stop: string, title: string) =>
       prog('X', `2026-01-15T${start}:00Z`, title, undefined, {
-        stop: new Date(`2026-01-15T${stop}:00Z`),
+        stop: XmltvDate.from(new Date(`2026-01-15T${stop}:00Z`)),
       });
 
     /** A magazine block published beside the two programmes inside it. */
@@ -1379,10 +1379,10 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     const withHole = {
       [`site-a.sk|X|${DAY}`]: [
         prog('X', '2026-01-15T10:00:00Z', 'Before', undefined, {
-          stop: new Date('2026-01-15T11:00:00Z'),
+          stop: XmltvDate.from(new Date('2026-01-15T11:00:00Z')),
         }),
         prog('X', '2026-01-15T14:00:00Z', 'After', undefined, {
-          stop: new Date('2026-01-15T15:00:00Z'),
+          stop: XmltvDate.from(new Date('2026-01-15T15:00:00Z')),
         }),
       ],
     };
@@ -1406,6 +1406,23 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       ]);
     });
 
+    it('writes a block in the offset of the programme before it', async () => {
+      const at = (hour: string) => XmltvDate.parse(`20260115${hour}0000 +0100`);
+      const output = await fill(
+        { fillGaps: { edges: false, blockMs: 3 * 60 * 60_000 } },
+        {
+          [`site-a.sk|X|${DAY}`]: [
+            { channel: 'X', start: at('11'), stop: at('12'), title: [{ value: 'Before' }] },
+            { channel: 'X', start: at('15'), stop: at('16'), title: [{ value: 'After' }] },
+          ],
+        },
+      );
+
+      expect(output).toContain(
+        '<programme start="20260115120000 +0100" stop="20260115150000 +0100"',
+      );
+    });
+
     it('truncates the last block to the gap rather than overrunning it', async () => {
       const found = laid(
         await fill({ fillGaps: { edges: false, blockMs: 45 * 60_000 } }, withHole),
@@ -1423,10 +1440,10 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
           {
             [`site-a.sk|X|${DAY}`]: [
               prog('X', '2026-01-15T10:00:00Z', 'Before', undefined, {
-                stop: new Date('2026-01-15T10:59:30Z'),
+                stop: XmltvDate.from(new Date('2026-01-15T10:59:30Z')),
               }),
               prog('X', '2026-01-15T11:00:00Z', 'After', undefined, {
-                stop: new Date('2026-01-15T12:00:00Z'),
+                stop: XmltvDate.from(new Date('2026-01-15T12:00:00Z')),
               }),
             ],
           },
@@ -1489,6 +1506,38 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       // The hook dropped every block but the first.
       expect(found).toEqual(['1000-1100 Before', '1100-1230 Nothing on (0)', '1400-1500 After']);
     });
+
+    it('says where the gap is in dates a block can take as they are', async () => {
+      const output = await fill(
+        {
+          fillGaps: {
+            edges: false,
+            title: ({ gapStart, gapEnd }) => `${gapStart.text} to ${gapEnd.text}`,
+            // A gap as one block: the second, which begins and ends inside it.
+            programme: (block, { index, gapStart, gapEnd }) =>
+              index === 1 ? { ...block, start: gapStart, stop: gapEnd } : undefined,
+          },
+        },
+        {
+          [`site-a.sk|X|${DAY}`]: [
+            prog('X', '2026-01-15T10:00:00Z', 'Before', undefined, {
+              start: XmltvDate.parse('20260115110000 +0100'),
+              stop: XmltvDate.parse('20260115120000 +0100'),
+            }),
+            prog('X', '2026-01-15T14:00:00Z', 'After', undefined, {
+              start: XmltvDate.parse('20260115150000 +0100'),
+              stop: XmltvDate.parse('20260115160000 +0100'),
+            }),
+          ],
+        },
+      );
+
+      expect(output).toContain(
+        '<programme start="20260115120000 +0100" stop="20260115150000 +0100" channel="X">' +
+          '<title>20260115120000 +0100 to 20260115150000 +0100</title></programme>',
+      );
+      expect(laid(output)).toHaveLength(3);
+    });
   });
 
   describe("programmeStrategy: 'backfill'", () => {
@@ -1498,19 +1547,19 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         // The good source covers the evening only.
         [`site-a.sk|X|${DAY}`]: [
           prog('X', '2026-01-15T18:00:00Z', 'Správy', 'sk', {
-            stop: new Date('2026-01-15T19:00:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T19:00:00Z')),
           }),
         ],
         // The broad one covers the whole day, including the same broadcast.
         [`site-b.com|X|${DAY}`]: [
           prog('X', '2026-01-15T08:00:00Z', 'Morning', 'en', {
-            stop: new Date('2026-01-15T09:00:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T09:00:00Z')),
           }),
           prog('X', '2026-01-15T18:00:00Z', 'The News', 'en', {
-            stop: new Date('2026-01-15T19:00:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T19:00:00Z')),
           }),
           prog('X', '2026-01-15T20:00:00Z', 'Late', 'en', {
-            stop: new Date('2026-01-15T21:00:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-15T21:00:00Z')),
           }),
         ],
       });
@@ -1555,13 +1604,13 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         cache: createFakeCache({
           [`site-a.sk|X|${DAY}`]: [
             prog('X', '2026-01-15T18:00:00Z', 'Správy', 'sk', {
-              stop: new Date('2026-01-15T19:00:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T19:00:00Z')),
             }),
           ],
           [`site-b.com|X|${DAY}`]: [
             // Overlaps the primary's 18:00–19:00 by half an hour.
             prog('X', '2026-01-15T17:30:00Z', 'Overlapping', 'en', {
-              stop: new Date('2026-01-15T18:30:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T18:30:00Z')),
             }),
           ],
         }),
@@ -1879,6 +1928,35 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     // the examples are only there to say whether it is one channel or all.
     expect(said[0]?.nearMiss).toBe(12);
     expect(said[0]?.examples).toHaveLength(5);
+  });
+
+  it('says a near miss of a plain date a transform written without types hands back', async () => {
+    const report = collectEvents();
+
+    await generate({
+      sites: [
+        siteA,
+        {
+          ...siteB,
+          transform: (programme) =>
+            ({
+              ...programme,
+              start: new Date(programme.start.getTime()),
+            }) as unknown as XmltvProgramme,
+        },
+      ],
+      cache: createFakeCache({
+        [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T10:00:00Z', 'Správy', 'sk')],
+        [`site-b.com|X|${DAY}`]: [prog('X', '2026-01-15T10:07:00Z', 'News', 'en')],
+      }),
+      days: 1,
+      now: NOW,
+      reporter: report.reporter,
+    });
+
+    expect(report.of('merge:unmatched')).toMatchObject([
+      { programme: { site: 'site-b.com', title: 'News', start: '20260115100700 +0000' } },
+    ]);
   });
 
   it('says each near miss, whose each one is, and what kept them apart', async () => {
@@ -2226,7 +2304,7 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     // opening item.
     const midnight = () =>
       prog('X', '2026-01-15T23:30:00Z', 'Nočný film', 'sk', {
-        stop: new Date('2026-01-16T01:10:00Z'),
+        stop: XmltvDate.from(new Date('2026-01-16T01:10:00Z')),
       });
 
     function cacheAcrossMidnight(): CacheStore {
@@ -2295,7 +2373,7 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T23:30:00Z', 'Nočný film', 'sk')],
         [`site-a.sk|X|${NEXT_DAY}`]: [
           prog('X', '2026-01-15T23:30:00Z', 'Night Film', 'en', {
-            stop: new Date('2026-01-16T01:10:00Z'),
+            stop: XmltvDate.from(new Date('2026-01-16T01:10:00Z')),
           }),
         ],
       });
@@ -2381,12 +2459,32 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         expect(emitted(output)[0]).toEqual({ start: '20260115100000', stop: '20260115103000' });
       });
 
+      it('writes a stop it caps, fills or clips in the offset of the start it comes from', async () => {
+        const at = (time: string) => XmltvDate.parse(`20260115${time}00 +0100`);
+        const output = await one(
+          { merge: { fillStop: { maxMs: 30 * 60_000 } } },
+          cacheWith([
+            { channel: 'X', start: at('1100'), title: [] },
+            { channel: 'X', start: at('1300'), title: [] },
+            { channel: 'X', start: at('1320'), stop: at('1430'), title: [] },
+            { channel: 'X', start: at('1400'), stop: at('1500'), title: [] },
+          ]),
+        );
+
+        expect(output.match(/ stop="[^"]*"/g)).toEqual([
+          ' stop="20260115113000 +0100"',
+          ' stop="20260115132000 +0100"',
+          ' stop="20260115140000 +0100"',
+          ' stop="20260115150000 +0100"',
+        ]);
+      });
+
       it('leaves an existing stop alone', async () => {
         const output = await one(
           {},
           cacheWith([
             prog('X', '2026-01-15T10:00:00Z', 'A', undefined, {
-              stop: new Date('2026-01-15T10:45:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T10:45:00Z')),
             }),
             prog('X', '2026-01-15T11:30:00Z', 'B'),
           ]),
@@ -2423,10 +2521,10 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     describe('clipOverlaps', () => {
       const overlapping = (): XmltvProgramme[] => [
         prog('X', '2026-01-15T10:00:00Z', 'A', undefined, {
-          stop: new Date('2026-01-15T11:00:00Z'),
+          stop: XmltvDate.from(new Date('2026-01-15T11:00:00Z')),
         }),
         prog('X', '2026-01-15T10:45:00Z', 'B', undefined, {
-          stop: new Date('2026-01-15T11:30:00Z'),
+          stop: XmltvDate.from(new Date('2026-01-15T11:30:00Z')),
         }),
       ];
 
@@ -2441,7 +2539,7 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
           {},
           cacheWith([
             prog('X', '2026-01-15T10:00:00Z', 'A', undefined, {
-              stop: new Date('2026-01-15T10:45:00Z'),
+              stop: XmltvDate.from(new Date('2026-01-15T10:45:00Z')),
             }),
             prog('X', '2026-01-15T10:45:00Z', 'B'),
           ]),
@@ -2815,14 +2913,15 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
     });
 
     it('keeps the offset each date was published in', async () => {
-      const { xmltvDate } = await import('../src/xmltv/main.js');
       const output = await guide(
         [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
         withDays({
           [`site-a.sk|X|${DAY}`]: [
             {
               ...prog('X', '2026-01-15T08:00:00Z', 'A'),
-              start: xmltvDate(new Date('2026-01-15T08:00:00Z'), { offset: 120 }),
+              start: XmltvDate.from(new Date('2026-01-15T08:00:00Z'), { offset: 120 }),
+              pdcStart: XmltvDate.parse('20260115100100 +0200'),
+              vpsStart: XmltvDate.parse('20260115100200 +0200'),
             },
           ],
         }),
@@ -2830,6 +2929,78 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
 
       // 10:00 +0200 an hour later is 11:00 +0200 — not 09:00 UTC.
       expect(output).toMatch(/start="20260115110000 ?\+0200"/);
+      expect(output).toContain('pdc-start="20260115110100 +0200"');
+      expect(output).toContain('vps-start="20260115110200 +0200"');
+    });
+
+    it('moves the plain dates a transform written without types hands back', async () => {
+      const output = await generate({
+        sites: [
+          {
+            ...site,
+            transform: (programme) =>
+              ({
+                ...programme,
+                start: new Date('2026-01-15T10:00:00Z'),
+                stop: new Date('2026-01-15T11:00:00Z'),
+              }) as unknown as XmltvProgramme,
+          },
+        ],
+        cache: withDays({ [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T10:00:00Z', 'A')] }),
+        days: 1,
+        startDay: DAY,
+        now: NOW,
+        derived: [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
+      });
+
+      expect(aired(output)).toEqual(['X 20260115100000', 'X.plus1 20260115110000']);
+      expect(output).toContain('stop="20260115120000 +0000"');
+    });
+
+    // How a source says so, and an hour before a year XMLTV cannot write: in UTC
+    // the first, and only where it is written the second.
+    it.each(['99991231235959 +0000', '99991231235959 +0100'])(
+      'leaves a programme with no end, %s, without one',
+      async (never) => {
+        const output = await guide(
+          [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
+          withDays({
+            [`site-a.sk|X|${DAY}`]: [
+              prog('X', '2026-01-15T10:00:00Z', 'A', undefined, { stop: XmltvDate.parse(never) }),
+            ],
+          }),
+        );
+
+        expect(output).toContain(
+          `<programme start="20260115110000 +0000" stop="${never}" channel="X.plus1">`,
+        );
+      },
+    );
+
+    describe('with a plain date for its end, from a transform written without types', () => {
+      const ending = (stop: Date): Promise<string> =>
+        guide(
+          [{ xmltvId: 'X.plus1', from: 'X', offset: 60 }],
+          withDays({ [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T10:00:00Z', 'A')] }),
+          {
+            sites: [
+              {
+                ...site,
+                transform: (programme) => ({ ...programme, stop }) as unknown as XmltvProgramme,
+              },
+            ],
+          },
+        );
+
+      it('refuses one that is no date', async () => {
+        await expect(ending(new Date(Number.NaN))).rejects.toThrow('received an Invalid Date');
+      });
+
+      it('leaves one past the last year there is where it was', async () => {
+        expect(await ending(new Date('+010000-01-01T00:00:00Z'))).toContain(
+          '<programme start="20260115110000 +0000" stop="100000101000000 +0000" channel="X.plus1">',
+        );
+      });
     });
 
     it('leaves the production year and an earlier airing where they were', async () => {
@@ -2838,8 +3009,8 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
         withDays({
           [`site-a.sk|X|${DAY}`]: [
             prog('X', '2026-01-15T10:00:00Z', 'A', undefined, {
-              date: new Date('2020-01-01T00:00:00Z'),
-              previouslyShown: { start: new Date('2019-05-05T20:00:00Z') },
+              date: XmltvDate.from(new Date('2020-01-01T00:00:00Z')),
+              previouslyShown: { start: XmltvDate.from(new Date('2019-05-05T20:00:00Z')) },
             }),
           ],
         }),

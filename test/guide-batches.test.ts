@@ -7,6 +7,7 @@
 
 import { compose, Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
 import type { SiteConfig } from '../src/grabber/types.js';
@@ -33,8 +34,8 @@ function show(channel: string, day: string, hour: number, title: string): XmltvP
 
   return {
     channel,
-    start: new Date(`${day}T${two}:00:00.000Z`),
-    stop: new Date(`${day}T${two}:30:00.000Z`),
+    start: XmltvDate.from(new Date(`${day}T${two}:00:00.000Z`)),
+    stop: XmltvDate.from(new Date(`${day}T${two}:30:00.000Z`)),
     title: [{ value: title }],
   };
 }
@@ -176,13 +177,15 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
       const length = (50 + ((seed * 7 + index * 13) % 80)) * 60_000;
       const programme: XmltvProgramme = {
         channel,
-        start: new Date(at),
+        start: XmltvDate.from(new Date(at)),
         title: [{ value: `${channel} ${day} #${index} (${seed})` }],
       };
 
       if (index % 5 !== 3) {
         // Every few an overrun of the next one, which clipOverlaps cuts.
-        programme.stop = new Date(at + length + (index % 7 === 1 ? 20 * 60_000 : 0));
+        programme.stop = XmltvDate.from(
+          new Date(at + length + (index % 7 === 1 ? 20 * 60_000 : 0)),
+        );
       }
 
       programmes.push(programme);
@@ -190,8 +193,8 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
       if (index % 11 === 4) {
         programmes.push({
           channel,
-          start: new Date(at),
-          stop: new Date(at + 3 * length),
+          start: XmltvDate.from(new Date(at)),
+          stop: XmltvDate.from(new Date(at + 3 * length)),
           title: [{ value: `${channel} ${day} block ${index}` }],
         });
       }

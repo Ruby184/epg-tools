@@ -56,8 +56,8 @@ export default defineConfig({
     benchmark: {
       include: ['bench/**/*.bench.ts'],
       // The getters Vitest warns about are inside `src`'s own cross-module
-      // calls (`decodeEntities`, `parseXmltvDate`), not bindings a benchmark
-      // could hoist into a local. Benchmarking the sources rather than the
+      // calls (`decodeEntities`, `XmltvDate`), not bindings a benchmark could
+      // hoist into a local. Benchmarking the sources rather than the
       // bundle is the deliberate trade: the arms all pay the same toll, so the
       // epg-tools arms compare cleanly against each other, and the margin
       // against a prebuilt comparator from node_modules — which pays none of

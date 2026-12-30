@@ -787,12 +787,12 @@ are not re-exported at all.
 | Serve | `serveGuide`, `createGuideHandler`, `grabEvery` — the `DEFAULT_*` values and `outputFingerprint` are on [`epg-tools/serve`](#epg-toolsserve) only |
 | Days | `toDayString`, `dayToDate`, `addDays`, `diffDays`, `dayRange` |
 | Options parsing | `parseOptions`, `OptionError` |
-| XMLTV | `escapeXml`, `escapeXmlText`, `escapeXmlAttribute`, `serializeChannel`, `serializeProgramme`, `writeXmltvStream`, `writeXmltvToFile`, `parseXmltvStream`, `parseXmltvFile`, `validateXmltv`, every [date helper](./xmltv.md#dates) and the [zone helpers](./xmltv.md#named-zones) |
+| XMLTV | `escapeXml`, `escapeXmlText`, `escapeXmlAttribute`, `serializeChannel`, `serializeProgramme`, `writeXmltvStream`, `writeXmltvToFile`, `parseXmltvStream`, `parseXmltvFile`, `validateXmltv`, [`XmltvDate`](./xmltv.md#dates) and the [zone helpers](./xmltv.md#named-zones) |
 | Episode numbers, genres, countries | `parseXmltvNsEpisodeNum`, `formatXmltvNsEpisodeNum`, `parseOnscreenEpisodeNum`, `formatOnscreenEpisodeNum`, `parseDdProgidEpisodeNum`, `formatDdProgidEpisodeNum`, `parseTitleNumbering`, `stripTitleSeason`, `DVB_GENRES`, `genreKey`, `genreOf`, `countryCode` |
 | Output profiles | `OUTPUT_PROFILE_NAMES`, `OUTPUT_PROFILES`, `resolveProfile` |
 | M3U | `parseM3uStream`, `parseM3uFile`, `parseM3uString`, `serializeM3uEntry`, `serializeM3uHeader`, `writeM3uStream`, `writeM3uToFile`, `M3uParseStream`, `M3uSerializeStream` |
 | Channels | `parseChannelsXml`, `serializeChannelsXml`, `serializeChannelsXmlEntry`, `matchChannels`, `timeshiftOf`, `timeshiftName` |
-| Cache | `CacheManager`, `CODECS`, `toRecord`, `fromRecord`, `FsCacheDriver`, `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`, `isStale`, `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES` |
+| Cache | `CacheManager`, `CODECS`, `fromRecord`, `FsCacheDriver`, `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`, `isStale`, `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES` |
 | Grabber | `grab`, `defineSiteConfig`, `defineStreamSiteConfig`, `defineXmltvSite`, `defineM3uSite`, `defineXtreamSite`, `defineSchedulesDirectSite`, `schedulesDirectAccount`, `defineCommandSite`, `defineTvGrabCommandSite`, `defineGridSite`, `resolveChannels`, `resolveSites`, `channelsFromM3u`, `channelsFromChannelsXml`, `guideUrlsFromM3u`, `xtreamChannelExtras`, `xtreamProgrammeExtras`, `schedulesDirectChannelExtras`, `schedulesDirectProgrammeExtras`, `SCHEDULES_DIRECT_CHANNEL_ID`, `channelElement`, `siteHttp`, `kyWith`, `sitePacing`, `retryAfterMs`, `isUnchanged`, `UnchangedError` |
 | Site state | `SiteStateHandle`, `StateKey`, `TrackedMap`, `channelsMaxAgeMs`, `DEFAULT_CHANNELS_MAX_AGE_DAYS` — see [what a site remembers](#what-a-site-remembers-between-runs) |
 | Selection | `channelSelection`, `unmatched` — what `channels` means once `derived` is taken into account, and what it asked for that nothing produced |
@@ -812,8 +812,8 @@ class its serializer throws, whose module imports nothing. Full detail in
 - **Parse** — `parseXmltvFile`, `parseXmltvStream`, `parseXmltvString`*, `XmltvParseStream`*
 - **Serialize** — `writeXmltvStream`, `writeXmltvToFile`, `serializeChannel`, `serializeProgramme`, `serializeDocumentHeader`*, `serializeDocumentFooter`*, `serializeProcessingInstruction`*, `XmltvSerializeStream`*
 - **Builders*** — `ProgrammeBuilder`, `ChannelBuilder`, `XmltvDocumentBuilder`
-- **Dates** — `parseXmltvDate`, `formatXmltvDate`, `xmltvDate`, `getXmltvOffset`, `setXmltvOffset`, `getXmltvPrecision`, `setXmltvPrecision`, `XMLTV_OFFSET`, `XMLTV_PRECISION`, `XmltvDateError`
-- **Zones** — `zonedXmltvDate`, `xmltvZone`, `setXmltvZone`, `xmltvZoneOffset` — see [named zones](./xmltv.md#named-zones)
+- **Dates** — `XmltvDate`, made by its statics `parse`, `from` and `zoned` and written by `format`, and `XmltvDateError`
+- **Zones** — `xmltvZone`, `xmltvZoneOffset`, with `XmltvDate.zoned` and a date's `inZone` — see [named zones](./xmltv.md#named-zones)
 - **Episode numbers** — `parseXmltvNsEpisodeNum`, `formatXmltvNsEpisodeNum`, `parseOnscreenEpisodeNum`, `formatOnscreenEpisodeNum`, `parseDdProgidEpisodeNum`, `formatDdProgidEpisodeNum` — see [episode numbers](./xmltv.md#episode-numbers)
 - **Numbering in titles** — `parseTitleNumbering`, `stripTitleSeason` — see [numbering in titles](./xmltv.md#numbering-in-titles)
 - **Genres** — `DVB_GENRES`, `genreOf`, and `genreKey`, the folding `genreOf` matches by — see [genres](./xmltv.md#genres)
@@ -861,8 +861,8 @@ M3U one above.
 
 `CacheManager`, the drivers `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`,
 `MemoryCacheDriver`* and `NoCacheDriver`* with the abstract `FsCacheDriver` the
-file ones build on, the codecs a driver names in `CODECS` and the `toRecord` /
-`fromRecord` pair they build on, `CorruptEntryError`, `CACHE_SCHEMA`*, `STATE_SCHEMA`*, `isStale`,
+file ones build on, the codecs a driver names in `CODECS` and the `fromRecord`
+they read a record back with, `CorruptEntryError`, `CACHE_SCHEMA`*, `STATE_SCHEMA`*, `isStale`,
 `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES`, and the `CacheStore` / `CacheDriver` /
 `CacheManagerOptions` / `FsCacheDriverOptions` / `CacheCodec` / `CodecName` /
 `ChannelDayKey` / `CachedKey` / `CacheListOptions` / `Inspected` / `Unusable` / `CacheEntryMeta` / `StoredEntryMeta` / `StoredProgramme` /
@@ -1001,14 +1001,17 @@ What an entry's bytes are is the driver's **`codec`**, and naming one of
 
 A record is a programme as a plain object whose dates are XMLTV strings, so
 neither the offset the source wrote them in nor how precise it was is lost
-through `JSON.stringify`. A name is also what a site in a [thread of its
-own](./configuration.md#sites-in-threads-of-their-own) can be handed: the
-thread encodes its channel-day with the same codec and sends the bytes over,
-and the main thread only stamps and saves them.
+through `JSON.stringify`. An `'xmltv'` entry is a document other programs read
+too, so each of its times says an offset: one the source gave none comes back
+as `+0000`, its `offset` `0` rather than `null`. A name is also what a site in a
+[thread of its own](./configuration.md#sites-in-threads-of-their-own) can be
+handed: the thread encodes its channel-day with the same codec and sends the
+bytes over, and the main thread only stamps and saves them.
 
 A driver that keeps something none of these make — fewer fields, a format of
 its own — brings a **`CacheCodec`** instead, an object with `encode(programmes)`
-and `decode(body, meta)`; `toRecord` and `fromRecord` are there to build one on. It
+and `decode(body, meta)`. `JSON.stringify` makes a programme a record, each date
+in its XMLTV form, and `fromRecord` makes one a programme again. It
 runs on the main thread only, since a thread cannot be handed code: a site in a
 thread sends its programmes, and the manager encodes them there.
 
@@ -1050,7 +1053,7 @@ const gzipped: CacheCodec = {
 The codecs of `CODECS` throw it for what their parser cannot read — JSON that
 is not JSON, a date that is no date, a document that is not XMLTV — with the
 parser's error as its `cause`, and for a programme count other than the meta's:
-they give back exactly what they were given. Anything else they throw is a
+they give back every programme they were given. Anything else they throw is a
 fault of this package's, and thrown as it is. Each takes the meta now, and
 throws where before the `json` one answered `[]` and the other two threw the
 parser's error itself. A codec of a driver's own may give back other than it
@@ -1068,9 +1071,10 @@ the bytes, rather than writing them out, keeps a copy of the view:
 
 Before 0.7.0 a driver said what it keeps by extending `CacheDriverBase` and
 overriding `toStored` / `fromStored`, with `toRecord` / `fromRecord` beneath
-them, and its `read` and `write` passed whatever those made. All four are gone,
-and `toRecord` / `fromRecord` are plain functions now: a driver keeps bytes, and
-its codec says what they are.
+them, and its `read` and `write` passed whatever those made. All four are gone:
+a driver keeps bytes, and its codec says what they are. `fromRecord` is a plain
+function now; `toRecord` went in 0.10, since `JSON.stringify` makes the same
+record of a programme whose dates are `XmltvDate`s.
 
 ### What an entry says about itself
 

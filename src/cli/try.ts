@@ -38,6 +38,7 @@ import { planRequests } from '../grabber/planner.js';
 import { LABELS } from '../grabber/labels.js';
 import { callLabel, pacedLabels, resolveSite } from '../grabber/site.js';
 import { Memory } from '../grabber/remember.js';
+import { keptProgrammes } from '../grabber/site-run.js';
 import { SiteStateHandle } from '../grabber/state.js';
 import type {
   AnySiteConfig,
@@ -45,9 +46,7 @@ import type {
   PacedOptions,
   ParsedProgramme,
 } from '../grabber/types.js';
-import { ProgrammeBuilder } from '../xmltv/builder.js';
 import { serializeProgramme } from '../xmltv/serialize.js';
-import type { XmltvProgramme } from '../xmltv/types.js';
 import { count } from '../core/count.js';
 
 /** How much of a payload is shown when nothing says otherwise. */
@@ -319,13 +318,6 @@ function indent(text: string, pad = '    '): string {
     .join('\n');
 }
 
-/** What a parse produced, as the guide would carry it. */
-function built(parsed: ParsedProgramme[]): XmltvProgramme[] {
-  return parsed
-    .map((entry) => (entry instanceof ProgrammeBuilder ? entry.build() : entry))
-    .sort((a, b) => a.start.getTime() - b.start.getTime());
-}
-
 /**
  * Put one channel-day of one site through the whole path, and say what happened
  * at every step.
@@ -472,7 +464,10 @@ export async function tryChannelDay(
     parsed = await resolved.config.parseDay(parseContext(channel, day, payload, deps));
   }
 
-  const programmes = built(parsed);
+  // As a run keeps them, so what is shown is what lands in the cache.
+  const programmes = keptProgrammes(parsed, channel.xmltvId, config.timeZone, (message) =>
+    says.warn(`${channel.xmltvId} ${day}: ${message}`),
+  );
   const out: string[] = [''];
 
   for (const call of calls) {

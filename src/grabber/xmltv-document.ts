@@ -18,7 +18,7 @@
 import { PassThrough, pipeline } from 'node:stream';
 import { toDayString } from '../core/days.js';
 import { compressionFromName, decompressor, type CompressionFormat } from '../core/output.js';
-import { getXmltvOffset, parseXmltvStream, xmltvZoneOffset } from '../xmltv/main.js';
+import { parseXmltvStream, xmltvZoneOffset } from '../xmltv/main.js';
 import type { ChannelBuilder } from '../xmltv/builder.js';
 import type { XmltvChannel, XmltvParseOptions, XmltvProgramme } from '../xmltv/types.js';
 import type { Says } from '../core/events.js';
@@ -300,7 +300,7 @@ export function dayOf(
 
   const offset =
     zone === 'source'
-      ? getXmltvOffset(start)
+      ? (start.offset ?? 0)
       : xmltvZoneOffset(zone === 'run' ? runZone(timeZone) : zone, start);
 
   return toDayString(new Date(start.getTime() + offset * 60_000));

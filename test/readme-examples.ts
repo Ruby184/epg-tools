@@ -52,17 +52,13 @@ import type {
   StoredEntryMeta,
   StoredStateMeta,
 } from '../src/main.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { envReader } from '../src/core/answers.js';
 import {
   parseXmltvFile,
   parseXmltvString,
-  setXmltvZone,
   xmltvZone,
-  zonedXmltvDate,
   writeXmltvStream,
-  formatXmltvDate,
-  parseXmltvDate,
-  xmltvDate,
   ProgrammeBuilder,
   XmltvDocumentBuilder,
   parseTitleNumbering,
@@ -124,7 +120,7 @@ const byChannels = defineSiteConfig({
     const item = payload.items.find((i) => i.channelId === channel.siteId);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -145,7 +141,7 @@ const byDays = defineSiteConfig({
     const item = payload.items.find((i) => i.day === day);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -167,7 +163,7 @@ const byPairs = defineSiteConfig({
     const item = payload.items.find((i) => i.channelId === channel.siteId && i.day === day);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -303,7 +299,7 @@ const fetchedChannels = defineSiteConfig({
   parseDay({ channel, payload }) {
     return payload.items.map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -795,7 +791,7 @@ export const namedAfterTheLineup = defineConfig({
   meta: ({ channels, now }) => ({
     generatorInfoName: 'epg-tools',
     sourceInfoName: `Example TV — ${String(channels.length)} channels`,
-    date: xmltvDate(now),
+    date: XmltvDate.from(now),
   }),
 });
 
@@ -1114,16 +1110,22 @@ export const asEvents = document.toEvents();
 export const asStream = document.toStream();
 
 // --- docs/xmltv.md: Dates ---------------------------------------------------
-export const roundTripped = (): string => {
-  const d = parseXmltvDate('20260717 +0200'); // day precision, +02:00 preserved
-  return `${formatXmltvDate(d)} ${formatXmltvDate(xmltvDate(d, { precision: 14 }))}`;
+export const roundTripped = (): unknown[] => {
+  const d = XmltvDate.parse('20260717 +0200'); // day precision, +02:00 kept
+
+  return [
+    d.text, // '20260717 +0200' — not normalized to UTC
+    d.format({ precision: 14 }), // '20260717000000 +0200'
+    JSON.stringify({ start: d }), // '{"start":"20260717 +0200"}'
+    d.toZonedDateTime().day, // 17 — on the clock it was written on (Node.js 26)
+  ];
 };
 
 // --- docs/site-config.md: Building programmes (a source's wall clock) -------
 export const localStart = (
-  programme: (start: Date, title: string) => ProgrammeBuilder,
+  programme: (start: XmltvDate, title: string) => ProgrammeBuilder,
   item: { start: string; title: string },
-): ProgrammeBuilder => programme(zonedXmltvDate(item.start, 'Europe/Bratislava'), item.title);
+): ProgrammeBuilder => programme(XmltvDate.zoned(item.start, 'Europe/Bratislava'), item.title);
 
 // --- docs/site-config.md: a parse helper of a site's own --------------------
 /**
@@ -1145,16 +1147,16 @@ export function withDetail(
 }
 
 // --- docs/xmltv.md: Named zones ---------------------------------------------
-export const zoned = (epochSeconds: number): Date[] => [
-  zonedXmltvDate('2026-07-17 20:00', 'Europe/Bratislava'), // 18:00Z, written +0200
-  zonedXmltvDate('20261225183000', 'Europe/Bratislava'), // 17:30Z, written +0100
+export const zoned = (epochSeconds: number): XmltvDate[] => [
+  XmltvDate.zoned('2026-07-17 20:00', 'Europe/Bratislava'), // 18:00Z, written +0200
+  XmltvDate.zoned('20261225183000', 'Europe/Bratislava'), // 17:30Z, written +0100
 
   // A source that stamps every datetime `CET` means a place, not an offset: the
   // same three letters are +0200 in July and +0100 in December.
-  parseXmltvDate('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') }),
+  XmltvDate.parse('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') }),
 
   // A source that gives an instant, where the guide should still read locally.
-  setXmltvZone(new Date(epochSeconds * 1000), 'Europe/Bratislava'),
+  XmltvDate.from(epochSeconds).inZone('Europe/Bratislava'),
 ];
 
 // --- docs/configuration.md: Choosing per channel ---------------------------

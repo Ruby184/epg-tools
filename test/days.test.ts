@@ -7,7 +7,7 @@ import {
   wallClock,
   wallTimeIn,
 } from '../src/core/days.js';
-import { getXmltvOffset, getXmltvPrecision, XmltvDateError } from '../src/xmltv/main.js';
+import { XmltvDateError } from '../src/xmltv/main.js';
 import { siteDayZone, siteWindow } from '../src/grabber/site.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 
@@ -55,7 +55,7 @@ describe('a time of day on a day', () => {
   const read = (day: string, time: string, dayZone = BRATISLAVA, timeZone = BRATISLAVA) => {
     const date = wallClock(day, time, dayZone, timeZone);
 
-    return { at: date.toISOString(), offset: getXmltvOffset(date) };
+    return { at: date.toISOString(), offset: date.offset ?? 0 };
   };
 
   it('is that time on the day’s clock, written in its offset', () => {
@@ -64,8 +64,8 @@ describe('a time of day on a day', () => {
   });
 
   it('is precise to the second only where the time gives one', () => {
-    expect(getXmltvPrecision(wallClock('2026-07-17', '20:00', BRATISLAVA, BRATISLAVA))).toBe(12);
-    expect(getXmltvPrecision(wallClock('2026-07-17', '20:00:30', BRATISLAVA, BRATISLAVA))).toBe(14);
+    expect(wallClock('2026-07-17', '20:00', BRATISLAVA, BRATISLAVA).precision).toBe(12);
+    expect(wallClock('2026-07-17', '20:00:30', BRATISLAVA, BRATISLAVA).precision).toBe(14);
   });
 
   it('runs on into the next day past 23, and 24:00 is the next midnight', () => {

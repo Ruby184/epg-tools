@@ -1,6 +1,6 @@
 import type { KyInstance, Options as KyOptions } from 'ky';
 import type { ChannelBuilder, ProgrammeBuilder, ProgrammeOptions } from '../xmltv/builder.js';
-import type { DateInput } from '../xmltv/date.js';
+import type { DateInput, XmltvDate } from '../xmltv/date.js';
 import type { LineupConfig } from '../tv-grab/lineups.js';
 import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { CacheEntryMeta, CacheStore, StalenessPolicy } from '../cache/types.js';
@@ -158,13 +158,13 @@ interface SiteZones {
   /**
    * The run's zone, an IANA name: the guide's clock — see `EpgConfig.timeZone`.
    * The offset to write an instant in for the guide to read locally:
-   * `setXmltvZone(new Date(item.start), timeZone)`.
+   * `XmltvDate.from(new Date(item.start)).inZone(timeZone)`.
    */
   timeZone: string;
   /**
    * The zone this site's days are on: {@link timeZone}, unless the site's
    * `dayZone` names another calendar — `UTC` for a source keyed by UTC date. A
-   * day's midnight is `zonedXmltvDate(day, dayZone)`.
+   * day's midnight is `XmltvDate.zoned(day, dayZone)`.
    */
   dayZone: string;
 }
@@ -172,11 +172,11 @@ interface SiteZones {
 /** How long a remembered value is kept, and which failures are an answer. */
 export interface RememberOptions {
   /**
-   * When it is forgotten: a `Date`, or epoch milliseconds. For a programme's
-   * details, a while after it ends — once its day has left the window nothing
-   * asks for them again.
+   * When it is forgotten: an `XmltvDate`, a `Date`, or epoch milliseconds. For
+   * a programme's details, a while after it ends — once its day has left the
+   * window nothing asks for them again.
    */
-  until: Date | number;
+  until: XmltvDate | Date | number;
   /**
    * A failure that is an answer — a 404 for a programme with no details — kept
    * as `null`, so the next run does not ask again. Any other is thrown and kept
@@ -357,7 +357,7 @@ export interface SiteTransformContext<TData = unknown> extends Says, SiteZones {
   /** The same day as UTC midnight. */
   date: Date;
   /** A time of day on {@link day}, as on a parse — see {@link ParseContext.at}. */
-  at(time: string, day?: string): Date;
+  at(time: string, day?: string): XmltvDate;
 }
 
 /**
@@ -415,7 +415,7 @@ interface OneDay {
   /** The day as `YYYY-MM-DD`. */
   day: string;
   /** A time of day on {@link day}, or on the day given — see {@link ParseContext.at}. */
-  at(time: string, day?: string): Date;
+  at(time: string, day?: string): XmltvDate;
 }
 
 /** The days a request covers, under a mode of `days` or `both`. */
@@ -441,7 +441,7 @@ interface ManyDays {
    * A time of day on one of the days, given as `YYYY-MM-DD` — see
    * {@link ParseContext.at}. With several days in hand there is none to assume.
    */
-  at(time: string, day: string): Date;
+  at(time: string, day: string): XmltvDate;
 }
 
 /** Request context for the `none` mode — one channel, one day. */
@@ -614,7 +614,7 @@ export interface ParseContext<TRaw, TData = unknown> extends Says, SiteZones {
    * carry a night on past midnight write it: `25:30` is half past one the next
    * morning. Anything else throws `XmltvDateError`.
    */
-  at(time: string, day?: string): Date;
+  at(time: string, day?: string): XmltvDate;
   /**
    * What the site kept under `key` on an earlier run, or `task`'s answer, kept
    * for the next — a programme's details, fetched once rather than every time
@@ -666,8 +666,7 @@ export interface ParseContext<TRaw, TData = unknown> extends Says, SiteZones {
    *
    * `start` is a {@link DateInput}: a `Date`, unix **seconds**, or an XMLTV
    * datetime string. An ISO timestamp out of a JSON API is none of those, so
-   * it goes in as `new Date(item.start)` — the same as it would in a plain
-   * programme object.
+   * it goes in as `new Date(item.start)`.
    */
   programme(start: DateInput, title: string, options?: ProgrammeOptions): ProgrammeBuilder;
   /**

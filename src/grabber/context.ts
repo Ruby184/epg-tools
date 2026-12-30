@@ -15,6 +15,7 @@
 import { dayToDate, wallClock } from '../core/days.js';
 import type { Says } from '../core/events.js';
 import { ProgrammeBuilder } from '../xmltv/builder.js';
+import type { XmltvDate } from '../xmltv/date.js';
 import type { Away, Memory } from './remember.js';
 import type { Request } from './planner.js';
 import type { ResolvedBatching } from './planner.js';
@@ -81,7 +82,7 @@ export function baseContext(request: Request, deps: PacedDeps): BaseRequestConte
  * A context's `at`, for a day given or the one assumed — none, on a context
  * holding several days, which the types say by making `day` required there.
  */
-function clock(deps: ContextDeps, assumed?: string): (time: string, day?: string) => Date {
+function clock(deps: ContextDeps, assumed?: string): (time: string, day?: string) => XmltvDate {
   return (time, day = assumed) => {
     if (day === undefined) {
       throw new TypeError(`at("${time}") needs a day: this context covers more than one`);

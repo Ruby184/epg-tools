@@ -21,7 +21,6 @@ import {
 import { addRequests, openSession, requestsObject } from '../src/grabber/session.js';
 import { SiteClock } from '../src/grabber/clock.js';
 import { CountReader, CountWriter, sharedCounts } from '../src/grabber/shared-counts.js';
-import { getXmltvOffset } from '../src/xmltv/main.js';
 
 // Both halves of a site in a thread, talking over a `MessageChannel` in this
 // one: everything a worker adds is only that it runs somewhere else. Starting
@@ -201,9 +200,9 @@ describe('a site in a thread', () => {
 
     const [programme] = (await cache.read({ site: 'offset.example', channelId: 'one', day: DAY }))!;
 
-    // Crossed as the store keeps it, so the source's offset survives: a `Date`
-    // copied to another thread arrives with neither offset nor precision.
-    expect(getXmltvOffset(programme!.start)).toBe(120);
+    // Crossed as the store keeps it, so the source's offset survives: an
+    // `XmltvDate` cannot be copied to another thread.
+    expect(programme!.start.offset ?? 0).toBe(120);
     expect(run.tally).toMatchObject({ fetched: 1, failed: 0, sitesFailed: 0 });
     expect(events.map((event) => event.type)).toContain('entry:fetched');
     // What the site remembered went through the same store.
@@ -232,7 +231,7 @@ describe('a site in a thread', () => {
 
     const [programme] = (await cache.read({ site: 'offset.example', channelId: 'one', day: DAY }))!;
 
-    expect(getXmltvOffset(programme!.start)).toBe(120);
+    expect(programme!.start.offset ?? 0).toBe(120);
     expect(
       (await cache.getMeta({ site: 'offset.example', channelId: 'one', day: DAY }))?.programmeCount,
     ).toBe(1);

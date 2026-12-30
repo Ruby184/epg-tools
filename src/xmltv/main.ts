@@ -1,27 +1,16 @@
 export { escapeXml, escapeXmlAttribute, escapeXmlText, type XmlQuotes } from './escape.js';
-export {
-  formatXmltvDate,
-  getXmltvOffset,
-  getXmltvPrecision,
-  parseXmltvDate,
-  setXmltvOffset,
-  setXmltvPrecision,
-  XMLTV_OFFSET,
-  XMLTV_PRECISION,
-  xmltvDate,
-  XmltvDateError,
-} from './date.js';
+export { XmltvDate, XmltvDateError } from './date.js';
 export type {
   DateInput,
   FormatXmltvDateOptions,
-  WithXmltvOffset,
-  WithXmltvPrecision,
-  XmltvDate,
+  TemporalInstant,
+  TemporalZonedDateTime,
   XmltvDateOptions,
+  XmltvPrecision,
   XmltvTimezoneOffset,
   XmltvTimezoneOffsets,
 } from './date.js';
-export { xmltvZone, xmltvZoneOffset, zonedXmltvDate, setXmltvZone } from './zone.js';
+export { xmltvZone, xmltvZoneOffset } from './zone.js';
 export {
   serializeChannel,
   serializeProgramme,

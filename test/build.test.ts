@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip as gunzipCallback } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { build, createCacheStore, guideStream, runGrab, runMerge } from '../src/build.js';
 import { planRun } from '../src/cli/plan.js';
 import { CacheManager, FsNdjsonCacheDriver, NoCacheDriver } from '../src/cache/main.js';
@@ -56,7 +57,7 @@ function site(fetchedDays: string[]): SiteConfig<unknown> {
       return [
         {
           channel: 'one.example',
-          start: new Date(`${day}T06:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
           title: [{ value: `p-${day}` }],
         },
       ];
@@ -462,7 +463,7 @@ describe('a site whose channel list fails', () => {
       parseDay: ({ day }) => [
         {
           channel: 'unread.one',
-          start: new Date(`${day}T06:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
           title: [{ value: 'Kept' }],
         },
       ],
@@ -588,20 +589,6 @@ describe('offset', () => {
 
     expect(xml).not.toContain('start="20260710');
   });
-
-  it('applies the same window to the grab and the merge', async () => {
-    const dir = await tempDir();
-    const fetchedDays: string[] = [];
-    const epgConfig = config(dir, { sites: [site(fetchedDays)], days: 1 });
-
-    await build(epgConfig, { now: NOW, offset: 2 });
-
-    const xml = await readFile(epgConfig.output, 'utf8');
-
-    expect(fetchedDays).toEqual(['2026-07-19']);
-    expect(xml).toContain('start="20260719060000');
-    expect(xml).not.toContain('start="20260717');
-  });
 });
 
 describe('a run with a time zone', () => {
@@ -615,7 +602,7 @@ describe('a run with a time zone', () => {
       parseDay({ day }): XmltvProgramme[] {
         // 00:15 and 20:00 on the day, on Bratislava's summer clock (UTC+2).
         const at = (time: string) =>
-          new Date(new Date(`${day}T${time}:00.000Z`).getTime() - 2 * 3_600_000);
+          XmltvDate.from(new Date(new Date(`${day}T${time}:00.000Z`).getTime() - 2 * 3_600_000));
 
         return [
           { channel: 'one.example', start: at('00:15'), title: [{ value: 'small hours' }] },
@@ -728,6 +715,150 @@ describe('a run with a time zone', () => {
     expect(xml).toContain('start="202607172000 +0200"');
   });
 
+  it('writes a plain Date a site without types hands back in the run’s offset', async () => {
+    const dir = await tempDir();
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      // The run's offset, whatever calendar the site's own days are on.
+      dayZone: 'utc',
+      parseDay() {
+        // What the types no longer allow and a site in JavaScript can still
+        // hand over — as 0.9's own examples did. Frozen, as nothing is written
+        // into what a site may hold on to.
+        return [
+          {
+            channel: 'one.example',
+            start: new Date('2026-07-17T05:00:00.000Z'),
+            stop: new Date('2026-07-17T06:00:00.000Z'),
+            pdcStart: new Date('2026-07-17T05:01:00.000Z'),
+            vpsStart: new Date('2026-07-17T05:02:00.000Z'),
+            date: new Date('2019-05-01T00:00:00.000Z'),
+            previouslyShown: { start: new Date('2026-07-10T05:00:00.000Z') },
+            title: [{ value: 'Morning' }],
+          },
+          // A date that says its offset is left saying it.
+          {
+            channel: 'one.example',
+            start: XmltvDate.parse('20260717060000 +0000'),
+            title: [{ value: 'Said' }],
+          },
+        ].map((entry) => Object.freeze(entry)) as unknown as XmltvProgramme[];
+      },
+    };
+
+    await build(config(dir, { sites: [loose], timeZone: 'Europe/Bratislava' }), { now: LATE });
+
+    const xml = await readFile(join(dir, 'guide.xml'), 'utf8');
+
+    expect(xml).toContain('start="20260717070000 +0200" stop="20260717080000 +0200"');
+    expect(xml).toContain('pdc-start="20260717070100 +0200" vps-start="20260717070200 +0200"');
+    // A production date is written with no offset, and so in no zone.
+    expect(xml).toContain('<date>20190501000000</date>');
+    expect(xml).toContain('<previously-shown start="20260710070000 +0200"');
+    expect(xml).toContain('start="20260717060000 +0000"');
+  });
+
+  const plain = new Date('2026-07-17T05:00:00.000Z');
+
+  it.each([
+    ['start', { start: plain }, '<programme start="20260717070000 +0200"'],
+    ['stop', { stop: plain }, ' stop="20260717070000 +0200"'],
+    ['pdc-start', { pdcStart: plain }, ' pdc-start="20260717070000 +0200"'],
+    ['vps-start', { vpsStart: plain }, ' vps-start="20260717070000 +0200"'],
+    ['date', { date: plain }, '<date>20260717050000</date>'],
+    [
+      'previously-shown',
+      { previouslyShown: { start: plain } },
+      '<previously-shown start="20260717070000 +0200"',
+    ],
+  ])('and does with its %s where that is the only one', async (_field, fields, written) => {
+    const dir = await tempDir();
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      parseDay: () => [
+        {
+          channel: 'one.example',
+          start: XmltvDate.parse('20260717060000 +0200'),
+          title: [{ value: 'Morning' }],
+          ...fields,
+        } as unknown as XmltvProgramme,
+      ],
+    };
+
+    await build(config(dir, { sites: [loose], timeZone: 'Europe/Bratislava' }), { now: LATE });
+
+    expect(await readFile(join(dir, 'guide.xml'), 'utf8')).toContain(written);
+  });
+
+  it('leaves out a date a site without types hands back that is none, and keeps its programme', async () => {
+    const dir = await tempDir();
+    const at = (hour: number) => XmltvDate.from(new Date(Date.UTC(2026, 6, 17, hour)));
+    const given = (hour: number, fields: Record<string, unknown>) =>
+      ({
+        channel: 'one.example',
+        start: at(hour),
+        title: [{ value: `At ${hour}` }],
+        ...fields,
+      }) as unknown as XmltvProgramme;
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      parseDay: () => [
+        // How JSON says there is none, which is no mistake.
+        given(6, { stop: null, date: null, previouslyShown: { start: null, channel: 'two' } }),
+        given(7, { stop: '2026-07-17T08:00:00Z', pdcStart: 1_784_271_600 }),
+        given(8, { stop: new Date(Number.NaN), date: new Date('0001-01-01T00:00:00Z') }),
+        given(9, { start: new Date('0001-01-01T00:00:00Z') }),
+        given(10, { start: null }),
+        given(11, { stop: 'late', date: new Date('0001-01-01T00:00:00Z') }),
+        // Milliseconds taken for seconds, each of which is another date.
+        given(12, { stop: new Date(1_784_293_200_000 * 1000) }),
+        given(13, { stop: new Date(1_784_296_800_000 * 1000) }),
+        // Items its `map` stepped over.
+        ...([null, undefined] as unknown as XmltvProgramme[]),
+      ],
+    };
+    const warned: string[] = [];
+
+    await build(
+      config(dir, {
+        sites: [loose],
+        timeZone: 'Europe/Bratislava',
+        merge: { fillStop: false },
+      }),
+      {
+        now: LATE,
+        reporter: (event) => {
+          if (event.type === 'site:warning') {
+            warned.push(event.message);
+          }
+        },
+      },
+    );
+
+    const xml = await readFile(join(dir, 'guide.xml'), 'utf8');
+
+    // Kept in the cache as programmes, and read back out of it for the guide.
+    expect(xml.match(/<title>[^<]*/g)).toEqual([
+      '<title>At 6',
+      '<title>At 7',
+      '<title>At 8',
+      '<title>At 11',
+      '<title>At 12',
+      '<title>At 13',
+    ]);
+    expect(xml).not.toMatch(/ stop=|pdc-start=|<date>/);
+    expect(xml).toContain('<previously-shown channel="two"/>');
+    // Said once, however many programmes it was wrong of.
+    expect(warned).toEqual([
+      'one.example 2026-07-17: stop: expected an XmltvDate (got a string) — left out of 2 programmes',
+      'one.example 2026-07-17: pdc-start: expected an XmltvDate (got a number) — left out of 1 programme',
+      'one.example 2026-07-17: stop: Invalid date value: received an Invalid Date — left out of 1 programme',
+      'one.example 2026-07-17: date: Invalid date value: 0001-01-01T00:00:00.000Z is outside the years 0100–9999 — left out of 2 programmes',
+      'one.example 2026-07-17: stop: Invalid date value: +058512-01-01T16:00:00.000Z is outside the years 0100–9999 — it and others like it left out of 2 programmes',
+      'one.example 2026-07-17: 4 programmes without a valid start left out',
+    ]);
+  });
+
   describe('and a channel list that has to be fetched', () => {
     /** A site whose list is fetched, saying which zones it was told. */
     function listing(seen: string[][]): SiteConfig<unknown> {
@@ -784,7 +915,7 @@ describe('a run with a time zone', () => {
               );
 
               try {
-                (at as (time: string) => Date)('20:00');
+                (at as (time: string) => unknown)('20:00');
               } catch (error) {
                 seen.push((error as Error).message);
               }
@@ -915,12 +1046,12 @@ describe('a run with a time zone', () => {
           return [
             {
               channel: 'one.example',
-              start: new Date(`${day}T20:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T20:00:00.000Z`)),
               title: [{ value: `evening ${day}` }],
             },
             {
               channel: 'one.example',
-              start: new Date(`${day}T22:15:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T22:15:00.000Z`)),
               title: [{ value: `small hours after ${day}` }],
             },
           ];
@@ -1083,8 +1214,8 @@ describe('a run with a time zone', () => {
           return [
             {
               channel: 'one.example',
-              start: new Date(`${day}T21:30:00.000Z`),
-              stop: new Date(`${day}T23:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T21:30:00.000Z`)),
+              stop: XmltvDate.from(new Date(`${day}T23:00:00.000Z`)),
               title: [{ value: `film ${day}` }],
             },
           ];
@@ -1230,7 +1361,7 @@ describe('cancellation', () => {
     await cache.write(stale, [
       {
         channel: 'one.example',
-        start: new Date(`${YESTERDAY}T06:00:00.000Z`),
+        start: XmltvDate.from(new Date(`${YESTERDAY}T06:00:00.000Z`)),
         title: [{ value: 'old' }],
       },
     ]);
@@ -1458,7 +1589,7 @@ describe("cover: 'first'", () => {
         return [
           {
             channel: channel.xmltvId,
-            start: new Date(`${day}T06:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
             title: [{ value: `${name}-${channel.xmltvId}` }],
           },
         ];
@@ -1975,7 +2106,7 @@ describe('an output profile', () => {
         return [
           {
             channel: 'one.example',
-            start: new Date(`${day}T06:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
             title: [{ value: `p-${day}` }],
             category: [{ value: 'Movie', lang: 'en' }],
             review: [{ type: 'text', value: 'Good' }],

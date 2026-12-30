@@ -142,7 +142,7 @@ export default defineConfig({
     sourceInfoName: 'Example TV',
     sourceInfoUrl: 'https://example.tv',
     sourceDataUrl: 'https://api.example.tv/epg',
-    // date: xmltvDate('20260717000000 +0200'),
+    // date: XmltvDate.parse('20260717000000 +0200'),
   },
 });
 ```
@@ -168,7 +168,7 @@ export default defineConfig({
   meta: ({ channels, now }) => ({
     generatorInfoName: 'epg-tools',
     sourceInfoName: `Example TV — ${String(channels.length)} channels`,
-    date: xmltvDate(now),
+    date: XmltvDate.from(now),
   }),
 });
 ```
@@ -2113,6 +2113,17 @@ to it rather than overrunning — so a filled guide still passes
 [`epg validate`](#validating-a-guide) with no overlaps. The title carries no
 `lang`: the guide cannot know the channel's language, and the wrong one is worse
 than none.
+
+`gapStart` and `gapEnd` are the whole gap's, as [`XmltvDate`s](./xmltv.md#dates)
+in the offset the block is written in, so a block can take either as it is. This
+fills each gap with one block, however long it is:
+
+```ts
+fillGaps: {
+  programme: (block, { index, gapEnd }) =>
+    index === 0 ? { ...block, stop: gapEnd } : undefined,
+}
+```
 
 **Be clear about what this is.** Everything else in this section reshapes what a
 source gave you. This adds programmes no source reported, so a guide it has

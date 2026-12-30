@@ -28,6 +28,7 @@ import { count } from '../core/count.js';
 import { errorMessage } from '../core/error.js';
 import { noCounts, type Emit, type GrabCounts } from '../core/events.js';
 import { ProgrammeBuilder } from '../xmltv/builder.js';
+import { XmltvDate } from '../xmltv/date.js';
 import type { XmltvProgramme } from '../xmltv/types.js';
 import { resolveChannels } from './channels.js';
 import type { SiteClock, TimeSink } from './clock.js';
@@ -58,7 +59,7 @@ import {
   type RequestSink,
   type SiteSession,
 } from './session.js';
-import { resolveSite, type ResolvedSite } from './site.js';
+import { received, resolveSite, type ResolvedSite } from './site.js';
 import { StateKey, TrackedMap, type SiteStateHandle } from './state.js';
 import type {
   AnySiteConfig,
@@ -122,6 +123,163 @@ export interface Run {
    * nothing to keep as it goes — which costs its clock nothing.
    */
   spent: TimeSink | undefined;
+}
+
+/** The dates of an object a parse handed back, as a site written in JavaScript may have left them. */
+interface LooseDates {
+  start?: unknown;
+  stop?: unknown;
+  pdcStart?: unknown;
+  vpsStart?: unknown;
+  date?: unknown;
+  previouslyShown?: { start?: unknown } | null;
+}
+
+/** Whether an object's date is what its type says: an `XmltvDate`, or none. */
+function isModelDate(value: unknown): boolean {
+  return value === undefined || value instanceof XmltvDate;
+}
+
+/**
+ * An object's date as the model has it. A plain `Date` — an instant and nothing
+ * about how to write it — is made one, in `zone`, as `ctx.programme` makes one,
+ * and `null` is none, as JSON says it. Throws for what is no date.
+ */
+function modelDate(value: unknown, zone?: string): XmltvDate | undefined {
+  if (value === undefined || value === null || value instanceof XmltvDate) {
+    return value ?? undefined;
+  }
+
+  if (!(value instanceof Date)) {
+    throw new TypeError(`expected an XmltvDate (got ${received(value)})`);
+  }
+
+  const date = XmltvDate.from(value);
+
+  return zone === undefined ? date : date.inZone(zone);
+}
+
+/**
+ * A parse may hand back either form; the cache only knows the object.
+ *
+ * An object's dates are XmltvDates by its type, which a site written in
+ * JavaScript is not held to: they are read as {@link modelDate} reads them, and
+ * one that is no date is left out and said, as `ctx.programme` does with a field
+ * it cannot use. Kept, it would make an entry that never reads. The object is
+ * copied only where there is one to read.
+ */
+function builtProgramme(
+  entry: ParsedProgramme,
+  timeZone: string,
+  leaveOff: (kind: string, message: string) => void,
+): XmltvProgramme {
+  if (entry instanceof ProgrammeBuilder) {
+    return entry.build();
+  }
+
+  // An entry may be nothing at all: an item the site's `map` stepped over. It is
+  // left out with those that have no start.
+  const { start, stop, pdcStart, vpsStart, date, previouslyShown } = (entry ?? {}) as LooseDates;
+
+  if (
+    isModelDate(start) &&
+    isModelDate(stop) &&
+    isModelDate(pdcStart) &&
+    isModelDate(vpsStart) &&
+    isModelDate(date) &&
+    isModelDate(previouslyShown?.start)
+  ) {
+    return entry;
+  }
+
+  const read = (field: string, value: unknown, zone?: string): XmltvDate | undefined => {
+    try {
+      return modelDate(value, zone);
+    } catch (error) {
+      // Without its start a programme is left out whole, and counted there.
+      if (field !== 'start') {
+        const message = `${field}: ${errorMessage(error)}`;
+        // The message names a date out of range, and each is another date: one
+        // mistake all the same.
+        const named = value instanceof Date && !Number.isNaN(value.getTime());
+
+        leaveOff(named ? field : message, message);
+      }
+
+      return undefined;
+    }
+  };
+
+  return {
+    ...entry,
+    start: read('start', start, timeZone),
+    stop: read('stop', stop, timeZone),
+    pdcStart: read('pdc-start', pdcStart, timeZone),
+    vpsStart: read('vps-start', vpsStart, timeZone),
+    // In no zone, a `<date>` having no offset to write.
+    date: read('date', date),
+    ...(previouslyShown
+      ? {
+          previouslyShown: {
+            ...previouslyShown,
+            start: read('previously-shown start', previouslyShown.start, timeZone),
+          },
+        }
+      : {}),
+  } as XmltvProgramme;
+}
+
+/**
+ * What a parse handed back for one channel-day, as the cache keeps it — and so
+ * what `epg try` shows: each programme built, on the channel it was asked for,
+ * in the order they start.
+ *
+ * A programme with no time it starts at is no listing, and no codec writes one
+ * it can read back: kept, it would make the entry one that never reads, removed
+ * and grabbed again by every run.
+ */
+export function keptProgrammes(
+  parsed: Iterable<ParsedProgramme>,
+  channel: string,
+  timeZone: string,
+  warn: (message: string) => void,
+): XmltvProgramme[] {
+  const kept: XmltvProgramme[] = [];
+  // What was left off, by kind, and off how many: a date a source gets wrong it
+  // mostly gets wrong throughout, which a line for each programme would say all
+  // day long.
+  const leftOff = new Map<string, { messages: Set<string>; programmes: number }>();
+  const leaveOff = (kind: string, message: string): void => {
+    const off = leftOff.get(kind) ?? { messages: new Set(), programmes: 0 };
+
+    off.messages.add(message);
+    off.programmes++;
+    leftOff.set(kind, off);
+  };
+  let undated = 0;
+
+  for (const entry of parsed) {
+    const programme = { ...builtProgramme(entry, timeZone, leaveOff), channel };
+
+    if (programme.start instanceof XmltvDate) {
+      kept.push(programme);
+    } else {
+      undated++;
+    }
+  }
+
+  for (const { messages, programmes } of leftOff.values()) {
+    const [first] = messages;
+    const others = messages.size > 1 ? 'it and others like it ' : '';
+
+    warn(`${first} — ${others}left out of ${count(programmes, 'programme')}`);
+  }
+
+  if (undated > 0) {
+    warn(`${count(undated, 'programme')} without a valid start left out`);
+  }
+
+  return kept.sort((a, b) => a.start.getTime() - b.start.getTime());
 }
 
 export class SiteRun {
@@ -681,29 +839,9 @@ export class SiteRun {
     const { cache, emit, grabbedAt } = this.#run;
     const site = this.#site;
     const key = { site, channelId: channel.xmltvId, day };
-    const mine: XmltvProgramme[] = [];
-    let undated = 0;
-
-    for (const entry of parsed) {
-      const programme = { ...SiteRun.#built(entry), channel: channel.xmltvId };
-
-      // A programme with no time it starts at is no listing, and no codec
-      // writes one it can read back: kept, it would make the entry one that
-      // never reads, removed and grabbed again by every run.
-      if (!(programme.start instanceof Date) || Number.isNaN(programme.start.getTime())) {
-        undated++;
-      } else {
-        mine.push(programme);
-      }
-    }
-
-    if (undated > 0) {
-      this.#says.warn(
-        `${channel.xmltvId} ${day}: ${count(undated, 'programme')} without a valid start left out`,
-      );
-    }
-
-    mine.sort((a, b) => a.start.getTime() - b.start.getTime());
+    const mine = keptProgrammes(parsed, channel.xmltvId, this.#run.timeZone, (message) =>
+      this.#says.warn(`${channel.xmltvId} ${day}: ${message}`),
+    );
 
     if (!this.#written.has(id)) {
       this.#written.add(id);
@@ -882,11 +1020,6 @@ export class SiteRun {
       signal.addEventListener('abort', aborted, { once: true });
       promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
     });
-  }
-
-  /** A parse may hand back either form; the cache only knows the object. */
-  static #built(entry: ParsedProgramme): XmltvProgramme {
-    return entry instanceof ProgrammeBuilder ? entry.build() : entry;
   }
 
   /** One channel-day's failure, reported and counted. */

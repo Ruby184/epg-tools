@@ -14,8 +14,7 @@
 import { timeshiftName } from '../channels/match.js';
 import { GrabberError } from '../core/error.js';
 import type { Says } from '../core/events.js';
-import { getXmltvOffset, getXmltvPrecision, xmltvDate } from '../xmltv/main.js';
-import type { XmltvDate } from '../xmltv/main.js';
+import { XmltvDate } from '../xmltv/date.js';
 import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { DerivedChannel } from './types.js';
 import type { DerivedEntry, RegistryEntry } from './registry.js';
@@ -39,51 +38,8 @@ const MINUTE_MS = 60_000;
  */
 const MAX_OFFSET_MINUTES = 1440;
 
-/**
- * How many milliseconds a precision's last digit stands for — when it stands
- * for a fixed number of them.
- *
- * A date published to the year or the month says nothing of fixed length, so
- * there is no shift that leaves it meaning what it meant.
- */
-function unitOf(precision: number): number | undefined {
-  switch (precision) {
-    case 14:
-      return 1000;
-    case 12:
-      return MINUTE_MS;
-    case 10:
-      return 3_600_000;
-    case 8:
-      return 86_400_000;
-    default:
-      return undefined;
-  }
-}
-
-/**
- * One date, moved — keeping what it said about itself.
- *
- * The **instant** moves, never the wall clock: a calendar add would be an hour
- * out on the two nights a year the clocks change, which would unsort the list
- * and stop a repeated programme being recognized as the one it repeats.
- *
- * The source offset is carried across, so a guide published in `+0200` stays in
- * `+0200` rather than drifting to UTC halfway down the document. Precision is
- * carried only when the shift is a whole multiple of what the last digit stands
- * for — a source that published `2026080720` means "the 20:00 hour", and a
- * thirty-minute shift of that has no honest spelling at that precision, so it
- * is said in full instead of rendering as the hour it was.
- */
-function shift(date: XmltvDate, offsetMs: number): XmltvDate {
-  const precision = getXmltvPrecision(date);
-  const unit = unitOf(precision);
-
-  return xmltvDate(new Date(date.getTime() + offsetMs), {
-    offset: getXmltvOffset(date),
-    ...(precision < 14 && unit !== undefined && offsetMs % unit === 0 ? { precision } : {}),
-  });
-}
+/** The year 9999: how a source says a programme has no end. */
+const NO_END = Date.UTC(9999, 0, 1);
 
 /**
  * One channel-day's programmes as the derived channel has them.
@@ -97,19 +53,27 @@ function shift(date: XmltvDate, offsetMs: number): XmltvDate {
  * `start`, `stop` and the PDC/VPS starts move. Nothing else does: `date` is the
  * year the programme was made, and `previously-shown` describes a real earlier
  * airing on a real other channel.
+ *
+ * Read as `XmltvDate.from` reads them: a site's `transform` written in
+ * JavaScript can hand back a plain `Date`, which has no `shift`.
  */
 export function shiftProgrammes(
   list: readonly XmltvProgramme[],
   offsetMs: number,
   xmltvId: string,
 ): XmltvProgramme[] {
+  // No end is no end an hour on, and XMLTV has no year after it. Asked this way
+  // round, an Invalid Date is no such thing, and `from` refuses it.
+  const moved = (date: XmltvDate): XmltvDate =>
+    date.getTime() >= NO_END ? date : XmltvDate.from(date).shift(offsetMs);
+
   return list.map((programme) => ({
     ...programme,
     channel: xmltvId,
-    start: shift(programme.start, offsetMs),
-    ...(programme.stop === undefined ? {} : { stop: shift(programme.stop, offsetMs) }),
-    ...(programme.pdcStart === undefined ? {} : { pdcStart: shift(programme.pdcStart, offsetMs) }),
-    ...(programme.vpsStart === undefined ? {} : { vpsStart: shift(programme.vpsStart, offsetMs) }),
+    start: moved(programme.start),
+    ...(programme.stop === undefined ? {} : { stop: moved(programme.stop) }),
+    ...(programme.pdcStart === undefined ? {} : { pdcStart: moved(programme.pdcStart) }),
+    ...(programme.vpsStart === undefined ? {} : { vpsStart: moved(programme.vpsStart) }),
   }));
 }
 

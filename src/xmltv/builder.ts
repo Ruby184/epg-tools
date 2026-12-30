@@ -1,7 +1,6 @@
 import { Readable } from 'node:stream';
-import { isBareInstant, xmltvDate } from './date.js';
-import { setXmltvZone } from './zone.js';
-import type { DateInput, XmltvDate, XmltvDateOptions } from './date.js';
+import { isBareInstant, XmltvDate } from './date.js';
+import type { DateInput, XmltvDateOptions } from './date.js';
 import { formatOnscreenEpisodeNum, formatXmltvNsEpisodeNum } from './episode-num.js';
 import type { EpisodeNumbers } from './episode-num.js';
 import {
@@ -121,16 +120,14 @@ export interface ProgrammeBuilderBase {
   /** Default `lang` applied by every method below unless it's given its own. */
   lang?: string;
   /**
-   * The zone a bare instant is written in — a `Date` with no offset of its own,
-   * or a unix timestamp — so the guide reads in local time rather than UTC: its
+   * The zone a bare instant is written in — a `Date`, a unix timestamp or a
+   * `Temporal.Instant` — so the guide reads in local time rather than UTC: its
    * offset there, at that instant. `ctx.programme` passes the run's.
    *
-   * A `Date` whose zone was named (`zonedXmltvDate`, `setXmltvZone`, a
-   * context's `at`) and an XMLTV string are written as they say. So is a `Date`
-   * parsed from a string with an offset other than `+0000` — a parsed UTC one
-   * is bare, since the parser leaves UTC unmarked, so hand the string on
-   * instead, or pass `timeZone: 'UTC'`. Not `<date>`, which has no offset to
-   * write.
+   * An {@link XmltvDate} that says its offset — zoned, a context's `at`, parsed
+   * from text that gave one, `+0000` included — and an XMLTV string are written
+   * as they say; an `XmltvDate` whose offset is `null` is as bare as a `Date`.
+   * Not `<date>`, which has no offset to write.
    */
   timeZone?: string;
   /**
@@ -313,11 +310,11 @@ abstract class XmltvElementBuilder extends ExtraAttributesBuilder {
     options?: XmltvDateOptions,
   ): XmltvDate | undefined {
     if (this.warn === undefined) {
-      return xmltvDate(value, options);
+      return XmltvDate.from(value, options);
     }
 
     try {
-      return xmltvDate(value, options);
+      return XmltvDate.from(value, options);
     } catch (error) {
       this.warn(`${field}: ${error instanceof Error ? error.message : String(error)} — left out`);
 
@@ -455,7 +452,7 @@ export class ProgrammeBuilder extends XmltvElementBuilder {
 
     this.#programme = {
       channel: base.channel,
-      start: this.#zoned(base.start, xmltvDate(base.start)),
+      start: this.#zoned(base.start, XmltvDate.from(base.start)),
       title: [this.#numberedTitle(this.textValue(base.title), base.numbered)],
     };
 
@@ -506,19 +503,19 @@ export class ProgrammeBuilder extends XmltvElementBuilder {
 
   /**
    * A bare instant in {@link ProgrammeBuilderBase.timeZone}'s offset — unless
-   * the call named an offset of its own.
+   * the call named an offset of its own — and still to the digits it asked for.
    */
-  #zoned<T extends Date | undefined>(value: DateInput, date: T, options?: XmltvDateOptions): T {
-    if (
-      date !== undefined &&
+  #zoned<T extends XmltvDate | undefined>(
+    value: DateInput,
+    date: T,
+    options?: XmltvDateOptions,
+  ): T {
+    return date !== undefined &&
       this.#timeZone !== undefined &&
       options?.offset === undefined &&
       isBareInstant(value)
-    ) {
-      setXmltvZone(date, this.#timeZone);
-    }
-
-    return date;
+      ? (XmltvDate.from(date.inZone(this.#timeZone), options) as T)
+      : date;
   }
 
   /** Sets the `stop` time (end of the programme). */
@@ -1280,7 +1277,7 @@ export class XmltvDocumentBuilder extends ExtraAttributesBuilder {
   date(value: DateInput, options?: XmltvDateOptions): this {
     // Not `dated`: this is the document's own generation time, set by whoever
     // is building the document, and there is nobody else to tell.
-    return this.meta({ date: xmltvDate(value, options) });
+    return this.meta({ date: XmltvDate.from(value, options) });
   }
 
   /** Sets `source-info-name` and, if given, `source-info-url`. */

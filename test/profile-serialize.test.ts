@@ -5,10 +5,12 @@ import {
   validateXmltv,
   type SerializeOptions,
 } from '../src/xmltv/main.js';
+import { fromRecord } from '../src/cache/codec.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { OUTPUT_PROFILES } from '../src/xmltv/profile.js';
 import type { XmltvChannel, XmltvProgramme, XmltvTextValue } from '../src/xmltv/types.js';
 
-const START = new Date('2026-09-06T12:00:00Z');
+const START = XmltvDate.from(new Date('2026-09-06T12:00:00Z'));
 
 /** A programme carrying one of everything a profile might touch. */
 function programme(): XmltvProgramme {
@@ -26,7 +28,7 @@ function programme(): XmltvProgramme {
       director: ['Sam Mendes'],
       actor: [{ value: 'Daniel Craig' }, { value: 'Léa Seydoux' }],
     },
-    date: new Date('2015-01-01T00:00:00Z'),
+    date: XmltvDate.from(new Date('2015-01-01T00:00:00Z')),
     category: [{ value: 'Movie', lang: 'en' }],
     keyword: [{ value: 'spy', lang: 'en' }],
     language: { value: 'English' },
@@ -43,6 +45,7 @@ function programme(): XmltvProgramme {
     ],
     video: { present: true, colour: true, aspect: '16:9', quality: 'HDTV' },
     audio: { present: true, stereo: 'Dolby Digital' },
+    previouslyShown: { start: XmltvDate.parse('19660908203000 -0500'), channel: 'nbc' },
     new: true,
     subtitles: [{ type: 'teletext', language: { value: 'English' } }],
     rating: [{ system: 'BBFC', value: '12A', icon: [{ src: '12a.png' }] }],
@@ -75,6 +78,7 @@ describe('drop', () => {
     expect(out).not.toContain('<review');
     expect(out).not.toContain('<image');
     // And nothing else went with them.
+    expect(out).toContain('<previously-shown start="19660908203000 -0500" channel="nbc"/>');
     expect(out).toContain('<title lang="en">Spectre</title>');
     expect(out).toContain('<star-rating system="imdb">');
   });
@@ -166,9 +170,12 @@ describe('drop', () => {
   it('drops a single optional element', () => {
     const out = write({
       indent: 2,
-      profile: { drop: ['programme/date', 'programme/length', 'programme/new'] },
+      profile: {
+        drop: ['programme/date', 'programme/length', 'programme/new', 'programme/previously-shown'],
+      },
     });
 
+    expect(out).not.toContain('<previously-shown');
     expect(out).not.toContain('<date>');
     expect(out).not.toContain('<length');
     expect(out).not.toContain('<new/>');
@@ -384,7 +391,8 @@ describe('a profiled document', () => {
     // `serve` re-serializes the same cached objects on every poll, so an
     // in-place edit would compound.
     const original = programme();
-    const before = structuredClone(original);
+    // Through JSON, which keeps the dates that `structuredClone` cannot copy.
+    const before = fromRecord(JSON.parse(JSON.stringify(original)));
 
     serializeProgramme(original, { indent: 2, profile: OUTPUT_PROFILES.tvheadend });
 

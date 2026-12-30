@@ -5,7 +5,6 @@ import type { EpgEventInput } from '../src/core/events.js';
 import { grab, ReporterError, StateKey, type AnySiteConfig } from '../src/grabber/main.js';
 import { grabWith } from '../src/grabber/grab.js';
 import { openSession } from '../src/grabber/session.js';
-import { getXmltvOffset } from '../src/xmltv/main.js';
 import config from './fixtures/thread.config.js';
 
 // Real worker threads, started on the source by the flags this project runs
@@ -86,7 +85,7 @@ describe('sites in worker threads', () => {
 
     const [programme] = (await cache.read({ site: 'offset.example', channelId: 'one', day: DAY }))!;
 
-    expect(getXmltvOffset(programme!.start)).toBe(120);
+    expect(programme!.start.offset ?? 0).toBe(120);
   });
 
   it('neither makes nor sends what the run’s reporter does not want', async () => {

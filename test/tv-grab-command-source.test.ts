@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/main.js';
 import { resolveChannels } from '../src/grabber/channels.js';
@@ -45,8 +46,8 @@ async function hold(cache: CacheStore, day: string): Promise<void> {
       [
         {
           channel: channelId,
-          start: new Date(`${day}T18:00:00.000Z`),
-          stop: new Date(`${day}T19:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T18:00:00.000Z`)),
+          stop: XmltvDate.from(new Date(`${day}T19:00:00.000Z`)),
           title: [{ value: 'Held' }],
         },
       ],

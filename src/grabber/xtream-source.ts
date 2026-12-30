@@ -33,9 +33,8 @@
  */
 
 import { GrabberError } from '../core/error.js';
-import { xmltvDate } from '../xmltv/date.js';
+import { XmltvDate } from '../xmltv/date.js';
 import { xmltvZoneOffset } from '../xmltv/zone.js';
-import type { XmltvDate } from '../xmltv/date.js';
 import type { ChannelBuilder, ProgrammeBuilder } from '../xmltv/builder.js';
 import { kyWith } from './channels.js';
 import { dayOf, type XmltvDayZone } from './xmltv-document.js';
@@ -227,13 +226,17 @@ function decode(value: string | undefined): string {
     : trimmed;
 }
 
+/** Where a listing's time is none: the year 9999 stands for no end, and milliseconds given for seconds are long past it. */
+const NO_TIME = Date.UTC(9999, 0, 1) / 1000;
+
 /** Epoch seconds out of a panel, which sends them as a string. */
 function seconds(value: unknown): number | undefined {
   const at = typeof value === 'string' ? Number(value.trim()) : value;
 
-  // `''` and `'0'` both occur, and `xmltvDate` throws on a non-finite number —
-  // which would take a whole channel down over one bad listing.
-  return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : undefined;
+  // `''` and `'0'` both occur, and `XmltvDate.from` throws on what is no time or
+  // one past the year 9999 — which would take a whole channel down over one bad
+  // listing.
+  return typeof at === 'number' && at > 0 && at < NO_TIME ? at : undefined;
 }
 
 /**
@@ -245,7 +248,7 @@ function seconds(value: unknown): number | undefined {
  * if it named the same place the panel is in.
  *
  * `undefined` where the two agree on nothing sensible, which leaves the time to
- * serialize as UTC rather than as a guess.
+ * the zone the panel names, or to the run's, rather than to a guess.
  */
 function offsetOf(listing: WireListing, at: number): number | undefined {
   const wall = Date.parse(`${(listing.start ?? '').trim().replace(' ', 'T')}Z`);
@@ -278,6 +281,10 @@ function normalize(listing: WireListing, zone: string | undefined): XtreamProgra
 
   const offset =
     offsetOf(listing, at) ?? (zone ? xmltvZoneOffset(zone, new Date(at * 1000)) : undefined);
+  // Through a `Date`, which every number of seconds makes: `from` reads one of six
+  // or eight digits as a calendar date.
+  const written = (time: number): XmltvDate =>
+    XmltvDate.from(new Date(time * 1000), offset === undefined ? undefined : { offset });
   const stopAt = seconds(listing.stop_timestamp);
   const description = decode(listing.description);
   const language = listing.lang?.trim();
@@ -288,10 +295,8 @@ function normalize(listing: WireListing, zone: string | undefined): XtreamProgra
     title,
     ...(description ? { description } : {}),
     ...(language ? { language } : {}),
-    start: offset === undefined ? xmltvDate(at) : xmltvDate(at, { offset }),
-    ...(stopAt === undefined
-      ? {}
-      : { stop: offset === undefined ? xmltvDate(stopAt) : xmltvDate(stopAt, { offset }) }),
+    start: written(at),
+    ...(stopAt === undefined ? {} : { stop: written(stopAt) }),
     hasArchive: listing.has_archive === 1,
   };
 }

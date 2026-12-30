@@ -3,9 +3,9 @@
  * its site. Each site is one case in `test/thread.test.ts`.
  */
 
+import { XmltvDate } from '../../src/xmltv/date.js';
 import { defineConfig } from '../../src/config.js';
 import type { SiteConfig } from '../../src/grabber/main.js';
-import { xmltvDate } from '../../src/xmltv/main.js';
 
 /** An error as an HTTP client throws one: a name of its own, a code, and a cause. */
 class HTTPError extends Error {
@@ -35,7 +35,7 @@ const sites: SiteConfig<unknown>[] = [
       log('parsed', { day, format: () => 'a function' });
       state.set('last', day);
 
-      return [programme(xmltvDate(`${day.replaceAll('-', '')}200000 +0200`), 'Evening')];
+      return [programme(XmltvDate.from(`${day.replaceAll('-', '')}200000 +0200`), 'Evening')];
     },
   },
   {

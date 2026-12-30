@@ -14,6 +14,7 @@ import type { Says } from '../core/events.js';
 import { unplain } from '../core/plain.js';
 import { unrevalidated } from './revalidate.js';
 import { StateKey, type SiteStateHandle, type TrackedMap } from './state.js';
+import { XmltvDate } from '../xmltv/date.js';
 
 /**
  * One remembered value, and the instant it is forgotten.
@@ -191,12 +192,16 @@ export class Memory {
       miss?: unknown;
     };
     const at =
-      typeof until === 'number' ? until : until instanceof Date ? until.getTime() : Number.NaN;
+      typeof until === 'number'
+        ? until
+        : until instanceof Date || until instanceof XmltvDate
+          ? until.getTime()
+          : Number.NaN;
 
     if (!Number.isFinite(at)) {
       throw new TypeError(
-        `Site "${this.#site}": remember(${JSON.stringify(key)}) needs an until, a Date or epoch ` +
-          `milliseconds (got ${until === undefined ? 'none' : JSON.stringify(until)})`,
+        `Site "${this.#site}": remember(${JSON.stringify(key)}) needs an until, an XmltvDate, a ` +
+          `Date or epoch milliseconds (got ${until === undefined ? 'none' : JSON.stringify(until)})`,
       );
     }
 

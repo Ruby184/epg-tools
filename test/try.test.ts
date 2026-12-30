@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { tryChannelDay } from '../src/cli/try.js';
 import type { EpgConfig } from '../src/config.js';
 import { defineSiteConfig, defineStreamSiteConfig } from '../src/grabber/types.js';
@@ -304,6 +305,39 @@ describe('epg try', () => {
     expect(seen).toEqual([DAY, `${DAY}T00:00:00.000Z`, `${DAY}T00:00:00.000Z`]);
   });
 
+  it('shows a plain object as a run keeps it', async () => {
+    // What a site in JavaScript can hand back: a plain `Date` for a time, a
+    // stop that is none, and a programme that starts at no time at all.
+    const site = {
+      site: 'loose.example',
+      dayZone: 'utc',
+      channels: [{ xmltvId: 'one', siteId: '1' }],
+      request: async () => ({}),
+      parseDay: () => [
+        { start: new Date(`${DAY}T19:00:00.000Z`), stop: '21:30', title: [{ value: 'Late' }] },
+        { start: new Date(`${DAY}T18:00:00.000Z`), title: [{ value: 'Early' }] },
+        { start: new Date(''), title: [{ value: 'Never' }] },
+      ],
+    } as unknown as AnySiteConfig;
+    const { code, out } = await run(
+      { ...configWith(site), timeZone: 'Asia/Kolkata' },
+      'loose.example',
+      'one',
+    );
+    const digits = DAY.replaceAll('-', '');
+
+    expect(code).toBe(0);
+    // In the run's zone, on the channel asked about, in the order they start.
+    expect(out.match(/<programme [^>]*>/g)).toEqual([
+      `<programme start="${digits}233000 +0530" channel="one">`,
+      expect.stringMatching(/^<programme start="\d{8}003000 \+0530" channel="one">$/),
+    ]);
+    expect(out).toContain(
+      `[warn] one ${DAY}: stop: expected an XmltvDate (got a string) — left out of 1 programme`,
+    );
+    expect(out).toContain(`[warn] one ${DAY}: 1 programme without a valid start left out`);
+  });
+
   it('puts a stream site through its own path', async () => {
     const config = configWith(
       defineStreamSiteConfig({
@@ -324,7 +358,7 @@ describe('epg try', () => {
                 programmes: [
                   {
                     channel: channel.xmltvId,
-                    start: new Date(`${day}T06:00:00.000Z`),
+                    start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
                     title: [{ value: `On ${channel.xmltvId}` }],
                   },
                 ],

@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { defineConfig, type EpgConfig } from '../src/config.js';
 import { envReader, type ConfigContext } from '../src/core/answers.js';
 import { resolveChannels } from '../src/grabber/channels.js';
@@ -85,7 +86,7 @@ function site(id: string, fetchedDays: string[] = []): SiteConfig<unknown> {
       return [
         {
           channel: channel.xmltvId,
-          start: new Date(`${day}T06:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
           title: [{ value: `p-${day}` }],
         },
       ];

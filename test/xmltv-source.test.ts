@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/main.js';
 import {
@@ -118,7 +119,7 @@ function entries(cache: CacheStore, channelId: string, day: string) {
 
 describe('filing by the run’s zone', () => {
   // Half past midnight on the 30th in Bratislava, still the 29th in UTC.
-  const late = new Date('2026-08-29T22:30:00.000Z');
+  const late = XmltvDate.from(new Date('2026-08-29T22:30:00.000Z'));
 
   it('is the day in the zone handed beside it', () => {
     expect(dayOf(late, 'run', 'Europe/Bratislava')).toBe('2026-08-30');

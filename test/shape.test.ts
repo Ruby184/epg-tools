@@ -6,12 +6,14 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { fromRecord } from '../src/cache/codec.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import type { OutputProfile } from '../src/xmltv/profile.js';
 import { shapeChannel, shapeProgramme, shapingOf } from '../src/xmltv/shape.js';
 import { serializeProgramme } from '../src/xmltv/serialize.js';
 import type { XmltvChannel, XmltvProgramme } from '../src/xmltv/types.js';
 
-const START = new Date('2026-09-06T20:00:00.000Z');
+const START = XmltvDate.from(new Date('2026-09-06T20:00:00.000Z'));
 
 function programme(fields: Partial<XmltvProgramme> = {}): XmltvProgramme {
   return { channel: 'one.sk', start: START, title: [{ value: 'Film' }], ...fields };
@@ -84,7 +86,8 @@ describe('shapeProgramme', () => {
       desc: [{ value: 'One' }, { value: 'Two' }],
       credits: { actor: [{ value: 'A', extraAttributes: { x: '1' } }] },
     });
-    const before = structuredClone(given);
+    // Through JSON, which keeps the dates that `structuredClone` cannot copy.
+    const before = fromRecord(JSON.parse(JSON.stringify(given)));
 
     shapeProgramme(
       given,

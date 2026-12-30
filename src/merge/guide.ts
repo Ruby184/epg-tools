@@ -15,7 +15,7 @@ import type { Says, UnmatchedProgramme } from '../core/events.js';
 import { channelElement, covered, defaultChannelInfo, resolveSites } from '../grabber/channels.js';
 import { siteDayZone } from '../grabber/site.js';
 import type { GrabberChannel } from '../grabber/types.js';
-import { formatXmltvDate, getXmltvOffset, xmltvDate } from '../xmltv/main.js';
+import { XmltvDate } from '../xmltv/date.js';
 import { outputOptions, writeXmltvBatches } from '../xmltv/serialize.js';
 import type { XmltvChannel, XmltvDocumentMeta, XmltvProgramme } from '../xmltv/types.js';
 import { mergeChannels } from './channel.js';
@@ -287,21 +287,18 @@ function* blocks(
     return;
   }
 
+  const gapStart = XmltvDate.from(new Date(from), { offset });
+  const gapEnd = XmltvDate.from(new Date(to), { offset });
   let at = from;
   let index = 0;
 
   while (at < to) {
     const end = Math.min(at + gaps.blockMs, to);
-    const context: FillGapsContext = {
-      xmltvId,
-      gapStart: new Date(from),
-      gapEnd: new Date(to),
-      index,
-    };
+    const context: FillGapsContext = { xmltvId, gapStart, gapEnd, index };
     const block: XmltvProgramme = {
       channel: xmltvId,
-      start: xmltvDate(new Date(at), { offset }),
-      stop: xmltvDate(new Date(end), { offset }),
+      start: XmltvDate.from(new Date(at), { offset }),
+      stop: XmltvDate.from(new Date(end), { offset }),
       title: [{ value: gaps.title(context) }],
     };
     const kept =
@@ -348,7 +345,7 @@ function titleOf(programme: XmltvProgramme): string {
 
 /** One side of a near miss, as `merge:unmatched` says it. */
 function nearMissSide(programme: XmltvProgramme, site: string): UnmatchedProgramme {
-  return { site, title: titleOf(programme), start: formatXmltvDate(programme.start) };
+  return { site, title: titleOf(programme), start: XmltvDate.format(programme.start) };
 }
 
 /**
@@ -728,15 +725,18 @@ export async function prepareGuide(
             ...result,
             stop:
               nextStart - start <= fillStopMs
-                ? xmltvDate(next.start)
-                : xmltvDate(new Date(start + fillStopMs), {
-                    offset: getXmltvOffset(programme.start),
-                  }),
+                ? next.start
+                : XmltvDate.from(
+                    new Date(start + fillStopMs),
+                    programme.start.offset === null
+                      ? undefined
+                      : { offset: programme.start.offset },
+                  ),
           };
         }
       } else if (clipOverlaps && start < nextStart && programme.stop.getTime() > nextStart) {
         clipped += 1;
-        result = { ...result, stop: xmltvDate(next.start) };
+        result = { ...result, stop: next.start };
       }
     }
 
@@ -1220,7 +1220,7 @@ export async function prepareGuide(
 
         const start = finished.start.getTime();
 
-        offset = getXmltvOffset(finished.start);
+        offset = finished.start.offset ?? 0;
 
         // Blocks are laid before the programme that ends the gap, and never go
         // through `finish`: they are born with both ends, so `clipOverlaps` has

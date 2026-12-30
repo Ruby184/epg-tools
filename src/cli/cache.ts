@@ -15,7 +15,6 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Writable } from 'node:stream';
-import { toRecord } from '../cache/codec.js';
 import { CACHE_SCHEMA, STATE_SCHEMA, type CacheManager } from '../cache/manager.js';
 import type { ChannelDayKey, Inspected, StoredEntryMeta, Unusable } from '../cache/types.js';
 import { errorMessage } from '../core/error.js';
@@ -184,7 +183,7 @@ export async function showCache(
   if (reading.format === 'json') {
     for await (const list of all()) {
       // An entry's records in one write: it is the write a pipe is waited on.
-      await writeLines(stdout, ...list.map((programme) => JSON.stringify(toRecord(programme))));
+      await writeLines(stdout, ...list.map((programme) => JSON.stringify(programme)));
     }
 
     return 0;

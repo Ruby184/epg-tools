@@ -13,6 +13,7 @@
 
 import { XMLTV_ENTRY, type CacheCodec, type CodecName } from './codec.js';
 import {
+  XmltvDate,
   parseXmltvStream,
   serializeDocumentFooter,
   serializeDocumentHeader,
@@ -55,7 +56,7 @@ export class FsXmltvCacheDriver extends FsCacheDriver {
     return [
       Buffer.from(
         serializeDocumentHeader(
-          { date: new Date(meta.grabbedAt) },
+          { date: XmltvDate.from(new Date(meta.grabbedAt)) },
           {
             ...XMLTV_ENTRY,
             processingInstructions: [

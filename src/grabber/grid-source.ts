@@ -13,7 +13,7 @@ import type { StalenessPolicy } from '../cache/types.js';
 import { addDays, dayToDate, timeOfDay } from '../core/days.js';
 import { errorMessage } from '../core/error.js';
 import { ProgrammeBuilder } from '../xmltv/builder.js';
-import { getXmltvPrecision, setXmltvPrecision, XmltvDateError } from '../xmltv/date.js';
+import { XmltvDate, XmltvDateError } from '../xmltv/date.js';
 import { xmltvZoneOffset } from '../xmltv/zone.js';
 import { LABELS } from './labels.js';
 import type {
@@ -104,8 +104,8 @@ const LONGEST = 86_400;
 /** A slot as the grid gave it, read once, with the instants it starts and stops at. */
 interface Placed {
   slot: GridSlot;
-  start: Date;
-  stop: Date;
+  start: XmltvDate;
+  stop: XmltvDate;
 }
 
 /** Something placing a day's slots found to say. */
@@ -434,7 +434,7 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
 function placing(
   slots: readonly unknown[],
   day: string,
-  zones: Pick<StreamContext, 'at' | 'dayZone'>,
+  zones: Pick<StreamContext, 'at' | 'dayZone' | 'timeZone'>,
   midnight: (day: string) => number,
 ): { placed: Placed[]; said: Said[] } {
   // Where every slot of the day must have started by: the end of the next day.
@@ -469,7 +469,7 @@ function placing(
       continue;
     }
 
-    let start: Date;
+    let start: XmltvDate;
 
     try {
       start = zones.at(given.at, day);
@@ -510,14 +510,14 @@ function placing(
 
     // To the second, which is as fine as XMLTV writes a time.
     const seconds = Math.round(valid.minutes * 60);
-    const stop = new Date(start.getTime() + seconds * 1000);
+    // In the run's zone, as the programme's start is, and as precise as the
+    // start, which whole minutes on from it keep.
+    const stop = XmltvDate.from(
+      new Date(start.getTime() + seconds * 1000),
+      seconds % 60 === 0 ? { precision: start.precision } : undefined,
+    ).inZone(zones.timeZone);
 
-    placed.push({
-      slot: valid,
-      start,
-      // As precise as the start, which whole minutes on from it keep.
-      stop: seconds % 60 === 0 ? setXmltvPrecision(stop, getXmltvPrecision(start)) : stop,
-    });
+    placed.push({ slot: valid, start, stop });
   }
 
   return { placed, said };

@@ -150,10 +150,10 @@ export interface CacheStore {
 }
 
 /**
- * One programme as a record: a plain object whose dates are XMLTV strings rather
- * than `Date`s, so neither the offset the source wrote them in nor how precise it
- * was is lost on the way through `JSON.stringify`. What the `json` and `ndjson`
- * codecs keep, made and read back by `toRecord` and `fromRecord`.
+ * One programme as a record: a plain object whose dates are XMLTV strings, each
+ * with the offset its source wrote it in and as many digits. What the `json` and
+ * `ndjson` codecs keep: what `JSON.stringify` makes of a programme — its dates
+ * writing themselves — and what `fromRecord` reads back.
  */
 export type StoredProgramme = Record<string, unknown>;
 

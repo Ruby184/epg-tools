@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
 import type { EpgConfig } from '../src/config.js';
@@ -22,7 +23,7 @@ const DAY = '2026-09-03';
 function programme(channel: string, hour: number, title = 'Show'): XmltvProgramme {
   return {
     channel,
-    start: new Date(`${DAY}T0${hour}:00:00.000Z`),
+    start: XmltvDate.from(new Date(`${DAY}T0${hour}:00:00.000Z`)),
     title: [{ value: title }],
   };
 }
@@ -651,7 +652,9 @@ describe('serveGuide', () => {
           id,
           Array.from({ length: 20 }, (_, h) => ({
             channel: id,
-            start: new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            start: XmltvDate.from(
+              new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            ),
             title: [{ value: `Show ${h} ${'x'.repeat(200)}` }],
           })),
         ]),
@@ -822,7 +825,9 @@ describe('serveGuide', () => {
           id,
           Array.from({ length: 20 }, (_, h) => ({
             channel: id,
-            start: new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            start: XmltvDate.from(
+              new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            ),
             title: [{ value: `Show ${h} ${'x'.repeat(200)}` }],
           })),
         ]),
@@ -1517,7 +1522,7 @@ describe('serveGuide grabbing on a schedule', () => {
           parseDay: ({ day }) => [
             {
               channel: 'one',
-              start: new Date(`${day}T06:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
               title: [{ value: 'Grabbed' }],
             },
           ],

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { getDefaultHighWaterMark, Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { escapeXmlAttribute, escapeXmlText } from './escape.js';
-import { formatXmltvDate } from './date.js';
+import { XmltvDate } from './date.js';
 import type { ProfileRef } from './profile.js';
 import { keepFrom, shapeChannel, shapeProgramme, shapingOf, type Shaping } from './shape.js';
 import { absoluteUrl, resolvedBase } from './url.js';
@@ -623,10 +623,10 @@ function programmeXml(f: Fmt, programme: XmltvProgramme): string {
   const I = pad + f.unit;
 
   let out = `${pad}<programme${
-    attr('start', formatXmltvDate(shaped.start)) +
-    attr('stop', shaped.stop ? formatXmltvDate(shaped.stop) : undefined) +
-    attr('pdc-start', shaped.pdcStart ? formatXmltvDate(shaped.pdcStart) : undefined) +
-    attr('vps-start', shaped.vpsStart ? formatXmltvDate(shaped.vpsStart) : undefined) +
+    attr('start', XmltvDate.format(shaped.start)) +
+    attr('stop', shaped.stop ? XmltvDate.format(shaped.stop) : undefined) +
+    attr('pdc-start', shaped.pdcStart ? XmltvDate.format(shaped.pdcStart) : undefined) +
+    attr('vps-start', shaped.vpsStart ? XmltvDate.format(shaped.vpsStart) : undefined) +
     attr('showview', shaped.showview) +
     attr('videoplus', shaped.videoplus) +
     attr('channel', shaped.channel) +
@@ -640,7 +640,7 @@ function programmeXml(f: Fmt, programme: XmltvProgramme): string {
   out += creditsElement(f, I, shaped.credits);
 
   if (shaped.date !== undefined) {
-    out += element(f, I, 'date', '', formatXmltvDate(shaped.date, { offset: false }));
+    out += element(f, I, 'date', '', XmltvDate.format(shaped.date, { offset: false }));
   }
 
   out += langElements(f, I, 'category', shaped.category);
@@ -694,7 +694,7 @@ function programmeXml(f: Fmt, programme: XmltvProgramme): string {
       'previously-shown',
       attr(
         'start',
-        shaped.previouslyShown.start ? formatXmltvDate(shaped.previouslyShown.start) : undefined,
+        shaped.previouslyShown.start ? XmltvDate.format(shaped.previouslyShown.start) : undefined,
       ) +
         attr('channel', shaped.previouslyShown.channel) +
         attrsOf(shaped.previouslyShown.extraAttributes),
@@ -817,7 +817,7 @@ export function serializeDocumentHeader(
     `<!DOCTYPE tv SYSTEM "xmltv.dtd">${f.nl}` +
     instructionsAt(options?.processingInstructions, 'prolog', options) +
     `<tv${
-      attr('date', meta?.date ? formatXmltvDate(meta.date) : undefined) +
+      attr('date', meta?.date ? XmltvDate.format(meta.date) : undefined) +
       attr('source-info-name', meta?.sourceInfoName) +
       attr('source-info-url', meta?.sourceInfoUrl) +
       attr('source-data-url', meta?.sourceDataUrl) +

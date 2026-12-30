@@ -12,8 +12,8 @@
  * chunk boundaries may fall anywhere (including inside tags and entities).
  * Nothing is implicitly self-closing (XML semantics — only `/>` counts).
  */
-import { parseXmltvDate, XmltvDateError } from './date.js';
-import type { XmltvDate, XmltvTimezoneOffsets } from './date.js';
+import { XmltvDate, XmltvDateError } from './date.js';
+import type { XmltvTimezoneOffsets } from './date.js';
 import { decodeEntities } from './escape.js';
 import type {
   XmltvActor,
@@ -109,7 +109,7 @@ type CreditRole = keyof XmltvCredits;
  * child loop only ever adds optional fields), the draft genuinely is a
  * complete programme and is returned via a checked `as XmltvProgramme`.
  */
-type ProgrammeDraft = Omit<XmltvProgramme, 'start'> & { start?: Date };
+type ProgrammeDraft = Omit<XmltvProgramme, 'start'> & { start?: XmltvProgramme['start'] };
 
 const CREDIT_ROLES: ReadonlySet<string> = new Set([
   'director',
@@ -271,7 +271,7 @@ export class XmltvScanner {
     }
 
     try {
-      setter(parseXmltvDate(value, this.#timezones));
+      setter(XmltvDate.parse(value, this.#timezones));
     } catch (error) {
       const detail =
         error instanceof XmltvDateError ? `: ${error.reason} at index ${error.index}` : '';
@@ -2230,7 +2230,7 @@ export class XmltvScanner {
 
           if (value) {
             try {
-              programme.start = parseXmltvDate(value, this.#timezones);
+              programme.start = XmltvDate.parse(value, this.#timezones);
             } catch (error) {
               startError = error; // surfaced in the drop message below
             }

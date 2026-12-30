@@ -303,7 +303,7 @@ What a `parseDay` call is given:
 | `date` | `Date` | The same day as UTC midnight. |
 | `timeZone` | `string` | The run's zone, the guide's clock — see [which day is today](./configuration.md#which-day-is-today). |
 | `dayZone` | `string` | The zone this site's days are on: `timeZone`, unless the site's `dayZone` names another. |
-| `at` | `(time, day?) => Date` | A [time of day](#times-of-day) on `day`, or on the day given. |
+| `at` | `(time, day?) => XmltvDate` | A [time of day](#times-of-day) on `day`, or on the day given. |
 | `programme` | `(start, title, options?) => ProgrammeBuilder` | A [builder bound to this channel-day](#building-programmes). |
 | `http` | `KyInstance` | The site's client, as `request` was handed it, every call through it paced. See [a parse that needs another request](#a-parse-that-needs-another-request). |
 | `paced` | `<T>(task) => Promise<T>` | Run a task as one turn of the site's queue — several calls counted as one, or a fetch that does not go through `http`. |
@@ -337,8 +337,8 @@ and the list is sorted by `start`.
 
 `new Date(…)` there is right because that source gives instants, and
 `programme` writes one in the run's offset — `20:00 +0200` in a Bratislava run
-rather than `18:00 +0000`, the same instant either way. A `Date` that already
-says its offset is written as it says.
+rather than `18:00 +0000`, the same instant either way. An
+[`XmltvDate`](./xmltv.md#dates) that says its offset is written as it says.
 
 ### Times of day
 
@@ -351,6 +351,12 @@ parseDay({ payload, at, programme }) {
   return payload.items.map((item) => programme(at(item.time), item.title));
 }
 ```
+
+What it gives is an [`XmltvDate`](./xmltv.md#dates): `getTime()` and
+`toISOString()` read as a `Date`'s do, and `toDate()` gives a `Date` to code
+that takes one. In JSON and in a template string it is its XMLTV text, and put
+onto a string with `+` its milliseconds, so a request that wants ISO is given
+`at('00:00').toISOString()`.
 
 It takes `20:00`, `6:05` or `20:00:30`, and is precise to the second only where
 the time gives one. Hours past 23 run on into the next day, as listings that
@@ -367,15 +373,17 @@ the same clock under another name, such as a machine set to Prague, since zones
 are compared by their offsets rather than their names — and in any other run
 `at` still reads the source's clock rather than the run's, as do the days the
 site is asked for. A full local datetime, `2026-07-17 20:00`, is
-[`zonedXmltvDate`](./xmltv.md#named-zones)'s, given the same zone:
+[`XmltvDate.zoned`](./xmltv.md#named-zones)'s, given the same zone:
 
 ```ts
-programme(zonedXmltvDate(item.start, dayZone), item.title);
+programme(XmltvDate.zoned(item.start, dayZone), item.title);
 ```
 
 A failed `request` fails every channel-day it covered; one channel-day's
-`parseDay` error only drops that channel-day. A programme handed back without a
-`start` that is a real time — `new Date('')`, a field the source left empty —
+`parseDay` error only drops that channel-day. `programme` and `XmltvDate.from`
+both throw on `new Date('')`, which is what a field the source left empty comes
+to, so skip an item that may have no start before making its date. A [plain
+object](#building-programmes) handed back without a `start` that is a real time
 is left out of its channel-day, with a warning saying how many: no guide can
 place it, and the cache could not keep it.
 
@@ -418,7 +426,9 @@ worth knowing.
   that function would have put there is not put there on that run. What an
   earlier run stored is still in the bag, which is usually the point; a value
   that has to exist belongs where it is needed rather than assumed.
-- Whatever goes in must survive `JSON.stringify` — it is a cache file.
+- Whatever goes in must survive `JSON.stringify` — it is a cache file. A date
+  kept there, `at('20:00')` say, reaches the next run as its text, which
+  `XmltvDate.parse` reads.
 - A store that remembers nothing (`NoCacheDriver`, a read-only filesystem) hands
   over an empty `Map` at the start of every run. Nothing breaks; nothing carries
   over.
@@ -462,12 +472,12 @@ async parseDay({ payload, http, remember, programme }) {
 ```
 
 It hands back what an earlier run kept under the key, or the task's answer,
-kept until `until` — a `Date` or epoch milliseconds, always given, since how
-long something is worth keeping is the site's to say. Only an answer is kept: a
-failure `miss` matches is kept as `null`, and any other is thrown and kept by
-nobody, so the next run asks again. A kept "none" is an answer only to an ask
-with a `miss` of its own; one without asks again, and its type has no `null`
-in it.
+kept until `until` — an `XmltvDate`, a `Date` or epoch milliseconds, always
+given, since how long something is worth keeping is the site's to say. Only an
+answer is kept: a failure `miss` matches is kept as `null`, and any other is
+thrown and kept by nobody, so the next run asks again. A kept "none" is an
+answer only to an ask with a `miss` of its own; one without asks again, and its
+type has no `null` in it.
 
 Two asks of one key while the first is still on its way are one task — a
 broadcast past midnight is in two days' listings — and each reads what that
@@ -769,12 +779,15 @@ mix of the two — `parseDay` takes all three, and calls `.build()` for you.
 `programme.channel` is normalized to the channel's `xmltvId` either way, so a
 plain object need not repeat it.
 
-Only the builder writes an instant in the run's offset: a bare `Date` or a
-unix timestamp given to it reads locally, while a plain object's dates are
-written as they are, which for a `new Date(…)` is UTC. A `Date` parsed from a
-`+0000` string looks bare to it too, since the parser leaves UTC unmarked — so
-hand a source's string on as the string, or pass `timeZone: 'UTC'` in the
-builder's options.
+Only the builder writes a bare instant in the run's offset — a `Date`, a unix
+timestamp, or an [`XmltvDate`](./xmltv.md#dates) given no offset. A plain
+object's dates are `XmltvDate`s written as they say, and one given no offset is
+UTC: `XmltvDate.from(new Date(…)).inZone(timeZone)` writes it locally.
+
+The types refuse anything else there, but a site in JavaScript can still hand it
+back. A plain `Date` is written in the run's offset, as the builder would write
+it, and `null` is no date. Anything else is left out with a warning — the whole
+programme, where it is the `start`.
 
 The channel's `lang` is only a *default*: pass a language to any text method
 (`.desc(value, 'en')`) and that element carries it instead, for a programme
@@ -783,12 +796,12 @@ that is not in the channel's usual language.
 `programme(start, title, options?)` takes the two required fields positionally
 and the rest in `options`, a `ProgrammeOptions` — exported as a type from
 `epg-tools/grabber`, beside `ProgrammeBuilder` and `ChannelBuilder`. `start` is
-a `DateInput`: a `Date`, an XMLTV datetime string, or a number, which is unix
+a `DateInput`: an `XmltvDate`, a `Date`, a `Temporal.Instant` or
+`ZonedDateTime`, an XMLTV datetime string, or a number, which is unix
 **seconds** except at four, six or eight digits — `2025`, `202503`, `20250102`
 are read as the calendar date they spell, as the same string would be. A bare
 ISO timestamp out of a JSON API is none of those and **throws
-`XmltvDateError`** — it goes in as `new Date(item.start)`, exactly as it would
-in a plain object.
+`XmltvDateError`** — it goes in as `new Date(item.start)`.
 
 `start` is the only date that throws. An optional one the builder cannot read —
 `stop`, `date`, `pdc-start`, `vps-start`, a previously-shown `start` — is left

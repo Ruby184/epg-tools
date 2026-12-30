@@ -1,3 +1,4 @@
+import type { XmltvDate } from '../xmltv/date.js';
 import type { SerializeOptions } from '../xmltv/serialize.js';
 import type { XmltvChannel, XmltvDocumentMeta, XmltvProgramme } from '../xmltv/types.js';
 import type { CacheStore } from '../cache/types.js';
@@ -242,9 +243,9 @@ export interface FillGapsOptions {
 /** Where one block sits, for {@link FillGapsOptions.title} and `programme`. */
 export interface FillGapsContext {
   xmltvId: string;
-  /** The whole gap this block is one of. */
-  gapStart: Date;
-  gapEnd: Date;
+  /** The whole gap this block is one of, in the offset the block is written in. */
+  gapStart: XmltvDate;
+  gapEnd: XmltvDate;
   /** Which block this is within that gap, from 0. */
   index: number;
 }
@@ -515,7 +516,7 @@ export type DerivedChannels =
  * ```ts
  * meta: ({ channels }) => ({
  *   'source-info-name': `${channels.length} channels`,
- *   date: xmltvDate(new Date()),
+ *   date: XmltvDate.from(new Date()),
  * }),
  * ```
  */

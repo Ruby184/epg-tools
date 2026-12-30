@@ -14,6 +14,7 @@ import { createServer as createHttpsServer, get as httpsGet } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
 import type { EpgConfig } from '../src/config.js';
@@ -29,7 +30,7 @@ const DAY = '2026-09-03';
 function programme(channel: string, hour: number): XmltvProgramme {
   return {
     channel,
-    start: new Date(`${DAY}T0${hour}:00:00.000Z`),
+    start: XmltvDate.from(new Date(`${DAY}T0${hour}:00:00.000Z`)),
     title: [{ value: 'Show' }],
   };
 }
@@ -92,8 +93,8 @@ async function handlerFor(
   return handler;
 }
 
-describe('a guide’s validators and its merge.union', () => {
-  it('change when the union does, though it is carried settled', async () => {
+describe('a guide’s validators', () => {
+  it('change when merge.union does, though it is carried settled', async () => {
     const cache = await cacheWith({ one: [programme('one', 6)] });
     const etag = async (merge: EpgConfig['merge']) => {
       const handler = await handlerFor(
@@ -110,6 +111,23 @@ describe('a guide’s validators and its merge.union', () => {
     // the settled union's own keys could not tell apart.
     expect(await etag({ union: { desc: 'exact' } })).not.toBe(categories);
     expect(await etag({ union: { category: 'exact' } })).toBe(categories);
+  });
+
+  it('change when the date its meta says does', async () => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const etag = async (date: string) => {
+      const handler = await handlerFor(
+        { ...configFor(['one']), meta: { date: XmltvDate.parse(date) } },
+        cache,
+      );
+
+      return (await handler.answer({ headers: {}, route: 'guide' })).headers['etag'];
+    };
+
+    const september = await etag('20260901');
+
+    expect(await etag('20260902')).not.toBe(september);
+    expect(await etag('20260901')).toBe(september);
   });
 });
 
@@ -882,7 +900,10 @@ describe('serve.server', () => {
 });
 
 describe('a handler’s programmes()', () => {
-  /** A programme of `channel` from `hour` to `hour + 1`, with a description. */
+  /**
+   * A programme of `channel` from `hour` to `hour + 1`, with a description: UTC
+   * hours, written at `+0200`, as a stretch is asked for by the instant.
+   */
   function hourOf(
     channel: string,
     hour: number,
@@ -893,8 +914,8 @@ describe('a handler’s programmes()', () => {
 
     return {
       channel,
-      start: new Date(`${DAY}T${two}:00:00.000Z`),
-      stop: new Date(`${DAY}T${next}:00:00.000Z`),
+      start: XmltvDate.from(new Date(`${DAY}T${two}:00:00.000Z`), { offset: 120 }),
+      stop: XmltvDate.from(new Date(`${DAY}T${next}:00:00.000Z`), { offset: 120 }),
       title: [{ value: title }],
       desc: [{ value: 'What it is about.' }],
       icon: [{ src: '/stills/one.jpg' }],
@@ -1128,12 +1149,12 @@ describe('a handler’s programmes()', () => {
           hourOf('one', 5),
           {
             channel: 'one',
-            start: new Date(`${DAY}T06:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${DAY}T06:00:00.000Z`)),
             title: [{ value: 'no stop, before' }],
           },
           {
             channel: 'one',
-            start: new Date(`${DAY}T08:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${DAY}T08:00:00.000Z`)),
             title: [{ value: 'no stop, after' }],
           },
         ],

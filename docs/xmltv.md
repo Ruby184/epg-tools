@@ -638,13 +638,16 @@ The default `lang` reaches every text element but one: `.country()` is a code,
 not prose, so it carries a `lang` only when given one —
 `<country lang="sk">US</country>` would say an ISO 3166 code is Slovak.
 
-`timeZone` is the same kind of default, for times: a bare instant — a `Date`
-with no offset of its own, or a unix timestamp — is written in that zone's
-offset, so `new Date('2026-07-17T18:00:00Z')` comes out `20260717200000 +0200`
-in Bratislava. A time that says its offset — a string, or a `Date` from
-[`zonedXmltvDate`](#named-zones) or `setXmltvZone` — is written as it says.
-A `Date` parsed from a `+0000` string is bare, though: the parser leaves UTC
-unmarked. A site's `parseDay` gets a builder with the run's zone already given.
+`timeZone` is the same kind of default, for times: a bare instant — a `Date`,
+a unix timestamp, a `Temporal.Instant`, or an [`XmltvDate`](#dates) whose
+`offset` is `null` — is written in that zone's offset, so
+`new Date('2026-07-17T18:00:00Z')` comes out `20260717200000 +0200` in
+Bratislava. A time that says its offset is written as it says, `+0000`
+included: an `XmltvDate` [zoned](#named-zones), parsed from text that gave one,
+or a context's `at`, and a `Temporal.ZonedDateTime`. So is an XMLTV string, and
+one with no offset is UTC: `XmltvDate.parse(text)` in its place is written in the
+zone, the instant being the same. A site's `parseDay` gets a builder with the
+run's zone already given.
 
 `.episode(episode, season?, options?)` writes the numbers it is given and no
 others. One the source did not give — left out, `null`, `NaN`, or not a whole
@@ -765,37 +768,67 @@ return builders instead of objects. See
 ## Dates
 
 An XMLTV datetime is `YYYYMMDDHHMMSS ±HHMM`, and truncated forms
-(`YYYYMMDDHHMM`, `YYYYMMDD`, `YYYY`) are legal. A JS `Date` is a bare UTC
-instant with no timezone slot and no notion of "how precise was this", so
-parsing one and formatting it back would normally lose both. This package
-preserves them on the `Date` under two `Symbol` keys — invisible to
-`Object.keys`, `for...in` and `JSON.stringify`, so they never leak into your
-data — and the serializer reads them back to re-emit the source's own offset
-and shape.
+(`YYYYMMDDHHMM`, `YYYYMMDD`, `YYYY`) are legal. A JS `Date` has no slot for the
+offset a time was given in, nor for how many of its digits were, so every date
+in the model is an `XmltvDate`: the instant, the offset and the precision, which
+the writer reads back to write the source's own form. One never changes once
+made. Compare two by `getTime()`, never `===`; a test's `toEqual` compares the
+offset and the precision as well as the instant.
 
-| function | what it does |
+Three statics make one — `new XmltvDate(…)` throws — `format` writes any date as
+text, and a date's own `shift` and `inZone` make another:
+
+| static | gives |
 |---|---|
-| `parseXmltvDate(value, timezones?)` | Parse an XMLTV datetime, preserving offset and precision. Throws `XmltvDateError` with a `reason` and an `index` into the input. |
-| `formatXmltvDate(date, options?)` | Format a `Date` back, honouring what was preserved. `{ offset: false }` omits the `±HHMM` suffix, for offset-free elements like a programme's production `<date>`. |
-| `xmltvDate(value, options?)` | Coerce a `DateInput` and set the flags in one call — the convenience form of `new Date()` + the two setters. |
-| `getXmltvOffset` / `setXmltvOffset` | Read or preserve the source UTC offset in minutes (`120` for `+0200`). Defaults to `0`, meaning UTC. |
-| `getXmltvPrecision` / `setXmltvPrecision` | Read or preserve the source precision as a digit count: `4` year, `6` month, `8` day, `10` hour, `12` minute, `14` second. Defaults to `14`. |
-| `XMLTV_OFFSET` / `XMLTV_PRECISION` | The `Symbol` keys themselves, for typing a value as carrying them. |
+| `XmltvDate.parse(text, timezones?)` | An XMLTV datetime, its offset and digits kept. Throws `XmltvDateError` with a `reason` and an `index` into the text. |
+| `XmltvDate.from(input, options?)` | Any `DateInput`, with `{ offset?, precision? }` to set either. A `Date`, a unix timestamp or a `Temporal.Instant` is a bare instant: no offset, all fourteen digits. A `Temporal.ZonedDateTime` keeps its offset. An `XmltvDate` with nothing to change comes back as it is. Throws on an Invalid Date, and outside the years 0100–9999, which is all XMLTV's four digits can say. |
+| `XmltvDate.zoned(local, timeZone)` | A wall clock in an IANA zone — see [Named zones](#named-zones). |
+| `XmltvDate.format(date, options?)` | The text of an `XmltvDate` or of any `Date`, with the options `format` takes. |
 
-`DateInput` — accepted by `xmltvDate` and everywhere the builders take a time
-— is a `Date` (any preserved flags carry over), an XMLTV datetime string, or a
-number. A number is a **unix timestamp in seconds** (pass milliseconds as
-`new Date(ms)`), except at four, six or eight digits, where it is a calendar
-date: `2025` is the year, as `'2025'` is, and `20250102` a day — which is what
-a source means when its JSON says `{ year: 2025 }`.
+| member | what it is |
+|---|---|
+| `getTime()` / `valueOf()` | The instant in milliseconds, so `a < b` and `b - a` work as they do on a `Date`. |
+| `offset` | Minutes east of UTC as the source gave them, `120` for `+0200` — or `null` when it gave none. UTC either way, but a `null` one is a bare instant, which a builder writes in [its zone](#builders). |
+| `precision` | The digits given: `4` year, `6` month, `8` day, `10` hour, `12` minute, `14` second. |
+| `text` | The attribute form, `20260717200000 +0200`. Always with the offset — `+0000` for one given none — since some readers take a missing one for their own local time. |
+| `format({ offset?, precision? })` | `text`, with `offset: false` leaving off the `±HHMM`, as a programme's `<date>` is written, and fewer digits for a smaller `precision`. |
+| `shift(ms)` | The instant moved, in the same offset; at its own digits when moved by whole units of them, at all fourteen otherwise. Throws on `NaN`, which a length the source left out comes to, and outside the years 0100–9999. |
+| `inZone(timeZone)` | The same instant in a zone's offset at that instant — see [Named zones](#named-zones). |
+| `toDate()` / `toISOString()` | A `Date` of its own, and the UTC string a `Date` gives, for code written for a `Date`. |
+| `toTemporalInstant()` / `toZonedDateTime(timeZone?)` | The instant as a `Temporal.Instant`, and as a `Temporal.ZonedDateTime` — in `timeZone`, or in its own offset (`+02:00`, `UTC` for one given none) so that its `hour` and the rest read the wall clock the source wrote. Node.js has Temporal from 26; before that, both throw. |
+| `toString()` / `toJSON()` | `text`; and the form it was given, which `XmltvDate.parse` reads back as the same date, to the digits it is written with: `"202607172030"` for one given no offset, `"20260717203000 +0200"` for one given an offset. |
+
+`DateInput` — what `XmltvDate.from` and the builders take for a time — is an
+`XmltvDate`, a `Date`, a `Temporal.Instant` or `Temporal.ZonedDateTime`, an
+XMLTV datetime string, or a number. A number is a
+**unix timestamp in seconds** (pass milliseconds as `new Date(ms)`), except at
+four, six or eight digits, where it is a calendar date: `2025` is the year, as
+`'2025'` is, and `20250102` a day — which is what a source means when its JSON
+says `{ year: 2025 }`.
 
 ```ts
-import { parseXmltvDate, formatXmltvDate, xmltvDate } from 'epg-tools/xmltv';
+import { XmltvDate } from 'epg-tools/xmltv';
 
-const d = parseXmltvDate('20260717 +0200');   // day precision, +02:00 preserved
-formatXmltvDate(d);                            // '20260717 +0200' — not normalized to UTC
-formatXmltvDate(xmltvDate(d, { precision: 14 }));  // '20260717000000 +0200'
+const d = XmltvDate.parse('20260717 +0200'); // day precision, +02:00 kept
+d.text;                                     // '20260717 +0200' — not normalized to UTC
+d.format({ precision: 14 });                // '20260717000000 +0200'
+JSON.stringify({ start: d });               // '{"start":"20260717 +0200"}'
+d.toZonedDateTime().day;                    // 17 — on the clock it was written on (Node.js 26)
+console.log(d);                             // XmltvDate [20260717 +0200]
 ```
+
+`console.log` and `util.inspect` show a date in the form it was given, so one
+given no offset shows none. The types `TemporalInstant` and
+`TemporalZonedDateTime` are Temporal's own where a project's TypeScript has the
+`ESNext.Temporal` lib, and `never` where it has not, so nothing here asks a
+project for a lib.
+
+`instanceof XmltvDate` holds for one made by another installed copy of the
+package. `structuredClone` and `postMessage` drop an object's class, so an
+`XmltvDate` refuses both with a `DataCloneError` rather than arrive as something
+else. Copy a programme through JSON instead, as the cache does —
+`fromRecord(JSON.parse(JSON.stringify(programme)))`, with `fromRecord` from
+`epg-tools/cache`.
 
 A named zone other than `GMT`/`UTC`/`UT`/`Z` needs a `timezones` mapping,
 either here or in the [parse options](#parse-options) — an unmapped one throws
@@ -815,23 +848,23 @@ else:
 
 | function | what it does |
 |---|---|
-| `zonedXmltvDate(local, timeZone)` | A wall clock in an IANA zone as a `Date` that knows its offset. Takes the XMLTV digit form or the ISO-ish one, truncated anywhere from the year down; refuses one that already carries an offset. |
+| `XmltvDate.zoned(local, timeZone)` | A wall clock in an IANA zone as a date that knows its offset. Takes the XMLTV digit form or the ISO-ish one, truncated anywhere from the year down; refuses one that already carries an offset. |
 | `xmltvZone(timeZone)` | What to put in a `timezones` map for an abbreviation that names a place rather than an offset. |
-| `setXmltvZone(date, timeZone)` | Leave an instant alone and say which zone to read it in — for a source that gives epoch or UTC times but should still read locally. |
+| `date.inZone(timeZone)` | The same instant, to be read in that zone — for a source that gives epoch or UTC times but should still read locally. A date whose digits cannot say the wall clock there — a day, read two hours east — is written at all fourteen rather than as another instant. One that would fall in the year 10000 there, as `9999-12-31T23:59:59Z` does east of UTC, stays as it is. |
 | `xmltvZoneOffset(timeZone, at?)` | The zone's offset in minutes at an instant, `120` for `+0200`. |
 
 ```ts
-import { zonedXmltvDate, xmltvZone, setXmltvZone, parseXmltvDate } from 'epg-tools/xmltv';
+import { XmltvDate, xmltvZone } from 'epg-tools/xmltv';
 
-zonedXmltvDate('2026-07-17 20:00', 'Europe/Bratislava'); // 18:00Z, written +0200
-zonedXmltvDate('20261225183000', 'Europe/Bratislava'); // 17:30Z, written +0100
+XmltvDate.zoned('2026-07-17 20:00', 'Europe/Bratislava'); // 18:00Z, written +0200
+XmltvDate.zoned('20261225183000', 'Europe/Bratislava'); // 17:30Z, written +0100
 
 // A source that stamps every datetime `CET` means a place, not an offset: the
 // same three letters are +0200 in July and +0100 in December.
-parseXmltvDate('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') });
+XmltvDate.parse('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') });
 
 // A source that gives an instant, where the guide should still read locally.
-setXmltvZone(new Date(epochSeconds * 1000), 'Europe/Bratislava');
+XmltvDate.from(epochSeconds).inZone('Europe/Bratislava');
 ```
 
 The two nights a year that are not like the others:
@@ -839,10 +872,10 @@ The two nights a year that are not like the others:
 - **The clocks go back**, so an hour comes round twice. `02:30` is taken as the
   first of them — a guide is read forwards, and a programme that night is the one
   before the change.
-- **The clocks go forward**, so an hour never happens. `zonedXmltvDate` moves
+- **The clocks go forward**, so an hour never happens. `XmltvDate.zoned` moves
   such a time past the gap, `02:30` becoming `03:30`, which keeps the night in
   order and every gap between programmes the length the source gave it. Through
-  `parseXmltvDate` the digits are kept as they came and the offset from before
+  `XmltvDate.parse` the digits are kept as they came and the offset from before
   the change is used instead — a parser cannot move the clock it was handed —
   so `20260329023000 CET` and `202603290330 +0200` are the same instant written
   two ways, and a guide built from either merges the same.

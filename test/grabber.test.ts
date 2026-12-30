@@ -18,6 +18,7 @@ import type {
   StateEntry,
   StoredStateMeta,
 } from '../src/cache/types.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 import {
@@ -169,7 +170,7 @@ class MemoryCache implements CacheStore {
 }
 
 function programme(start: string, channel = 'raw.source'): XmltvProgramme {
-  return { channel, start: new Date(start), title: [{ value: `p-${start}` }] };
+  return { channel, start: XmltvDate.from(new Date(start)), title: [{ value: `p-${start}` }] };
 }
 
 /** A real server for a site's requests, so ky's hooks are in play — and what it was asked. */
@@ -609,7 +610,7 @@ describe('grab', () => {
           programme(new Date(`${day}T06:00:00.000Z`), 'Built'),
           {
             channel: ch.xmltvId,
-            start: new Date(`${day}T08:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${day}T08:00:00.000Z`)),
             title: [{ value: 'Plain' }],
           },
         ];
@@ -4452,6 +4453,19 @@ describe('what a site remembers between runs', () => {
     ).toHaveLength(1);
   });
 
+  it.each([
+    ['a Date', new Date(UNTIL)],
+    ['an XmltvDate, as a context’s `at` gives one', XmltvDate.from(new Date(UNTIL))],
+  ])('takes an until given as %s', async (_form, until) => {
+    const cache = new MemoryCache();
+
+    await grab([detailed([], undefined, { until })], { cache, now: NOW });
+
+    expect(cache.state.get('example.com|remembered')?.data).toEqual([
+      [`detail:${TODAY}`, { until: UNTIL, value: { desc: 'Details' } }],
+    ]);
+  });
+
   it('names the site and the key when the options are not ones', async () => {
     const cache = new MemoryCache();
     const report = collect();
@@ -4475,8 +4489,8 @@ describe('what a site remembers between runs', () => {
     );
 
     expect(report.of('entry:failed').map(({ error }) => errorMessage(error))).toEqual([
-      'Site "example.com": remember("a") needs an until, a Date or epoch milliseconds (got "2026-07-18")',
-      'Site "example.com": remember("b") needs an until, a Date or epoch milliseconds (got none)',
+      'Site "example.com": remember("a") needs an until, an XmltvDate, a Date or epoch milliseconds (got "2026-07-18")',
+      'Site "example.com": remember("b") needs an until, an XmltvDate, a Date or epoch milliseconds (got none)',
     ]);
   });
 
