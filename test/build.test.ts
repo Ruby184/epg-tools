@@ -592,6 +592,22 @@ describe('a site whose fetched channel list cannot be saved', () => {
     expect(guide.programmes).toHaveLength(2);
   });
 
+  it('writes the guide before it says that old days could not be removed', async () => {
+    const dir = await tempDir();
+    const store = await refusingStore(dir);
+
+    // As a site's folder that may not be written to refuses this as well.
+    vi.spyOn(store, 'prune').mockRejectedValue(new Error('EACCES: permission denied, unlink'));
+
+    await expect(
+      build(config(dir, { sites: [keeping(), site([])] }), { now: NOW, cache: store }),
+    ).rejects.toThrow('EACCES: permission denied, unlink');
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.programmes).toHaveLength(2);
+  });
+
   it('leaves a merge that may only read the cache its whole guide, and says so', async () => {
     const dir = await tempDir();
     const warnings: string[] = [];
@@ -655,9 +671,12 @@ describe('offset', () => {
     expect(xml).toContain(`start="20260717060000`);
   });
 
-  it('still prunes days before the window', async () => {
+  it.each([
+    ['still prunes days before the window', true],
+    ['keeps them where cache.prune is false', false],
+  ])('%s', async (_what, prune) => {
     const dir = await tempDir();
-    const epgConfig = config(dir, { days: 1 });
+    const epgConfig = config(dir, { days: 1, cache: { dir: join(dir, 'cache'), prune } });
 
     // Seed a stale day well behind the window, then grab.
     await runGrab(config(dir, { sites: [site([])], days: 1 }), {
@@ -667,7 +686,7 @@ describe('offset', () => {
 
     const xml = await collect(guideStream(config(dir, { days: 30 }), { now: NOW, offset: -10 }));
 
-    expect(xml).not.toContain('start="20260710');
+    expect(xml.includes('start="20260710')).toBe(!prune);
   });
 });
 

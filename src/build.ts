@@ -459,7 +459,7 @@ function reported(options: RunOptions): Pick<RunOptions, 'reporter'> {
 }
 
 /**
- * The grab half of a run, over sites ready to grab — and the prune after it.
+ * The grab half of a run, over sites ready to grab.
  *
  * Handed options that already report where the config says, rather than a
  * config to work that out from: `build` adds the config's `events` once, for
@@ -474,7 +474,8 @@ async function grabInto(
 ): Promise<GrabSummary> {
   const timeZone = zoneOf(config, options);
   const startDay = startDayOf(options, now, timeZone);
-  const summary = await grabWith(
+
+  return grabWith(
     settling.sites,
     {
       cache,
@@ -501,24 +502,34 @@ async function grabInto(
       session.pacing.dispose();
     }
   });
+}
 
+/** What follows a grab: the days no run needs any more, out of the cache. */
+async function pruneOldDays(
+  config: EpgConfig,
+  cache: CacheStore,
+  options: RunOptions,
+  now: Date,
+): Promise<void> {
   // Nothing more is asked of the cache once the run is off: pruning a window
   // the grab never finished filling would take days it might still have
   // wanted.
-  if (config.cache?.prune !== false && options.signal?.aborted !== true) {
-    // Never prune inside the window we just grabbed: a negative offset puts
-    // the window start before today, and those days must survive — as must the
-    // day before it, for a site keeping a calendar whose window starts there.
-    const today = dayIn(now, timeZone);
-    const before = earliestDay(config.sites, startDay < today ? startDay : today, timeZone);
-    const removed = await cache.prune({ before });
-
-    if (removed > 0) {
-      emitter(options)({ type: 'prune:done', removed, before });
-    }
+  if (config.cache?.prune === false || options.signal?.aborted === true) {
+    return;
   }
 
-  return summary;
+  // Never prune inside the window we just grabbed: a negative offset puts
+  // the window start before today, and those days must survive — as must the
+  // day before it, for a site keeping a calendar whose window starts there.
+  const timeZone = zoneOf(config, options);
+  const startDay = startDayOf(options, now, timeZone);
+  const today = dayIn(now, timeZone);
+  const before = earliestDay(config.sites, startDay < today ? startDay : today, timeZone);
+  const removed = await cache.prune({ before });
+
+  if (removed > 0) {
+    emitter(options)({ type: 'prune:done', removed, before });
+  }
 }
 
 /** Grab all sites into the cache (only stale/missing channel-days are fetched). */
@@ -542,23 +553,15 @@ export async function runGrab(source: ConfigSource, given: RunOptions = {}): Pro
       // a `cover` that takes channels away. Every site resolves its own list
       // anyway, so this is the same work done early enough to act on, and a
       // `cacheChannels` site answers from the cache both times.
-      if (config.channels === undefined && !narrowed(config)) {
-        return grabInto(
-          config,
-          { sites: config.sites, failures: [], sessions: new Map() },
-          cache,
-          options,
-          now,
-        );
-      }
+      const settling =
+        config.channels === undefined && !narrowed(config)
+          ? { sites: config.sites, failures: [], sessions: new Map() }
+          : await settled(config, cache, options, now, emitter(options));
+      const summary = await grabInto(config, settling, cache, options, now);
 
-      return grabInto(
-        config,
-        await settled(config, cache, options, now, emitter(options)),
-        cache,
-        options,
-        now,
-      );
+      await pruneOldDays(config, cache, options, now);
+
+      return summary;
     }),
   );
 }
@@ -670,6 +673,10 @@ export async function build(source: ConfigSource, given: RunOptions = {}): Promi
       if (options.signal?.aborted !== true) {
         await runMerge(resolved, { ...options, now, cache });
       }
+
+      // Once the guide is written, which reads none of those days: one that
+      // cannot be removed fails the run, and costs nobody the guide.
+      await pruneOldDays(resolved, cache, options, now);
 
       return summary;
     }),

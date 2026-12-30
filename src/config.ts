@@ -55,7 +55,10 @@ export interface EpgCacheConfig {
    */
   driver?: CacheDriverName | CacheDriverFactory;
   staleness?: Partial<StalenessPolicy>;
-  /** Remove cached days older than today after a successful grab. Defaults to true. */
+  /**
+   * Remove cached days older than today after a grab — in a `build`, once its
+   * guide is written. Defaults to true.
+   */
   prune?: boolean;
   /**
    * One more reason a cached entry is void, beyond the ones every cache has.
