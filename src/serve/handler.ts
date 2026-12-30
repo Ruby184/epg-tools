@@ -1105,6 +1105,12 @@ export async function createGuideHandler(
    */
   interface Snapshot {
     print: Fingerprint;
+    /**
+     * The lists as `cover` left them: what `derived` and `meta` are asked about,
+     * and asked about again where the snapshot is retaken over lists in hand.
+     */
+    resolved: AnySiteConfig[];
+    /** What the selection left of those, which is what the guide is made of. */
     sites: AnySiteConfig[];
     /**
      * What `derived` declared about *these* lists.
@@ -1228,6 +1234,7 @@ export async function createGuideHandler(
 
     return {
       print: await fingerprintOf(cache, keysFor(sites, window, timeZone), window.id, shape),
+      resolved,
       sites,
       derived: selection?.derived ?? derived,
       meta,
@@ -1265,7 +1272,7 @@ export async function createGuideHandler(
       // nothing to count — and it leaves `resolvedAt` where it was, so the
       // next request that does want fresh lists still gets them.
       const stale = held === undefined || (resolving && Date.now() - resolvedAt >= sitesMaxAgeMs);
-      const next = !stale && held !== undefined ? await take(now, held.sites) : await take(now);
+      const next = !stale && held !== undefined ? await take(now, held.resolved) : await take(now);
 
       // And if a grab has been, the list may have changed with it — so the
       // sites are resolved again *now*, and the fingerprint taken over what
@@ -1340,7 +1347,9 @@ export async function createGuideHandler(
       ...(config.days !== undefined ? { days: config.days } : {}),
       ...(config.siteConcurrency !== undefined ? { siteConcurrency: config.siteConcurrency } : {}),
       ...(config.localConcurrency !== undefined ? { readAhead: config.localConcurrency } : {}),
-      ...(config.merge ? { merge: config.merge } : {}),
+      // `cover` has chosen, in the snapshot: a merge asking it once more would be
+      // asking about its own answer.
+      ...(config.merge ? { merge: { ...config.merge, cover: 'all' } } : {}),
       ...(derived ? { derived } : {}),
       ...(config.channels ? { channels: config.channels } : {}),
       ...(meta ? { meta } : {}),

@@ -4,15 +4,19 @@ import { get } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
+import { guideStream, runGrab } from '../src/build.js';
 import type { EpgConfig } from '../src/config.js';
 import type { EpgEventMap } from '../src/core/events.js';
+import type { SiteConfig } from '../src/grabber/types.js';
 import { outputFingerprint, serveGuide, type GuideServer } from '../src/serve/main.js';
 import type { GuideCached, NextGrab } from '../src/serve/schedule.js';
+import { parseXmltvString } from '../src/xmltv/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 import { toDayString } from '../src/core/days.js';
 import { collect } from './reporting.js';
@@ -242,6 +246,69 @@ describe('serveGuide', () => {
     const server2 = await serve(config, cache, { revalidateMs: 0, sitesMaxAgeMs: 0 });
 
     expect(await (await fetch(server2.url)).text()).toContain('source-info-name="2 channels"');
+  });
+
+  it('asks the config’s functions what a merge asks them, and serves its guide', async () => {
+    const asked: string[] = [];
+    const site = (name: string, hour: string, ids: string[]): SiteConfig<unknown> => ({
+      site: name,
+      channels: ids.map((id) => ({ xmltvId: id, siteId: id, name: id })),
+      request: async () => ({}),
+      parseDay: ({ at, programme: airing }) => [airing(at(hour), name)],
+    });
+    const config: EpgConfig = {
+      ...configFor([]),
+      timeZone: 'UTC',
+      sites: [
+        site('a.example', '06:00', ['one', 'two']),
+        site('b.example', '09:00', ['one']),
+        site('c.example', '12:00', ['one']),
+      ],
+      channels: ['one', 'one.plus1'],
+      merge: {
+        // Two of them, which asked about in turn would come out as one.
+        cover: ({ offers }) => {
+          asked.push(`cover of ${String(offers.length)}`);
+
+          return offers.slice(0, -1);
+        },
+      },
+      // By a channel that is not selected, which is one of those there are.
+      derived: ({ channels }) => {
+        asked.push(`derived of ${String(channels.length)}`);
+
+        return channels.some(({ xmltvId }) => xmltvId === 'two')
+          ? [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }]
+          : [];
+      },
+      meta: ({ channels }) => {
+        asked.push(`meta of ${String(channels.length)}`);
+
+        return { sourceInfoName: `${String(channels.length)} channels` };
+      },
+    };
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+
+    await runGrab(config, { now: NOW, cache });
+
+    const merged = await text(guideStream(config, { now: NOW, cache }));
+    const { programmes, meta } = parseXmltvString(merged);
+
+    expect(meta?.sourceInfoName).toBe('3 channels');
+    expect(
+      programmes.map(({ channel, start }) => `${channel} ${start.toISOString().slice(11, 16)}`),
+    ).toEqual(['one 06:00', 'one 09:00', 'one.plus1 07:00', 'one.plus1 10:00']);
+
+    asked.length = 0;
+
+    const server = await serve(config, cache, { revalidateMs: 0 });
+
+    expect(await (await fetch(server.url)).text()).toBe(merged);
+    expect(asked).toEqual(['cover of 3', 'derived of 3', 'meta of 3']);
+
+    // Taken again over the lists in hand, with nothing left to choose.
+    expect(await (await fetch(server.url)).text()).toBe(merged);
+    expect(asked.slice(3)).toEqual(['derived of 3', 'meta of 3']);
   });
 
   it('writes urls for the host that asked, when told to', async () => {

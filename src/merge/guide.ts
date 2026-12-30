@@ -438,8 +438,8 @@ export async function prepareGuide(
   // with what it is about to read.
   // `cover` here as well as before the grab, for the reason the lists are
   // resolved here at all: a merge run on its own has no grab to have narrowed
-  // them, and the two have to produce the same guide either way. A build has
-  // asked it by now, and hands `'all'` on.
+  // them, and the two have to produce the same guide either way. A build and a
+  // server have asked it by now, and hand `'all'` on.
   const sites = (
     await covered(
       await resolveSites(options.sites, {
