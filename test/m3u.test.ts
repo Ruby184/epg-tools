@@ -489,11 +489,29 @@ describe('a line that never ends', () => {
 
   // The two entry points are the same scanner; the one thing they must never do
   // is disagree about what a playlist says.
-  it('applies to the last line, so the sync form agrees with the stream', () => {
-    const playlist = parseM3uString(`#EXTM3U\n${'x'.repeat(5000)}`, { maxLineLength: 1000 });
+  it('applies to the last line, so the sync form agrees with the stream', async () => {
+    const long = 'x'.repeat(5000);
+    const text = `#EXTM3U\n${long}\n#EXTINF:-1,Before\n${long}`;
+    const playlist = parseM3uString(text, { maxLineLength: 1000 });
 
-    expect(playlist.warnings.map((w) => w.code)).toEqual(['line-too-long']);
-    expect(playlist.entries).toEqual([]);
+    // The entry that was waiting for its url is told of all the same.
+    expect(playlist.warnings.map((w) => [w.code, w.line])).toEqual([
+      ['line-too-long', 2],
+      ['line-too-long', 4],
+      ['incomplete-entry', 3],
+    ]);
+    expect(playlist.entries.map((e) => e.name)).toEqual(['Before']);
+
+    for (const chunk of [1, 7, 4096, 100_000]) {
+      const events: M3uParseEvent[] = [];
+
+      for await (const event of parseM3uStream(rechunk(text, chunk), { maxLineLength: 1000 })) {
+        events.push(event);
+      }
+
+      expect(warningsOf(events), `chunk ${chunk}`).toEqual(playlist.warnings);
+      expect(entriesOf(events), `chunk ${chunk}`).toEqual(playlist.entries);
+    }
   });
 
   it('leaves every real playlist alone by default', async () => {
@@ -553,6 +571,21 @@ describe('the scanner on its own, for a dialect that is not IPTV', () => {
       '8 uri http://e/second.ts',
       '9 tag EXT-X-ENDLIST',
     ]);
+    expect(lines.ended).toBe(true);
+  });
+
+  it('reads nothing of a line it is dropping, the last piece of it included', () => {
+    const lines = new Lines();
+    const scanner = new M3uScanner(lines, { maxLineLength: 10 });
+
+    for (const _event of scanner.consume('#EXTM3U\nhttp://e/too', false)) {
+      // this handler emits nothing
+    }
+    for (const _event of scanner.consume('/long', true)) {
+      // this handler emits nothing
+    }
+
+    expect(lines.seen).toEqual(['1 tag EXTM3U']);
     expect(lines.ended).toBe(true);
   });
 

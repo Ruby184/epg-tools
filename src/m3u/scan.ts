@@ -318,17 +318,17 @@ export class M3uScanner<TEvent> {
 
     // Still throwing away a line that ran past the bound. Nothing in it is
     // parsed, including a newline's worth of it that may have been counted
-    // already — the line is over when its newline turns up.
+    // already — the line is over when its newline turns up, or the playlist ends.
     if (this.#skipping) {
       const ends = buf.indexOf('\n');
 
-      if (ends === -1) {
+      if (ends === -1 && !final) {
         return '';
       }
 
       this.#skipping = false;
       this.#line++;
-      at = ends + 1;
+      at = ends === -1 ? buf.length : ends + 1;
     }
 
     while (true) {
