@@ -11,6 +11,30 @@ import { parser, toConventionalChangelogFormat } from '@conventional-commits/par
 
 const BREAKING = ['BREAKING CHANGE', 'BREAKING-CHANGE'];
 
+/** What `git commit -v` puts above the diff, which is no part of the message. */
+const SCISSORS = /^\S+ -{24} >8 -{24}$/m;
+
+/**
+ * The message as git will keep it, for both rules below. In the hook `raw` is
+ * the file git had open, its comments still in it, and commitlint has left
+ * those out of the parts it read.
+ */
+function asKept({ raw, header, body, footer }) {
+  // Given with `-m` or `-F`, which is how git says it: no editor, and nothing of
+  // its own around the message.
+  if (process.env.GIT_EDITOR === ':') {
+    return raw ?? '';
+  }
+
+  const read = new Set([header, body, footer].join('\n').split('\n'));
+
+  return (raw ?? '')
+    .split(SCISSORS)[0]
+    .split(/\r?\n/)
+    .filter((line) => line.trim() === '' || read.has(line))
+    .join('\n');
+}
+
 /**
  * The breaking-change note as written: everything from the keyword to the end
  * of its paragraph.
@@ -50,8 +74,7 @@ function noteAsParsed(raw) {
       BREAKING.includes(note.title),
     )?.text;
   } catch {
-    // Not parseable as a conventional commit at all, which the rules that
-    // config-conventional brings will say far better than this one could.
+    // Not read at all, which is for `changelog-readable` to say.
     return undefined;
   }
 }
@@ -68,7 +91,7 @@ const flatten = (text) => text.replace(/\s+/g, ' ').trim();
  * broke. It has happened here: v0.2.0's `delayMs` entry ends at "is now".
  */
 function breakingNoteComplete(parsed) {
-  const raw = parsed.raw ?? '';
+  const raw = asKept(parsed);
   const written = noteAsWritten(raw);
   const read = noteAsParsed(raw);
 
@@ -85,10 +108,54 @@ function breakingNoteComplete(parsed) {
   ];
 }
 
+/**
+ * A message must be one release-please can read at all, or the changelog leaves
+ * the commit out.
+ *
+ * Its parser stops at a line that opens with a word and a bracket, unless that
+ * bracket closes on the line with no other inside it: `word(a(b))` stops it,
+ * and so does `word(a,` where the line wraps. It has happened here too: v0.6.0's
+ * notes do not have the commit that serves a guide over HTTP/2.
+ */
+function changelogReadable(parsed) {
+  // Not a conventional commit at all, which the rules that config-conventional
+  // brings will say far better than this one could.
+  if (!parsed.type) {
+    return [true];
+  }
+
+  const message = asKept(parsed).trim();
+
+  try {
+    toConventionalChangelogFormat(parser(message));
+  } catch (error) {
+    // It says where, as line:column, unless what stopped it is a third note.
+    const at = / at (\d+):\d+/.exec(error.message);
+
+    return [
+      false,
+      `release-please cannot read this message, and the changelog would leave the commit out: ` +
+        (at === null
+          ? `it takes no more than two BREAKING CHANGE notes. Make them one.`
+          : `it stops at ${JSON.stringify(message.split(/\r?\n/)[at[1] - 1])}. Reword or rewrap ` +
+            `it, so that no line starts with something like "word(a(b))" or "word(a,".`),
+    ];
+  }
+
+  return [true];
+}
+
 /** @type {import('@commitlint/types').UserConfig} */
 export default {
   extends: ['@commitlint/config-conventional'],
-  plugins: [{ rules: { 'breaking-note-complete': breakingNoteComplete } }],
+  plugins: [
+    {
+      rules: {
+        'breaking-note-complete': breakingNoteComplete,
+        'changelog-readable': changelogReadable,
+      },
+    },
+  ],
   /**
    * release-please writes one commit of its own — `chore(main): release 0.2.0`,
    * where the scope is the release branch's component rather than anything in
@@ -126,5 +193,6 @@ export default {
     'body-max-line-length': [0],
     'footer-max-line-length': [0],
     'breaking-note-complete': [2, 'always'],
+    'changelog-readable': [2, 'always'],
   },
 };
