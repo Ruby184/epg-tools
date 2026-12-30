@@ -454,6 +454,18 @@ describe('a site in a thread', () => {
     });
   });
 
+  it('sends a day with nothing on as often as a site finds one', async () => {
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+    const { run, events } = hosting(cache);
+
+    // Encoded to no bytes at all, as the filesystem store keeps such a day —
+    // and sent with what holds them, which can only be sent once.
+    await converse(run, started('quiet.example', { codec: 'ndjson' }));
+
+    expect(events.filter((event) => event.type === 'entry:failed')).toEqual([]);
+    expect(run.tally).toMatchObject({ empty: 3, failed: 0 });
+  });
+
   it('counts in memory the run reads, rather than in a message a count', async () => {
     const cache = new CacheManager({ driver: new MemoryCacheDriver() });
     const { run } = hosting(cache);

@@ -161,6 +161,15 @@ const sites: SiteConfig<unknown>[] = [
     },
   },
   {
+    // Three channels with nothing on.
+    site: 'quiet.example',
+    channels: ['one', 'two', 'three'].map((id) => ({ xmltvId: id, siteId: id })),
+    async request() {
+      return {};
+    },
+    parseDay: () => [],
+  },
+  {
     // A note with a field that throws as it is read, beside one no thread can
     // be handed.
     site: 'unreadable-note.example',

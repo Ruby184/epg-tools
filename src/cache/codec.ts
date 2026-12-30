@@ -231,9 +231,6 @@ export function codecOf(codec: CodecName | CacheCodec): CacheCodec {
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 
-/** A day with nothing on. */
-const NOTHING = new Uint8Array(0);
-
 /**
  * Text as UTF-8, in a buffer of its own: room for the worst case, encoded once.
  *
@@ -246,13 +243,10 @@ const NOTHING = new Uint8Array(0);
  * the entry is written, which for one channel-day is kilobytes.
  *
  * Its own buffer rather than a slice of Node's pool, so a thread can transfer
- * it to the main thread instead of copying it.
+ * it to the main thread instead of copying it — a day with nothing on, too: one
+ * shared by them all would be gone once the first had been sent.
  */
 function utf8(source: string): Uint8Array {
-  if (source === '') {
-    return NOTHING;
-  }
-
   const room = Buffer.allocUnsafeSlow(source.length * 3);
   const { written } = ENCODER.encodeInto(source, room);
 
