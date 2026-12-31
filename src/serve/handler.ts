@@ -1188,12 +1188,15 @@ export async function createGuideHandler(
      * fingerprint.
      */
     meta: XmltvDocumentMeta | undefined;
+    /** When the cache is to be looked at again, `0` being at once. */
+    lookAgainAt: number;
+    /** The same for the lists, which a health check leaves to a guide request. */
+    resolveAgainAt: number;
   }
 
   let snapshot: Snapshot | undefined;
-  let checkedAt = 0;
-  let resolvedAt = 0;
-  let inFlight: Promise<Snapshot> | undefined;
+  let looking: Promise<Snapshot> | undefined;
+  let resolving: Promise<Snapshot> | undefined;
 
   /**
    * What each site's list resolved to last, and when — before `cover` or a
@@ -1253,7 +1256,10 @@ export async function createGuideHandler(
     return { days, startDay, id: `${startDay}+${days.length}` };
   };
 
-  /** One reading of the cache: the sites it is keyed by, and what it amounts to. */
+  /**
+   * One reading of the cache: the sites it is keyed by, and what it amounts to.
+   * Held from then on.
+   */
   const take = async (now: Date, held?: Snapshot): Promise<Snapshot> => {
     const window = windowOf(now);
     const resolved =
@@ -1290,78 +1296,87 @@ export async function createGuideHandler(
           }));
 
     const lineup = held?.lineup ?? lineupOf(sites, derived);
-
-    return {
-      print: await fingerprintOf(cache, keysFor(sites, window, timeZone), window.id, lineup, shape),
+    const keys = keysFor(sites, window, timeZone);
+    const print = await fingerprintOf(cache, keys, window.id, lineup, shape);
+    // Another tag says a grab has been, and a list may have changed with it.
+    const moved = held !== undefined && held.print.etag !== print.etag;
+    const next = {
+      print,
       resolved,
       sites,
       lineup,
       derived,
       meta,
+      lookAgainAt: Date.now() + revalidateMs,
+      resolveAgainAt: moved ? 0 : (held?.resolveAgainAt ?? Date.now() + sitesMaxAgeMs),
     };
+
+    // Unless what it was taken over is held no more: lists read again meanwhile
+    // are newer, and a reload or the end of a grab asks for another.
+    if (held === undefined || held === snapshot) {
+      snapshot = next;
+    }
+
+    return next;
+  };
+
+  /** The lists read again, and the cache over them: once for however many wait. */
+  const resolve = async (now: Date): Promise<Snapshot> => {
+    resolving ??= take(now).finally(() => {
+      resolving = undefined;
+    });
+
+    return resolving;
   };
 
   /**
-   * What the cache amounts to now — read at most once per `revalidateMs`, or
-   * once more where a health check came first and the lists are due, and by one
-   * caller at a time.
+   * What the cache amounts to now, over the lists in hand — read at most once
+   * per `revalidateMs`, and by one caller at a time.
    *
-   * The `inFlight` promise is the part that matters under load: without it, ten
+   * The `looking` promise is the part that matters under load: without it, ten
    * polls arriving together would each sweep the same thousands of keys, which
    * is the storm this whole design exists to avoid.
    */
-  const current = async (now: Date, { resolving = true } = {}): Promise<Snapshot> => {
-    // Asked first, since what is held may be a health check's from a moment ago,
-    // over lists that are for this request to read again.
-    const due = resolving && Date.now() - resolvedAt >= sitesMaxAgeMs;
+  const look = async (now: Date): Promise<Snapshot> => {
+    // Without a list there is no grid to look over.
+    if (snapshot === undefined) {
+      return resolve(now);
+    }
 
-    if (snapshot !== undefined && !due && Date.now() - checkedAt < revalidateMs) {
+    if (Date.now() < snapshot.lookAgainAt) {
       return snapshot;
     }
 
-    inFlight ??= (async () => {
-      // Over the grid already in hand: a channel list mostly changes when a
-      // grab has been, and a grab is what the fingerprint detects.
-      //
-      // Mostly, not always — which is the second condition. A grab that adds a
-      // channel and refreshes nothing else touches no key the held grid names,
-      // so the fingerprint over that grid is identical and the new channel
-      // would stay invisible until the day window rolled at midnight. Ageing
-      // the grid out puts a ceiling on that, without letting a poll drive a
-      // request the way resolving on every revalidation would.
-      const held = snapshot;
-      // `resolving: false` is the health check, which must not make a request
-      // to a source: what it reports is what this server could serve, and a
-      // source that is down is not a reason to fail a probe. It still has to
-      // resolve when there is nothing held at all — without a grid there is
-      // nothing to count — and otherwise never moves `resolvedAt` on, so the
-      // next request that does want fresh lists still gets them.
-      const stale = held === undefined || due;
-      const next = !stale && held !== undefined ? await take(now, held) : await take(now);
-      const moved = held !== undefined && next.print.etag !== held.print.etag;
-
-      // And if a grab has been, the list may have changed with it — so the
-      // sites are resolved again *now*, and the fingerprint taken over what
-      // results, rather than leaving this request with a grid that is out of
-      // date.
-      const fresh = resolving && !stale && moved ? await take(now) : next;
-
-      snapshot = fresh;
-      checkedAt = Date.now();
-
-      if (fresh !== next || stale) {
-        resolvedAt = checkedAt;
-      } else if (moved) {
-        // Seen by a health check, which leaves the lists to the next request.
-        resolvedAt = 0;
-      }
-
-      return fresh;
-    })().finally(() => {
-      inFlight = undefined;
+    looking ??= take(now, snapshot).finally(() => {
+      looking = undefined;
     });
 
-    return inFlight;
+    return looking;
+  };
+
+  /** The same for a guide, with the lists read again where they may have changed. */
+  const current = async (now: Date): Promise<Snapshot> => {
+    // Over the grid already in hand: a channel list mostly changes when a grab
+    // has been, and a grab is what the fingerprint detects.
+    //
+    // Mostly, not always — which is why the lists have a time of their own. A
+    // grab that adds a channel and refreshes nothing else touches no key the
+    // held grid names, so the fingerprint over that grid is identical and the
+    // new channel would stay invisible until the day window rolled at midnight.
+    // Ageing the grid out puts a ceiling on that, without letting a poll drive a
+    // request the way resolving on every revalidation would.
+    if (snapshot !== undefined && Date.now() < snapshot.resolveAgainAt) {
+      const held = await look(now);
+
+      if (Date.now() < held.resolveAgainAt) {
+        return held;
+      }
+    }
+
+    // And if a grab has been, the list may have changed with it — so the sites
+    // are resolved again *now*, and the fingerprint taken over what results,
+    // rather than leaving this request with a grid that is out of date.
+    return resolve(now);
   };
 
   /** Taken rather than ignored, which is what tells the bin not to fall back. */
@@ -1372,13 +1387,12 @@ export async function createGuideHandler(
 
   /** See {@link GuideServer.reload}. */
   const reload = (): void => {
-    // Both clocks, and nothing else. What is held stays the answer until the
-    // next poll asks for one, and if resolving then finds the same channels the
-    // fingerprint is the same and a poller still gets its 304 — a reload asks a
-    // question rather than asserting that anything changed. Dropping the
-    // snapshot instead would turn every stray signal into a full re-send.
-    resolvedAt = 0;
-    checkedAt = 0;
+    // The lists' time, and nothing else. What is held stays the answer until
+    // the next poll asks for one, and if resolving then finds the same channels
+    // the fingerprint is the same and a poller still gets its 304 — a reload
+    // asks a question rather than asserting that anything changed. Dropping the
+    // snapshot instead would have a health check wait for the sources.
+    snapshot &&= { ...snapshot, resolveAgainAt: 0 };
     // Said as well as done: an app that shares this server's `SIGHUP` reloads
     // what it keeps beside the guide when it hears this, rather than adding a
     // second handler for the same signal.
@@ -1598,17 +1612,15 @@ export async function createGuideHandler(
   /**
    * Whether this server can do its job, and how well.
    *
-   * `current` rather than a stored snapshot: a server whose only traffic is its
-   * own health check would otherwise never take one, and would report unhealthy
-   * for as long as it ran. It is throttled and single-flighted, and reads
-   * metadata only — so a container healthcheck costs what a poll's `304` costs.
+   * `look` rather than `current`: a probe reports what this server could serve,
+   * and must not be the thing that goes and asks a source for its channel list,
+   * nor wait for a request that does. It still has to resolve when there is
+   * nothing held at all — without a grid there is nothing to count. The look
+   * itself is throttled, single-flighted and metadata only — so a container
+   * healthcheck costs what a poll's `304` costs.
    */
   async function healthOf(now: Date): Promise<GuideHealth> {
-    // Never resolving: a probe reports what this server holds, and must not be
-    // the thing that goes and asks a source for its channel list — see
-    // `current`. The sweep itself is metadata, which is what makes a health
-    // check cost what a `304` costs.
-    const { print } = await current(now, { resolving: false });
+    const { print } = await look(now);
     const window = windowOf(now);
     // The one unambiguous "cannot do its job": nothing of the window is cached.
     // How stale is too stale is the operator's judgement and not this server's,
@@ -1810,7 +1822,7 @@ export async function createGuideHandler(
       runs++;
       // The held snapshot predates everything this wrote, so the next poll has
       // to sweep rather than trust it.
-      checkedAt = 0;
+      snapshot &&= { ...snapshot, lookAgainAt: 0 };
     }
   };
 

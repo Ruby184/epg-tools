@@ -299,9 +299,11 @@ describe('a guide’s validators', () => {
   });
 
   it.each([
-    ['a grab has been', 'grab', false],
-    ['a grab has been, which a health check saw first', 'grab', true],
-    ['it is to be read again, whatever a health check saw since', 'reload', true],
+    ['a grab has been', 'grab', 'never'],
+    ['a grab has been, which a health check saw first', 'grab', 'before'],
+    ['a grab has been, which a health check is looking at', 'grab', 'meanwhile'],
+    ['it is to be read again, whatever a health check saw since', 'reload', 'before'],
+    ['it is to be read again, though a health check is looking', 'reload', 'meanwhile'],
   ])('change with a list as soon as %s', async (_what, event, checked) => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW });
 
@@ -323,6 +325,8 @@ describe('a guide’s validators', () => {
         ],
       },
       cache,
+      // Neither of which waits for them to be old.
+      { sitesMaxAgeMs: Infinity },
     );
     const { etag } = await poll(handler);
 
@@ -340,13 +344,23 @@ describe('a guide’s validators', () => {
 
     vi.advanceTimersByTime(60_000);
 
-    // A moment before the poll, which is not to make do with what it saw.
-    if (checked) {
-      await handler.answer({ headers: {}, route: 'health' });
+    const check =
+      checked === 'never' ? undefined : handler.answer({ headers: {}, route: 'health' });
+
+    // A moment before the poll, or not done yet as that comes: it is not to
+    // make do with what the check sees.
+    if (checked === 'before') {
+      await check;
       expect(asked).toBe(1);
     }
 
     expect((await poll(handler, etag)).xml).toContain('<display-name>One HD</display-name>');
+    await check;
+
+    // Once for that, and not again by the polls after it.
+    vi.advanceTimersByTime(60_000);
+    await poll(handler);
+    expect(asked).toBe(2);
   });
 
   it.each([
@@ -558,6 +572,193 @@ describe('createGuideHandler', () => {
     const overHttp = await handler.fetch('health')(new Request('https://pi.local/h'));
 
     expect(await overHttp.json()).toEqual(body);
+  });
+
+  it('answers health checks while guide requests wait for a source', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    const list = [{ xmltvId: 'one', siteId: 'one', name: 'one' }];
+    const asked = Promise.withResolvers<void>();
+    const source = Promise.withResolvers<typeof list>();
+    // At once for the first request, and then only when the test lets it.
+    const channels = vi
+      .fn(() => {
+        asked.resolve();
+
+        return source.promise;
+      })
+      .mockResolvedValueOnce(list);
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const looks = vi.spyOn(cache, 'getMetas');
+    const config = configFor([]);
+    const handler = await handlerFor(
+      { ...config, sites: config.sites.map((site) => ({ ...site, channels })) },
+      cache,
+    );
+    const check = async () => (await handler.answer({ headers: {}, route: 'health' })).body;
+
+    await poll(handler);
+    await cache.write({ site: 'example.tv', channelId: 'one', day: DAY }, [programme('one', 6)], {
+      grabbedAt: '2026-09-03T04:30:00.000Z',
+    });
+    vi.advanceTimersByTime(1000);
+
+    // Which sees the grab, and so has the lists read again.
+    const first = poll(handler);
+
+    await asked.promise;
+
+    // By a look a second, as at any other time.
+    for (const times of [2, 3]) {
+      for (const health of [await check(), await check()]) {
+        expect(health).toMatchObject({ ok: true, grabbedAt: '2026-09-03T04:30:00.000Z' });
+      }
+
+      expect(looks).toHaveBeenCalledTimes(times);
+      vi.advanceTimersByTime(1000);
+    }
+
+    // And another guide request waits with the first, with no look of its own
+    // at a cache that is read as the lists come.
+    const second = poll(handler);
+
+    source.resolve(list);
+    expect(await second).toEqual(await first);
+    expect(looks).toHaveBeenCalledTimes(4);
+    expect(channels).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps what a guide request read, though a health check begun before it ends later', async () => {
+    const cache = await cacheWith({ one: [programme('one', 6)], two: [programme('two', 6)] });
+    const looked = Promise.withResolvers<void>();
+    let ids = ['one'];
+    const config = configFor([]);
+    const handler = await handlerFor(
+      {
+        ...config,
+        sites: config.sites.map((site) => ({
+          ...site,
+          channels: () => ids.map((id) => ({ xmltvId: id, siteId: id })),
+        })),
+      },
+      cache,
+      { revalidateMs: 0 },
+    );
+    const counts = async () =>
+      (await handler.answer({ headers: {}, route: 'health' })).body?.counts.expected;
+
+    expect(await counts()).toBe(1);
+
+    ids = ['one', 'two'];
+    handler.reload();
+
+    const getMetas = cache.getMetas.bind(cache);
+
+    vi.spyOn(cache, 'getMetas').mockImplementationOnce(async (keys) => {
+      await looked.promise;
+
+      return getMetas(keys);
+    });
+
+    const check = counts();
+
+    expect((await poll(handler)).xml).toContain('<channel id="two">');
+    looked.resolve();
+    expect(await check).toBe(1);
+    expect(await counts()).toBe(2);
+  });
+
+  it('sees what its own grab has brought, though a health check was looking as that ended', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    const cache = await cacheWith({});
+    const getMetas = cache.getMetas.bind(cache);
+    const ended = Promise.withResolvers<void>();
+    let check: Promise<number | undefined> | undefined;
+    const config = configFor(['one']);
+    const handler = await handlerFor(
+      {
+        ...config,
+        sites: config.sites.map((site) => ({
+          ...site,
+          request: async () => {
+            vi.advanceTimersByTime(60_000);
+            vi.spyOn(cache, 'getMetas').mockImplementationOnce(async (keys) => {
+              const metas = await getMetas(keys);
+
+              await ended.promise;
+
+              return metas;
+            });
+            check = present();
+
+            return {};
+          },
+          parseDay: () => [programme('one', 6)],
+        })),
+      },
+      cache,
+      {
+        grab: async ({ from, runs, cached }) => {
+          if (runs > 0) {
+            ended.resolve();
+
+            return undefined;
+          }
+
+          // The lists are in hand before it starts, for the check to look over.
+          await cached();
+
+          return from;
+        },
+      },
+    );
+    const present = async () =>
+      (await handler.answer({ headers: {}, route: 'health' })).body?.counts.present;
+
+    await ended.promise;
+    expect(await check).toBe(0);
+    expect(await present()).toBe(1);
+  });
+
+  it('reads the cache once for the polls and health checks that arrive together', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const asked = vi.spyOn(cache, 'getMetas');
+    const handler = await handlerFor(configFor(['one']), cache, { revalidateMs: 60_000 });
+    const all = async () =>
+      Promise.all(
+        Array.from({ length: 8 }, async (_, each) =>
+          handler.answer({ headers: {}, route: each % 2 === 0 ? 'guide' : 'health' }),
+        ),
+      );
+
+    // As the lists are read, and then over the ones in hand.
+    for (const times of [1, 2]) {
+      await all();
+      expect(asked).toHaveBeenCalledTimes(times);
+
+      vi.advanceTimersByTime(59_999);
+      await all();
+      expect(asked).toHaveBeenCalledTimes(times);
+
+      vi.advanceTimersByTime(1);
+    }
+  });
+
+  it('asks the cache again after it failed', async () => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const asked = vi.spyOn(cache, 'getMetas');
+    const handler = await handlerFor(configFor(['one']), cache, { revalidateMs: 0 });
+    const check = async () => (await handler.answer({ headers: {}, route: 'health' })).status;
+
+    // As the lists are read, and then over those.
+    for (let each = 0; each < 2; each++) {
+      asked.mockRejectedValueOnce(new Error('database is locked'));
+      expect(await check()).toBe(500);
+      expect(await check()).toBe(200);
+    }
   });
 
   it('keeps a site’s last list while fetching it again fails, and serves the rest', async () => {
