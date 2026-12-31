@@ -600,11 +600,12 @@ while serving), `server` (a server of your own to listen with — see below),
 opened is closed by `close()`. Each overrides the config's `serve` field of the
 same name, where there is one.
 
-The validator is the cache's, not the document's: a guide is a generator, so
-hashing its bytes would mean buffering it. What is read per poll is the metadata
-of the window and of the day before it — no payloads, no parsing, no serializing
-— at most once per `revalidateMs`, once for however many polls arrive together,
-and in bounded batches rather than as one enormous question.
+The validator is the cache's and the channel lists', not the document's: a guide
+is a generator, so hashing its bytes would mean buffering it. What is read per
+poll is the metadata of the window and of the day before it — no payloads, no
+parsing, no serializing — at most once per `revalidateMs`, once for however many
+polls arrive together, and in bounded batches rather than as one enormous
+question.
 
 What that saves depends on the driver by more than one would guess: over 3,500
 channel-days a `304` costs 250ms on the default file cache against 36ms on

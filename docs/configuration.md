@@ -678,7 +678,9 @@ instead: when each entry of the window and of the day before it was grabbed, and
 how many programmes it has. That reading is metadata only — no payloads, no
 parsing, no serializing — worked out at most once a second, and once for however
 many polls arrive together. The second is `revalidateMs`, an option to
-`serveGuide` and `createGuideHandler` rather than a config field or a flag.
+`serveGuide` and `createGuideHandler` rather than a config field or a flag. What
+the guide says of its channels counts as well, so one that was renamed or given
+another logo is a new guide to a poller, though nothing was grabbed.
 
 **How much that actually saves is a driver question**, and by more than you
 would guess. Measured over 3,500 channel-days (500 channels × 7 days, 84,000
@@ -701,15 +703,15 @@ than as one enormous question. That is the caller's decision to make and not the
 store's — a batch is one piece of work by the cache's own contract, precisely so
 a store cannot multiply a caller's bound into a descriptor storm.
 
-The one thing it cannot see is a channel that was not in the window when the
-reading was taken: the entries are looked up by the channel list already in
-hand, so a grab that adds a channel and refreshes nothing else writes a key
-nobody asks about. The list is therefore resolved again when the fingerprint
-moves, and in any case once ten minutes are up — a ceiling on how long a new
-channel can stay invisible, without letting a poll drive the request that
-resolving a fetched channel list can mean. The ten minutes are `sitesMaxAgeMs`,
-which like `revalidateMs` is an option to `serveGuide` and
-`createGuideHandler`, with no config field or flag.
+The one thing it cannot see is what has changed in a channel list since that was
+read: the entries are looked up by the list already in hand, so a grab that adds
+a channel and refreshes nothing else writes a key nobody asks about. The list is
+therefore resolved again when the fingerprint moves, and in any case once ten
+minutes are up — a ceiling on how long a new channel can stay invisible, or an
+old name in the guide, without letting a poll drive the request that resolving a
+fetched channel list can mean. The ten minutes are `sitesMaxAgeMs`, which like
+`revalidateMs` is an option to `serveGuide` and `createGuideHandler`, with no
+config field or flag.
 
 **`SIGHUP` skips the wait.** The ceiling is a guess at how long a new channel
 may stay unseen; `kill -HUP` is you saying you know:

@@ -19,8 +19,9 @@ import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
 import type { EpgConfig } from '../src/config.js';
 import type { EpgEventMap } from '../src/core/events.js';
+import type { GrabberChannel } from '../src/grabber/types.js';
 import { createGuideHandler, serveGuide, type GuideHandler } from '../src/serve/main.js';
-import type { XmltvProgramme } from '../src/xmltv/types.js';
+import type { XmltvProgramme, XmltvTextValue } from '../src/xmltv/types.js';
 import { CERT, KEY } from './fixtures/self-signed.js';
 import { collect } from './reporting.js';
 
@@ -67,6 +68,7 @@ let handlers: GuideHandler[] = [];
 let listening: Server[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(
     listening.map(
       async (server) =>
@@ -91,6 +93,21 @@ async function handlerFor(
   handlers.push(handler);
 
   return handler;
+}
+
+/** One request for the guide, by a client that has the one `etag` names, or none. */
+async function poll(handler: GuideHandler, etag?: string) {
+  const answer = await handler.answer({
+    headers: etag === undefined ? {} : { 'if-none-match': etag },
+    route: 'guide',
+  });
+  let xml = '';
+
+  for await (const chunk of (answer.body ?? []) as AsyncIterable<Uint8Array>) {
+    xml += Buffer.from(chunk).toString();
+  }
+
+  return { status: answer.status, etag: answer.headers['etag']!, xml };
 }
 
 describe('a guide’s validators', () => {
@@ -128,6 +145,301 @@ describe('a guide’s validators', () => {
 
     expect(await etag('20260902')).not.toBe(september);
     expect(await etag('20260901')).toBe(september);
+  });
+
+  const site = configFor(['one']).sites[0]!;
+  const other = { ...site, site: 'other.tv' };
+
+  // What a server started again may make of the same cache.
+  it.each<[string, Partial<EpgConfig>]>([
+    ['the order of the sites', { sites: [other, site] }],
+    [
+      'a site’s transform',
+      { sites: [{ ...site, transform: (each) => ({ ...each, new: true }) }, other] },
+    ],
+    [
+      'a site’s channelInfo',
+      { sites: [{ ...site, channelInfo: (_channel, element) => element('One') }, other] },
+    ],
+    ['the time zone', { timeZone: 'Europe/Bratislava' }],
+    ['what is derived', { derived: [{ xmltvId: 'one.late', from: 'one', offset: 120 }] }],
+    // It is written out of its source's entries, and asks for none of its own.
+    ['a derived channel that is not selected', { channels: ['one'] }],
+  ])('change with %s', async (_what, changed) => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    // As many programmes as the first site has, and from the same grab.
+    await cache.write({ site: 'other.tv', channelId: 'one', day: DAY }, [programme('one', 7)], {
+      grabbedAt: '2026-09-03T04:00:00.000Z',
+    });
+    const config: EpgConfig = {
+      ...configFor([]),
+      sites: [site, other],
+      timeZone: 'UTC',
+      derived: [{ xmltvId: 'one.late', from: 'one', offset: 60 }],
+      channels: ['one', 'one.late'],
+    };
+    const { etag } = await poll(await handlerFor(config, cache));
+
+    expect((await poll(await handlerFor({ ...config, ...changed }, cache), etag)).status).toBe(200);
+    expect((await poll(await handlerFor(config, cache), etag)).status).toBe(304);
+  });
+
+  // An hour apart, and the same two days for the guide's one: only what a
+  // `transform` is told by the clock differs.
+  it('change with the zone a site’s days are in', async () => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const etag = async (dayZone: string) => {
+      const config = { ...configFor([]), sites: [{ ...site, dayZone }], timeZone: 'UTC' };
+
+      return (await poll(await handlerFor(config, cache))).etag;
+    };
+
+    expect(await etag('Europe/London')).not.toBe(await etag('Europe/Bratislava'));
+    expect(await etag('Europe/London')).toBe(await etag('Europe/London'));
+  });
+
+  // Nothing is grabbed in any of these: the cache is as it was, and the guide
+  // is not.
+  it.each<[string, Partial<GrabberChannel>, Partial<GrabberChannel>, string]>([
+    ['name', { name: 'One HD' }, {}, '<display-name>One HD</display-name>'],
+    ['logo', { logo: 'https://example.tv/one.png' }, {}, 'https://example.tv/one.png'],
+    ['number, which its channelInfo writes', { data: { lcn: 7 } }, {}, '<lcn>7</lcn>'],
+    // Not in the guide itself, and what its `derived` goes by.
+    ['neighbour, which a derived channel goes by', {}, { data: { shift: 60 } }, 'id="one.late"'],
+  ])('change with a channel’s %s', async (_what, one, two, says) => {
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    let channels: GrabberChannel[] = [
+      { xmltvId: 'one', siteId: '1', name: 'One' },
+      { xmltvId: 'two', siteId: '2', name: 'Two' },
+    ];
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          {
+            ...site,
+            channels: () => channels,
+            channelInfo: (channel, element) => {
+              const { lcn } = (channel.data ?? {}) as { lcn?: number };
+
+              return lcn === undefined
+                ? element()
+                : element().extra({ name: 'lcn', value: String(lcn) });
+            },
+          },
+        ],
+        channels: ['one', 'one.late'],
+        derived: ({ channels: all }) =>
+          all.flatMap(({ data }) => {
+            const { shift } = (data ?? {}) as { shift?: number };
+
+            return shift ? [{ xmltvId: 'one.late', from: 'one', offset: shift }] : [];
+          }),
+      },
+      cache,
+      { revalidateMs: 0, sitesMaxAgeMs: 0 },
+    );
+
+    const before = await poll(handler);
+    expect(before.xml).not.toContain(says);
+    expect((await poll(handler, before.etag)).status).toBe(304);
+
+    channels = [
+      { ...channels[0]!, ...one },
+      { ...channels[1]!, ...two },
+    ];
+
+    const after = await poll(handler, before.etag);
+    expect(after.status).toBe(200);
+    expect(after.xml).toContain(says);
+    expect((await poll(handler, after.etag)).status).toBe(304);
+  });
+
+  it('stay where a list has something new that the guide does not say', async () => {
+    let asked = 0;
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          {
+            ...site,
+            channels: () => {
+              asked++;
+
+              return [
+                {
+                  xmltvId: 'one',
+                  siteId: '1',
+                  data: {
+                    // As a playlist that signs its urls has it, each time it is fetched.
+                    url: `https://example.tv/1?key=${asked}`,
+                    // As a list has it before it was in the cache, and after.
+                    names: [{ value: 'One', ...(asked === 1 ? { lang: undefined } : {}) }],
+                  },
+                },
+                // And one that is not selected.
+                { xmltvId: 'two', siteId: '2', data: { names: [{ value: `Two ${asked}` }] } },
+              ];
+            },
+            channelInfo: ({ xmltvId, data }) => ({
+              id: xmltvId,
+              displayName: (data as { names: XmltvTextValue[] }).names,
+            }),
+          },
+        ],
+        channels: ['one'],
+      },
+      await cacheWith({ one: [programme('one', 6)] }),
+      { revalidateMs: 0, sitesMaxAgeMs: 0 },
+    );
+    const { etag } = await poll(handler);
+
+    expect((await poll(handler, etag)).status).toBe(304);
+    expect(asked).toBe(2);
+  });
+
+  it.each([
+    ['a grab has been', 'grab', false],
+    ['a grab has been, which a health check saw first', 'grab', true],
+    ['it is to be read again, whatever a health check saw since', 'reload', true],
+  ])('change with a list as soon as %s', async (_what, event, checked) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    let asked = 0;
+    let name = 'One';
+    const cache = await cacheWith({ one: [programme('one', 6)] });
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          {
+            ...site,
+            channels: () => {
+              asked++;
+
+              return [{ xmltvId: 'one', siteId: '1', name }];
+            },
+          },
+        ],
+      },
+      cache,
+    );
+    const { etag } = await poll(handler);
+
+    name = 'One HD';
+    vi.advanceTimersByTime(60_000);
+    expect((await poll(handler, etag)).status).toBe(304);
+
+    if (event === 'grab') {
+      await cache.write({ site: 'example.tv', channelId: 'one', day: DAY }, [programme('one', 6)], {
+        grabbedAt: '2026-09-03T04:30:00.000Z',
+      });
+    } else {
+      handler.reload();
+    }
+
+    vi.advanceTimersByTime(60_000);
+
+    // A moment before the poll, which is not to make do with what it saw.
+    if (checked) {
+      await handler.answer({ headers: {}, route: 'health' });
+      expect(asked).toBe(1);
+    }
+
+    expect((await poll(handler, etag)).xml).toContain('<display-name>One HD</display-name>');
+  });
+
+  it.each([
+    ['an hour between two looks at that', { revalidateMs: 3_600_000 }, 3_600_000],
+    ['lists that are never to be old', { sitesMaxAgeMs: 0 }, 1000],
+  ])('have no list read more often than the cache, with %s', async (_what, options, apart) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    let asked = 0;
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          {
+            ...site,
+            channels: () => {
+              asked++;
+
+              return [{ xmltvId: 'one', siteId: '1' }];
+            },
+          },
+        ],
+      },
+      await cacheWith({ one: [programme('one', 6)] }),
+      options,
+    );
+
+    await poll(handler);
+    vi.advanceTimersByTime(apart - 1);
+    await poll(handler);
+    expect(asked).toBe(1);
+
+    vi.advanceTimersByTime(1);
+    await poll(handler);
+    expect(asked).toBe(2);
+  });
+
+  it('have no poll read the lists for a function that never says the same', async () => {
+    let asked = 0;
+    let said = 0;
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          {
+            ...site,
+            channels: () => {
+              asked++;
+
+              return [{ xmltvId: 'one', siteId: '1' }];
+            },
+            channelInfo: (_channel, element) => element().displayName(`One ${++said}`),
+          },
+        ],
+        derived: () => [{ xmltvId: 'two', from: 'one', offset: 60, name: `Two ${++said}` }],
+      },
+      await cacheWith({ one: [programme('one', 6)] }),
+      { revalidateMs: 0 },
+    );
+    const { etag } = await poll(handler);
+
+    expect((await poll(handler, etag)).status).toBe(304);
+    expect((await poll(handler, etag)).status).toBe(304);
+    expect(asked).toBe(1);
+  });
+
+  it('leave a channelInfo that throws to the guide, which may not ask it', async () => {
+    let name = 'One';
+    const handler = await handlerFor(
+      {
+        ...configFor([]),
+        sites: [
+          { ...site, channels: () => [{ xmltvId: 'one', siteId: '1', name }] },
+          {
+            ...other,
+            channelInfo: () => {
+              throw new Error('no such field');
+            },
+          },
+        ],
+        merge: { channelStrategy: 'first-wins' },
+      },
+      await cacheWith({ one: [programme('one', 6)] }),
+      { revalidateMs: 0, sitesMaxAgeMs: 0 },
+    );
+    const before = await poll(handler);
+
+    expect(before.xml).toContain('<display-name>One</display-name>');
+    expect((await poll(handler, before.etag)).status).toBe(304);
+    expect((await handler.answer({ headers: {}, route: 'health' })).status).toBe(200);
+
+    name = 'One HD';
+    expect((await poll(handler, before.etag)).xml).toContain('<display-name>One HD</display-name>');
   });
 });
 
