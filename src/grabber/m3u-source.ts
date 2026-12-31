@@ -23,7 +23,7 @@ import {
 } from './channels.js';
 import type { GrabberChannel, StreamContext, StreamSiteConfig } from './types.js';
 import { documentBytes } from './xmltv-document.js';
-import { defineXmltvSite, type XmltvSiteOptions } from './xmltv-source.js';
+import { defineXmltvSite, keptBriefly, type XmltvSiteOptions } from './xmltv-source.js';
 
 /**
  * Where a playlist says its guide is, in the order the header offered them.
@@ -187,23 +187,11 @@ export function defineM3uSite<TData = M3uChannelData>(
   };
 
   /**
-   * One read of the playlist, shared.
-   *
-   * Both the channel pass and the grab need something out of it — the channels
-   * and the guide url — and a playlist is megabytes. Not kept on failure, so a
-   * dropped connection is retried rather than remembered.
+   * One read of the playlist, shared: both the channel pass and the grab need
+   * something out of it — the channels and the guide url — and a playlist is
+   * megabytes.
    */
-  let reading: Promise<Playlist<TData>> | undefined;
-
-  const read = (ctx: Reading): Promise<Playlist<TData>> => {
-    reading ??= load(ctx).catch((error: unknown) => {
-      reading = undefined;
-
-      throw error;
-    });
-
-    return reading;
-  };
+  const read = keptBriefly(load);
 
   return defineXmltvSite<TData>({
     ...site,

@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/main.js';
@@ -13,6 +13,7 @@ import {
   splitXmltvDocument,
 } from '../src/grabber/main.js';
 import type { GrabberChannel } from '../src/grabber/main.js';
+import { keptBriefly } from '../src/grabber/xmltv-source.js';
 import type { XmltvChannel } from '../src/xmltv/types.js';
 import { collect } from './reporting.js';
 
@@ -57,6 +58,8 @@ const GROUPED = document(
 let running: Server | undefined;
 
 afterEach(async () => {
+  vi.useRealTimers();
+
   const server = running;
 
   running = undefined;
@@ -145,6 +148,30 @@ describe('filing by the run’s zone', () => {
   });
 });
 
+describe('keptBriefly', () => {
+  it('keeps what was found for ten minutes, and nothing that failed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    let asked = 0;
+    const look = keptBriefly(async (_ctx: string) => {
+      if (++asked === 1) {
+        throw new Error('dropped');
+      }
+
+      return asked;
+    });
+
+    await expect(look('channels')).rejects.toThrow('dropped');
+    expect(await Promise.all([look('channels'), look('guide')])).toEqual([2, 2]);
+
+    vi.advanceTimersByTime(599_999);
+    expect(await look('guide')).toBe(2);
+
+    vi.advanceTimersByTime(1);
+    expect(await look('guide')).toBe(3);
+  });
+});
+
 describe('defineXmltvSite', () => {
   it('grabs a published guide with nothing written down', async () => {
     const source = await serveGzip();
@@ -162,6 +189,29 @@ describe('defineXmltvSite', () => {
     expect(summary.failed).toBe(0);
     expect(await entries(cache, 'a', TODAY)).toHaveLength(1);
     expect(await entries(cache, 'b', TOMORROW)).toHaveLength(1);
+  });
+
+  it('works out where the document is once for each night of a server', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    const source = await serveGzip();
+    let night = 0;
+    const site = defineXmltvSite({
+      site: 'published.example',
+      // As one with a date in its name, or a signature.
+      url: () => `${source.url}guide.xml.gz?night=${++night}`,
+    });
+    const run = async () => {
+      await grab([site], { cache: store(), now: NOW, days: 1 });
+
+      return source.asked.splice(0).map(({ url }) => url);
+    };
+
+    // Its head for the channels, and then the whole of it.
+    expect(await run()).toEqual(['/guide.xml.gz?night=1', '/guide.xml.gz?night=1']);
+
+    vi.advanceTimersByTime(86_400_000);
+    expect(await run()).toEqual(['/guide.xml.gz?night=2', '/guide.xml.gz?night=2']);
   });
 
   it('counts its document fetch under the requestLabel it is given', async () => {
