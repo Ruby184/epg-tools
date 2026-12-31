@@ -2198,8 +2198,8 @@ export default defineConfig({
 |---|---|---|---|
 | `xmltvId` | `string` | **required** | The new channel's id. Nothing else may produce it. |
 | `from` | `string` | **required** | The `xmltvId` it shifts — any site's channel, or another derived channel. |
-| `offset` | `number` | **required** | Minutes, and under a day. `60` is a `+1`; a negative value shifts earlier. |
-| `name` | `string` | the source's name with the shift appended | Its display name. The shift is appended only for a whole number of hours; any other offset keeps the source's name as it is, and the merge warns. |
+| `offset` | `number` | **required** | Minutes, and under a day. `60` is a `+1`; a negative value shifts earlier, and `0` is the same channel under a second id. |
+| `name` | `string` | the source's name with the shift appended | Its display name. The shift is appended only for a whole number of hours; any other, or none, keeps the source's name as it is, and the merge warns. |
 | `logo` | `string` | the source's | An icon of its own. |
 | `lang` | `string` | the source's | The language of `name`. |
 | `channelInfo` | `(element) => XmltvChannel` | — | The last word on the `<channel>` element, given the one this would have emitted. |
@@ -2214,6 +2214,13 @@ matches by name even before its `tvg-id` is set.
 `from` may name another derived channel. A chain is resolved to its root with
 the offsets summed, since a shift of a shift is one shift, and it takes its name
 from that root — so a `+2` reads as one.
+
+An `offset` of `0` gives a channel a second id, for a playlist whose HD entry has
+a `tvg-id` no site produces:
+
+```ts
+{ xmltvId: 'skyone.hd.uk', from: 'skyone.uk', offset: 0, name: 'Sky One HD' },
+```
 
 **A lineup nobody writes down takes a function instead of a list.** It is asked
 once per run, with the channels the sites resolved to, as

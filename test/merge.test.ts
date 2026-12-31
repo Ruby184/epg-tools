@@ -3598,6 +3598,25 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       );
     });
 
+    it.each([
+      ['by an offset of 0', [{ xmltvId: 'X.back', from: 'X', offset: 0 }]],
+      [
+        'by a chain whose middle is not selected',
+        [
+          { xmltvId: 'X.plus1', from: 'X', offset: 60 },
+          { xmltvId: 'X.back', from: 'X.plus1', offset: -60 },
+        ],
+      ],
+    ])('has the same channel under a second id, %s', async (_how, derived) => {
+      const output = await guide(
+        derived,
+        withDays({ [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T10:00:00Z', 'A')] }),
+        { channels: ['X.back'] },
+      );
+
+      expect(aired(output)).toEqual(['X 20260115100000', 'X.back 20260115100000']);
+    });
+
     it('sums a chain of shifts', async () => {
       const output = await guide(
         [
@@ -3654,11 +3673,6 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       [
         'half a minute',
         [{ xmltvId: 'X.half', from: 'X', offset: 0.5 }],
-        /not a whole number of minutes/,
-      ],
-      [
-        'no shift at all',
-        [{ xmltvId: 'X.same', from: 'X', offset: 0 }],
         /not a whole number of minutes/,
       ],
       [

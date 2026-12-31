@@ -1095,8 +1095,7 @@ export async function prepareGuide(
       ...own,
     ]);
     const begun = listed.some((list) => list.some(({ start }) => start.getTime() <= opens));
-    // Even a shift of nothing, which a chain may add up to, puts the programmes
-    // under the derived channel's own id.
+    // Even a shift of nothing puts the programmes under the channel's own id.
     const shown = (list: XmltvProgramme[]): XmltvProgramme[] =>
       clamped(entry.derivedFrom ? shiftProgrammes(list, offsetMs, entry.xmltvId) : list);
 

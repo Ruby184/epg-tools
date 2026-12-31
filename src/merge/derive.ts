@@ -229,7 +229,7 @@ export function resolveDeclarations(
       refuse(`${declaration.xmltvId} shifts itself`);
     }
 
-    if (!Number.isInteger(declaration.offset) || declaration.offset === 0) {
+    if (!Number.isInteger(declaration.offset)) {
       refuse(
         `${declaration.xmltvId} shifts by ${declaration.offset}, which is not a whole number of minutes`,
       );

@@ -437,7 +437,7 @@ export interface DerivedChannel {
   from: string;
   /**
    * How far along, in minutes. `60` is a `+1` channel; a negative value shifts
-   * earlier.
+   * earlier, and `0` is the same channel under a second id.
    *
    * Minutes because that is what {@link timeshiftOf} reads out of a name, and
    * whole minutes because a broadcast schedule has no finer idea of an offset.
@@ -451,9 +451,9 @@ export interface DerivedChannel {
    * appended — `Sky One` becomes `Sky One +1` — which is the name a playlist
    * uses, so the channel matches by name as well as by id.
    *
-   * Only when the offset is a whole number of hours. Otherwise the source's name
-   * is inherited unchanged and the merge warns, since two channels with one
-   * display name is how a consumer maps the wrong one.
+   * Only when the shift in all is a whole number of hours, and not `0`. Otherwise
+   * the source's name is inherited unchanged and the merge warns, since two
+   * channels with one display name is how a consumer maps the wrong one.
    */
   name?: string;
   /** An icon of its own. Defaults to the source's. */
