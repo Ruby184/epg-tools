@@ -32,6 +32,7 @@ import {
   xmltvChannelInfo,
   type XmltvDayZone,
 } from './xmltv-document.js';
+import { unrevalidated } from './revalidate.js';
 import type {
   ChannelsSource,
   GrabberChannel,
@@ -137,7 +138,9 @@ export function defineXmltvSite<TData = XmltvChannel>(
   let located: Promise<string> | undefined;
 
   const locate = (http: StreamContext['http'], signal?: AbortSignal): Promise<string> => {
-    located ??= Promise.resolve(
+    // Outright, whatever the guide itself is asked with: a 304 to this would be
+    // taken for the guide's, and says nothing of it.
+    located ??= unrevalidated(async () =>
       typeof url === 'function' ? url({ http, ...(signal ? { signal } : {}) }) : url,
     ).catch((error: unknown) => {
       located = undefined;

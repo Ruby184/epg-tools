@@ -310,6 +310,31 @@ describe('defineM3uSite', () => {
     expect(playlists).toHaveLength(1);
   });
 
+  it('asks for it outright, since a 304 would say nothing of the guide', async () => {
+    const source = await serve();
+    const cache = store();
+    const run = async () => {
+      // A site of its own each time, as every `epg grab` has.
+      const site = defineM3uSite({ site: 'playlist.example', url: source.url });
+
+      await grab([site], { cache, now: NOW, days: 1 });
+
+      return source.asked
+        .splice(0)
+        .map(({ url, headers }) => [url, headers['if-modified-since'] !== undefined]);
+    };
+
+    expect(await run()).toEqual([
+      ['/playlist.m3u', false],
+      ['/guide.xml', false],
+    ]);
+    // The channels are in the cache by now, and it is read for the guide's url.
+    expect(await run()).toEqual([
+      ['/playlist.m3u', false],
+      ['/guide.xml', true],
+    ]);
+  });
+
   it('reads a gzipped playlist', async () => {
     const source = await serve({ gzipPlaylist: true });
     const channels = await resolveChannels(
