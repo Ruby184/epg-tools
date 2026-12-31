@@ -1095,8 +1095,10 @@ export async function prepareGuide(
       ...own,
     ]);
     const begun = listed.some((list) => list.some(({ start }) => start.getTime() <= opens));
+    // Even a shift of nothing, which a chain may add up to, puts the programmes
+    // under the derived channel's own id.
     const shown = (list: XmltvProgramme[]): XmltvProgramme[] =>
-      clamped(offsetMs === 0 ? list : shiftProgrammes(list, offsetMs, entry.xmltvId));
+      clamped(entry.derivedFrom ? shiftProgrammes(list, offsetMs, entry.xmltvId) : list);
 
     if (day !== openingDay || begun) {
       return { entry, day, own: listed.map(shown), before: undefined };

@@ -3576,6 +3576,28 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       expect(output).toContain('20190505200000');
     });
 
+    it('has a channel of its own where a chain comes back to its source’s times', async () => {
+      const report = collectEvents();
+      const output = await guide(
+        [
+          { xmltvId: 'X.plus1', from: 'X', offset: 60 },
+          { xmltvId: 'X.back', from: 'X.plus1', offset: -60 },
+        ],
+        withDays({ [`site-a.sk|X|${DAY}`]: [prog('X', '2026-01-15T10:00:00Z', 'A')] }),
+        { reporter: report.reporter },
+      );
+
+      expect(aired(output)).toEqual([
+        'X 20260115100000',
+        'X.plus1 20260115110000',
+        'X.back 20260115100000',
+      ]);
+      // The name it keeps is its source's, not that of the channel between them.
+      expect(report.of('merge:warning')[0]?.message).toContain(
+        'X.back keeps the display name of X: ',
+      );
+    });
+
     it('sums a chain of shifts', async () => {
       const output = await guide(
         [

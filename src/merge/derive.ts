@@ -117,7 +117,7 @@ export function derivedChannelElement(
     // recognizer would read back. Worth saying: a guide with two channels under
     // one name is one a consumer can map the wrong way round.
     says?.warn(
-      `${declaration.xmltvId} keeps the display name of ${declaration.from}: ` +
+      `${declaration.xmltvId} keeps the display name of ${inherited.id}: ` +
         `${offsetMinutes} minutes has no name to say it with`,
     );
   }
