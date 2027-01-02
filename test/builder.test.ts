@@ -1050,6 +1050,14 @@ describe('a value the builder cannot use', () => {
     expect(() => ProgrammeBuilder.of('one', '20260717203000', 'Show').date('20')).toThrow();
   });
 
+  it.each(['2015', '20150717'])('writes the date %s as it is, whatever the offset', (date) => {
+    const { date: made } = ProgrammeBuilder.of('one', '20260717203000', 'Show')
+      .date(date, { offset: 60 })
+      .build();
+
+    expect(String(made)).toBe(`${date} +0000`);
+  });
+
   it('leaves the field out and says so where there is a `warn`', () => {
     const said: string[] = [];
     const built = new ProgrammeBuilder({

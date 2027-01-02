@@ -592,7 +592,10 @@ export class ProgrammeBuilder extends XmltvElementBuilder {
    * no timezone, so any offset is ignored on serialization.
    */
   date(value: DateInput, options?: XmltvDateOptions): this {
-    const date = this.dated('date', value, options);
+    // What is written as a day or a year is one in any zone: moved by an offset,
+    // it would be written with the hour it moved by.
+    const { offset: _ignored, ...written } = options ?? {};
+    const date = this.dated('date', value, isBareInstant(value) ? options : written);
 
     if (date !== undefined) {
       this.#programme.date = date;
