@@ -706,7 +706,7 @@ day after the stretch, and as much further as a derived channel shifts; every da
 where `merge.fillGaps` is on. It is read from its first day, as a programme may
 run for days, so what comes back is the guide's answer rather than an
 approximation of it, a now-and-next over the week to come reading two of its
-days. A programme belongs to the stretch if it starts before `to` and its stop —
+days, or three late in the evening. A programme belongs to the stretch if it starts before `to` and its stop —
 its start, with none — is after `from`, so what is on now is in it.
 
 Each channel comes as the guide writes it: once, in the guide's order, whether

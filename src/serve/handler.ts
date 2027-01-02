@@ -2213,7 +2213,7 @@ export async function createGuideHandler(
         ...(query.signal ? { signal: query.signal } : {}),
       },
       // Only up to the day after the stretch: a now-and-next over the week to
-      // come reads two of its days, not seven.
+      // come reads two of its days, or three late in the evening, not seven.
       query.to,
     );
 

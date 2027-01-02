@@ -1593,6 +1593,55 @@ describe('a handler’s programmes()', () => {
     ]);
   });
 
+  it('reads the window up to the day after the stretch, and no further', async () => {
+    const days = [0, 1, 2, 3, 4, 5, 6].map((n) =>
+      new Date(Date.parse(`${DAY}T00:00:00.000Z`) + n * 86_400_000).toISOString().slice(0, 10),
+    );
+    const cache = await cacheWith({});
+
+    for (const day of days) {
+      await cache.write({ site: 'example.tv', channelId: 'one', day }, [
+        {
+          channel: 'one',
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
+          stop: XmltvDate.from(new Date(`${day}T07:00:00.000Z`)),
+          title: [{ value: day }],
+        },
+      ]);
+    }
+
+    const read = new Set<string>();
+    const counting = new Proxy(cache, {
+      get(store, name) {
+        const found = Reflect.get(store, name, store) as unknown;
+
+        if (name === 'read') {
+          return (key: Parameters<CacheStore['read']>[0]) => {
+            read.add(key.day);
+
+            return store.read(key);
+          };
+        }
+
+        return typeof found === 'function' ? found.bind(store) : found;
+      },
+    }) as CacheStore;
+    const handler = await handlerFor(
+      { ...configFor(['one']), days: 7, timeZone: 'Europe/Bratislava' },
+      counting,
+    );
+
+    expect(
+      await all(handler, {
+        channels: ['one'],
+        from: new Date(`${days[0]}T05:30:00.000Z`),
+        // Half past midnight of the fourth day there, still the third in UTC.
+        to: new Date(`${days[2]}T22:30:00.000Z`),
+      }),
+    ).toEqual([{ channel: 'one', titles: days.slice(0, 3) }]);
+    expect([...read].filter((day) => days.includes(day)).sort()).toEqual(days.slice(0, 5));
+  });
+
   it.each(['from', 'to'])('refuses an invalid date for %s', async (name) => {
     const handler = await handlerFor(
       configFor(['one']),

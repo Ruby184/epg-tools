@@ -134,7 +134,7 @@ function daysFor(
 }
 
 /**
- * How many of the programmes after `outer` sit wholly inside it.
+ * Whether two or more of the programmes after `outer` sit wholly inside it.
  *
  * Counts across the batch and into what is still held, since a container that
  * runs to the end of a day holds programmes the next day's read supplies. Both

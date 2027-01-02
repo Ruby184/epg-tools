@@ -338,7 +338,10 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
   it('hands over what the whole guide has on in it, however it falls', async () => {
     const cache = await weekOf();
 
-    for (const derived of [TIMESHIFTS, NEARLY_A_DAY]) {
+    // On its own, as a channel moved as far the other way reads the days it needs.
+    const ahead = [{ xmltvId: 'four.minus23', from: 'four', offset: -23 * 60 }];
+
+    for (const derived of [TIMESHIFTS, NEARLY_A_DAY, ahead]) {
       const guideOptions = options(cache, { derived });
 
       for (const [from, to] of stretches) {
@@ -458,8 +461,8 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
     reads = 0;
     await onIn(guideOptions, from, to, true);
 
-    // Two days of seven for a stretch on the first — and a day more for the
-    // site keeping UTC days, whose own days the guide's straddle.
+    // Two days of seven for a stretch on the first — and one more on either side
+    // for the site keeping UTC days, whose own days the guide's straddle.
     expect(reads).toBeLessThan(whole / 2);
     expect(reads).toBeGreaterThan(0);
   });
