@@ -6517,6 +6517,79 @@ describe('every call through a site’s client', () => {
     expect(sent['/after']! - sent['/first']!).toBeLessThan(350);
   });
 
+  describe('given a timeout by something other than the site or the call', () => {
+    /** Answered after 300 ms, by a client whose timeout is 100. */
+    async function slow(
+      call: (http: KyInstance) => Promise<unknown>,
+    ): Promise<{ summary: GrabSummary; failed: Record<string, number> }> {
+      const report = collect();
+      const source = await server((_request, response) => {
+        setTimeout(() => {
+          response.writeHead(200, json);
+          response.end('{}');
+        }, 300);
+      });
+
+      try {
+        const summary = await grab(
+          [
+            makeConfig({
+              ky: { prefix: source.url, retry: 0, timeout: 100 },
+              request: ({ http }) => call(http),
+            }),
+          ],
+          { cache: new MemoryCache(), now: NOW, reporter: report.reporter },
+        );
+
+        return { summary, failed: report.of('site:done')[0]!.requestsBy.request!.failed };
+      } finally {
+        await source.close();
+      }
+    }
+
+    it.each<[string, (http: KyInstance) => Promise<unknown>]>([
+      [
+        'an init hook of the call',
+        (http) =>
+          http
+            .get('guide', {
+              hooks: {
+                init: [
+                  (options) => {
+                    options.timeout = 2000;
+                  },
+                ],
+              },
+            })
+            .json(),
+      ],
+      [
+        'a beforeRetry, for its retry',
+        (http) =>
+          http
+            .get('guide', {
+              retry: { limit: 1, retryOnTimeout: true, delay: () => 0 },
+              hooks: { beforeRetry: [() => ({ options: { timeout: 2000 } })] },
+            })
+            .json(),
+      ],
+    ])('waits as long as it says: %s', async (_who, call) => {
+      expect((await slow(call)).summary).toMatchObject({ fetched: 1, failed: 0 });
+    });
+
+    it('keeps the timeout of a client extended with all its parent has, counted once', async () => {
+      const { summary, failed } = await slow((http) =>
+        http
+          .extend((parent) => ({ ...parent, headers: { 'x-own': '1' } }))
+          .get('guide')
+          .json(),
+      );
+
+      expect(summary).toMatchObject({ fetched: 0, failed: 1 });
+      expect(failed).toEqual({ timeout: 1 });
+    });
+  });
+
   it('reads a body that came while the loop was busy for longer than its timeout', async () => {
     let guide: ServerResponse;
     const source = await server((request, response) => {

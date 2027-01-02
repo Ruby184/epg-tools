@@ -18,6 +18,7 @@ import {
   replaceOption,
   TimeoutError,
   type BeforeErrorHook,
+  type InitHook,
   type KyInstance,
   type Options as KyOptions,
 } from 'ky';
@@ -194,6 +195,8 @@ interface Call {
    * the site's `rateLimit` when it comes.
    */
   abortable: boolean;
+  /** Whether its failure is counted: once, however often it is heard of. */
+  failed?: boolean;
   /** Its caller away from what it holds while the call is on: see `leaving`. */
   away?: { end: () => void; back: Promise<unknown>; caller: Caller } | undefined;
 }
@@ -246,7 +249,7 @@ function guarded(
   timer: AbortController,
   request: Request,
   own: AbortSignal | undefined,
-  stalled: (error: TimeoutError) => void,
+  stalled: () => void,
 ): Response {
   // Left as it came where no new one could say what it says: a status
   // outside what a `Response` may be made with, or no body to guard.
@@ -323,10 +326,8 @@ function guarded(
           done();
 
           if (gaveUp && own?.aborted !== true) {
-            const timedOut = new TimeoutError(request);
-
-            stalled(timedOut);
-            controller.error(timedOut);
+            stalled();
+            controller.error(new TimeoutError(request));
           } else {
             controller.error(error);
           }
@@ -714,8 +715,6 @@ export function openSession(
   const anyone: Caller = { label: anyoneLabel(config), priority: 0, away: holdingNothing };
   /** Callers whose first call's turn has come, whose next go at their `onward` place. */
   const begun = new WeakSet<Caller>();
-  /** Body reads given up as stalled, counted as they were: ky's `beforeError` may see them again. */
-  const stalls = new WeakSet<TimeoutError>();
   /**
    * One attempt, given up as a timeout once the call's `timeout` has gone by
    * since its turn came, and a read of its body once it has waited as long on
@@ -765,11 +764,11 @@ export function openSession(
         }, reject);
       });
 
-      return guarded(pacing.heard(response), call.timeout, timer, request, own, (timedOut) => {
+      return guarded(pacing.heard(response), call.timeout, timer, request, own, () => {
         // An error's body is read by ky for its `HTTPError`, which is what
         // the call fails with, and is counted as.
         if (response.ok) {
-          stalls.add(timedOut);
+          call.failed = true;
           count(call.label, { requests: 0, requestMs: 0, waitedMs: 0, failed: { timeout: 1 } });
         }
       });
@@ -946,9 +945,11 @@ export function openSession(
       // sent — given up by one of the site's own hooks, or while it waited for
       // its turn: it asked the source nothing, and failed nothing of the
       // source's.
-      if (call === undefined || !call.sent || stalls.has(error as TimeoutError)) {
+      if (call === undefined || !call.sent || call.failed) {
         return error;
       }
+
+      call.failed = true;
 
       const failure = failureFor(error, options.signal);
 
@@ -957,6 +958,80 @@ export function openSession(
       }
 
       return error;
+    };
+
+    /**
+     * A call's options, read once every other `init` hook has had them: one
+     * given through `extend`, or with the call, runs after the client's.
+     */
+    const reading: InitHook = (callOptions) => {
+      const caller = calling.getStore();
+      const timeout = callOptions.timeout === undefined ? KY_TIMEOUT_MS : callOptions.timeout;
+      // Checked wherever it is given, as `epg try` checks it.
+      const label = callLabel(
+        labelOf,
+        callOptions,
+        (caller === HELD ? anyone : (caller ?? anyone)).label,
+      );
+      const own = callOptions.fetch;
+
+      // Sent by a `fetch` of the call's own, which never waits for a
+      // turn: ky's timeout, nothing counted — but what the source
+      // answered heard all the same, a `429` holding the site.
+      if (own !== pacedFetch) {
+        if (own !== undefined) {
+          callOptions.fetch = (input, init) => own(input, init).then(pacing.heard);
+        }
+
+        return;
+      }
+
+      // Under a `paced` turn, which is its one request — or with a
+      // `timeout` ky refuses, `null` among them, left for it to refuse.
+      if (
+        caller === HELD ||
+        (timeout !== false &&
+          !(typeof timeout === 'number' && timeout >= 0 && timeout <= MAX_TIMEOUT_MS))
+      ) {
+        return;
+      }
+
+      const call: Call = {
+        label,
+        sent: false,
+        timeout,
+        across:
+          (callOptions.throwHttpErrors ?? true) === true &&
+          (callOptions.hooks?.afterResponse?.length ?? 0) === 0,
+        abortable:
+          callOptions.signal !== parent.signal ||
+          (callOptions.totalTimeout !== undefined && callOptions.totalTimeout !== false),
+      };
+
+      (callOptions as CallInit)[CALL] = call;
+
+      // A retry given a `timeout` of its own is ky's to time, which only the
+      // hook that gives it says.
+      if (callOptions.hooks?.beforeRetry !== undefined) {
+        callOptions.hooks.beforeRetry = callOptions.hooks.beforeRetry.map(
+          (hook) => async (state) => {
+            const answer = await hook(state);
+
+            if ((answer as { options?: KyOptions } | undefined)?.options?.timeout !== undefined) {
+              call.timeout = false;
+            }
+
+            return answer;
+          },
+        );
+      }
+
+      // ky's own off — save where it is longer than the ten seconds ky
+      // reads an error's body for with its own off: there ky's is left
+      // as long as a timer goes, and the stall guard bounds the read.
+      // Only there, since ky's timer keeps the process alive while the
+      // attempt waits for its turn.
+      callOptions.timeout = timeout === false || timeout <= KY_TIMEOUT_MS ? false : MAX_TIMEOUT_MS;
     };
 
     return {
@@ -968,56 +1043,16 @@ export function openSession(
         // `timeout` taken from ky, the site's or the call's own, where it is
         // one ky would take; ky is left to refuse any other.
         init: [
-          (callOptions) => {
-            const caller = calling.getStore();
-            const timeout = callOptions.timeout === undefined ? KY_TIMEOUT_MS : callOptions.timeout;
-            // Checked wherever it is given, as `epg try` checks it.
-            const label = callLabel(
-              labelOf,
-              callOptions,
-              (caller === HELD ? anyone : (caller ?? anyone)).label,
-            );
-            const own = callOptions.fetch;
+          // ky goes through the call's own list, made anew for each call: one
+          // put at its end runs last. Once, on a client extended with what its
+          // parent has — `{ ...parent, headers }` — whose hooks ky runs twice:
+          // read again, its timeout would be the `false` left to ky.
+          ({ hooks }) => {
+            const init = hooks!.init!;
 
-            // Sent by a `fetch` of the call's own, which never waits for a
-            // turn: ky's timeout, nothing counted — but what the source
-            // answered heard all the same, a `429` holding the site.
-            if (own !== pacedFetch) {
-              if (own !== undefined) {
-                callOptions.fetch = (input, init) => own(input, init).then(pacing.heard);
-              }
-
-              return;
+            if (!init.includes(reading)) {
+              init.push(reading);
             }
-
-            // Under a `paced` turn, which is its one request — or with a
-            // `timeout` ky refuses, `null` among them, left for it to refuse.
-            if (
-              caller === HELD ||
-              (timeout !== false &&
-                !(typeof timeout === 'number' && timeout >= 0 && timeout <= MAX_TIMEOUT_MS))
-            ) {
-              return;
-            }
-
-            (callOptions as CallInit)[CALL] = {
-              label,
-              sent: false,
-              timeout,
-              across:
-                (callOptions.throwHttpErrors ?? true) === true &&
-                (callOptions.hooks?.afterResponse?.length ?? 0) === 0,
-              abortable:
-                callOptions.signal !== parent.signal ||
-                (callOptions.totalTimeout !== undefined && callOptions.totalTimeout !== false),
-            };
-            // ky's own off — save where it is longer than the ten seconds ky
-            // reads an error's body for with its own off: there ky's is left
-            // as long as a timer goes, and the stall guard bounds the read.
-            // Only there, since ky's timer keeps the process alive while the
-            // attempt waits for its turn.
-            callOptions.timeout =
-              timeout === false || timeout <= KY_TIMEOUT_MS ? false : MAX_TIMEOUT_MS;
           },
         ],
         beforeError: replaceOption([failing, ...(parent.hooks?.beforeError ?? [])]),
