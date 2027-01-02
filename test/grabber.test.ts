@@ -6469,6 +6469,50 @@ describe('every call through a site’s client', () => {
     expect(sent['/after']! - sent['/first']!).toBeLessThan(350);
   });
 
+  it('reads a body that came while the loop was busy for longer than its timeout', async () => {
+    let guide: ServerResponse;
+    const source = await server((request, response) => {
+      response.writeHead(200, json);
+
+      if (request.url === '/guide') {
+        guide = response;
+        response.write('{"ok":');
+        return;
+      }
+
+      // All of it sent, and then the loop held, as by another site's parse:
+      // from a socket's callback, after which a timer is heard before a socket.
+      response.end('{}');
+      guide.end('true}');
+
+      const until = performance.now() + 400;
+
+      while (performance.now() < until);
+    });
+
+    try {
+      const summary = await grab(
+        [
+          makeConfig({
+            ky: { prefix: source.url, retry: 0, timeout: 200 },
+            async request({ http }) {
+              const body = (await http.get('guide')).json();
+
+              await Promise.all([body, fetch(`${source.url}busy`)]);
+
+              return body;
+            },
+          }),
+        ],
+        { cache: new MemoryCache(), now: NOW },
+      );
+
+      expect(summary).toMatchObject({ fetched: 1, failed: 0 });
+    } finally {
+      await source.close();
+    }
+  });
+
   it('reads a body whose source keeps its parts, and one with a part of no bytes', async () => {
     const kept = new TextEncoder().encode('{"kept":true}');
     const caught: unknown[] = [];

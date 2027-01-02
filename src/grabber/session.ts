@@ -266,8 +266,16 @@ function guarded(
    * answer is dropped.
    */
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  /** Since when a read has waited on the source, while one does — by a clock no correction moves. */
+  /** How long a read has waited on the source, while one does, as of `seen`. */
   let waiting: number | undefined;
+  /** When that was last looked at, by a clock no correction moves. */
+  let seen = 0;
+  /**
+   * How often it is looked at, and the most one look counts: a loop busy
+   * elsewhere for longer, a parse's, has not read what came meanwhile, and goes
+   * round to it before the read is given up.
+   */
+  const step = timeout / 4;
   /** One timer for the whole body, not one a part: re-armed only when it fires too soon. */
   let watching: NodeJS.Timeout | undefined;
   /** Whether it waited out the timeout, and was given up. */
@@ -279,10 +287,13 @@ function guarded(
       return;
     }
 
-    const left = waiting + timeout - performance.now();
+    const now = performance.now();
 
-    if (left > 0) {
-      watching = setTimeout(watch, left).unref();
+    waiting += Math.min(now - seen, step);
+    seen = now;
+
+    if (waiting < timeout) {
+      watching = setTimeout(watch, Math.min(step, timeout - waiting)).unref();
     } else {
       // The attempt's `fetch` told — and the read ended here as well, since
       // a body that does not follow its signal would leave it waiting yet.
@@ -301,10 +312,11 @@ function guarded(
     {
       type: 'bytes',
       async pull(controller) {
-        waiting = performance.now();
+        waiting = 0;
+        seen = performance.now();
         // Nothing kept alive for it: a body read part of the way and dropped
         // is no reason for a run to wait.
-        watching ??= setTimeout(watch, timeout).unref();
+        watching ??= setTimeout(watch, step).unref();
 
         /** Fail the read, as a timeout where it was given up for one. */
         const fail = (error: unknown): void => {
