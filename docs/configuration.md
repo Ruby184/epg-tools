@@ -1044,9 +1044,12 @@ grabs at four.
 The two halves answer each other. An interval alone **drifts** — restart at
 three in the afternoon and that is when you grab from then on, which is wrong
 when a source publishes overnight. A time of day alone can only mean once a day.
-Together the next run is the earliest `at + n × every` still ahead of now, so
-`--grab-at 04:00` on its own is nightly at four and `--grab-every 6h --grab-at
-04:00` is six-hourly from four.
+Together they step through the day from `at` and start over at it, so
+`--grab-at 04:00` on its own is nightly at four, `--grab-every 6h --grab-at
+04:00` is six-hourly from four, and `7h` from four is 04:00, 11:00, 18:00 and
+01:00, then 04:00 again. An interval longer than a day starts over every so many
+days instead, counted from a Monday — `2d` is every other day, `7d` every Monday
+— so neither a restart nor a grab that runs on past midnight moves it.
 
 With **no** `at`, the first run is at startup — which is what "every six hours"
 means for something long-running, and what stops a fresh deployment serving an

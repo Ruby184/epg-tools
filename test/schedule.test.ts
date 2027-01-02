@@ -166,6 +166,55 @@ describe('grabEvery anchored to a time of day', () => {
     expect(await nextAt(sevenHourly, at('2026-09-10', '19:00'))).toBe('11 01:00');
   });
 
+  it('goes on past midnight, up to the next anchor', async () => {
+    const fromTen = grabEvery('6h', { at: '22:00' });
+
+    expect(await nextAt(fromTen, at('2026-09-10', '22:01'))).toBe('11 04:00');
+    expect(await nextAt(fromTen, at('2026-09-11', '04:00'))).toBe('11 10:00');
+    expect(await nextAt(fromTen, at('2026-09-11', '10:01'))).toBe('11 16:00');
+    expect(await nextAt(fromTen, at('2026-09-11', '16:01'))).toBe('11 22:00');
+  });
+
+  it('starts over at the anchor, for an interval that does not divide a day', async () => {
+    const schedule = grabEvery('7h', { at: '22:00' });
+
+    expect(await nextAt(schedule, at('2026-09-11', '00:10'))).toBe('11 05:00');
+    expect(await nextAt(schedule, at('2026-09-11', '05:05'))).toBe('11 12:00');
+    expect(await nextAt(schedule, at('2026-09-11', '12:05'))).toBe('11 19:00');
+    expect(await nextAt(schedule, at('2026-09-11', '19:05'))).toBe('11 22:00');
+  });
+
+  // The 14th of September 2026 is a Monday.
+  it('grabs on the same days for an interval of days, whenever it is asked', async () => {
+    const weekly = grabEvery('7d', { at: '23:30' });
+
+    // Started midweek, and then restarted midweek.
+    expect(await nextAt(weekly, at('2026-09-10', '09:00'), 0)).toBe('14 23:30');
+    expect(await nextAt(weekly, at('2026-09-16', '09:00'), 0)).toBe('21 23:30');
+    // After a grab that ended the same night, and one that ended past midnight.
+    expect(await nextAt(weekly, at('2026-09-14', '23:45'))).toBe('21 23:30');
+    expect(await nextAt(weekly, at('2026-09-15', '00:10'))).toBe('21 23:30');
+  });
+
+  it.each([
+    ['2d', ['14 04:00', '16 04:00', '18 04:00', '20 04:00', '22 04:00']],
+    ['36h', ['14 04:00', '15 16:00', '16 04:00', '17 16:00', '18 04:00']],
+  ])('starts over every so many days, every %s', async (every, expected) => {
+    const schedule = grabEvery(every, { at: '04:00' });
+    const grabs: string[] = [];
+    let from = at('2026-09-13', '17:00');
+
+    for (let runs = 0; runs < expected.length; runs++) {
+      const due = Number(await next(schedule, from, runs));
+
+      grabs.push(await nextAt(schedule, from, runs));
+      // Each takes five minutes.
+      from = new Date(due + 5 * 60_000);
+    }
+
+    expect(grabs).toEqual(expected);
+  });
+
   it('refuses a time of day that is not one', () => {
     for (const bad of ['4', '4pm', '24:00', '04:60', '04-00', '', 'now']) {
       expect(() => grabEvery('1d', { at: bad }), bad).toThrow(/Invalid grab\.at value/);
@@ -227,6 +276,32 @@ describe('grabEvery in a time zone', () => {
     await expect(
       nextFrom(grabEvery('1d', { at: '04:00', timeZone: BRATISLAVA }), '2026-03-28T23:30:00Z'),
     ).resolves.toBe('2026-03-29T02:00:00.000Z');
+  });
+
+  // Summer time starts on the 29th of March and ends on the 25th of October.
+  it.each([
+    ['1d', '2026-03-28T03:05:00Z', '2026-03-29T02:00:00.000Z'],
+    ['1d', '2026-10-24T02:05:00Z', '2026-10-25T03:00:00.000Z'],
+    ['7d', '2026-03-23T03:05:00Z', '2026-03-30T02:00:00.000Z'],
+    ['7d', '2026-10-19T02:05:00Z', '2026-10-26T03:00:00.000Z'],
+  ])('keeps its hour over such a night, every %s from %s', async (every, from, expected) => {
+    await expect(
+      nextFrom(grabEvery(every, { at: '04:00', timeZone: BRATISLAVA }), from),
+    ).resolves.toBe(expected);
+  });
+
+  // The 25th of October is 25 hours long, its last hour a 25th one after midnight.
+  it.each([
+    ['1h', '00:00', '2026-10-25T21:01:00Z', '2026-10-25T22:00:00.000Z'],
+    ['1h', '00:00', '2026-10-25T22:01:00Z', '2026-10-25T23:00:00.000Z'],
+    ['30m', '00:00', '2026-10-25T22:01:00Z', '2026-10-25T22:30:00.000Z'],
+    ['1d', '00:30', '2026-10-25T22:45:00Z', '2026-10-25T23:30:00.000Z'],
+  ])('skips nothing at the end of a day of 25 hours, every %s at %s', async (...args) => {
+    const [every, time, from, expected] = args;
+
+    await expect(
+      nextFrom(grabEvery(every, { at: time, timeZone: BRATISLAVA }), from),
+    ).resolves.toBe(expected);
   });
 
   it('refuses a zone that is not one, while the config is being read', () => {
