@@ -1573,6 +1573,26 @@ describe('a handler’s programmes()', () => {
     ).toEqual([{ channel: 'one', titles: ['one at 6'] }]);
   });
 
+  it('hands over the ends of a chain of shifts, without its middle', async () => {
+    const handler = await handlerFor(
+      {
+        ...configFor(['one']),
+        derived: [
+          { xmltvId: 'early', from: 'one', offset: -720 },
+          { xmltvId: 'middle', from: 'early', offset: 900 },
+          // A day and six hours after `early`, and 18 hours after `one`.
+          { xmltvId: 'late', from: 'middle', offset: 900 },
+        ],
+      },
+      await cacheWith({ one: [hourOf('one', 1)] }),
+    );
+
+    expect(await all(handler, { channels: ['early', 'late'] })).toEqual([
+      { channel: 'early', titles: ['one at 1'] },
+      { channel: 'late', titles: ['one at 1'] },
+    ]);
+  });
+
   it.each(['from', 'to'])('refuses an invalid date for %s', async (name) => {
     const handler = await handlerFor(
       configFor(['one']),
