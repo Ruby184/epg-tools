@@ -883,13 +883,21 @@ export function openSession(
 
           return timed(fetch, input, sending, call);
         },
-        // ky's signal for the call, which follows the run's: waited on in the
-        // queue only by a call that can be given up before the run is, since
-        // one signal a task costs the queue twice over for every call.
+        // ky's signal for the call, waited on in the queue only by a call that
+        // can be given up before the run is, since one signal a task costs the
+        // queue twice over for every call. The run's as well, which ky's does
+        // not follow for a call that put its own in its place.
         {
           priority,
           given: (input as Request).signal,
-          ...(call.abortable ? { signal: (input as Request).signal } : {}),
+          ...(call.abortable
+            ? {
+                signal: AbortSignal.any([
+                  (input as Request).signal,
+                  ...(options.signal === undefined ? [] : [options.signal]),
+                ]),
+              }
+            : {}),
         },
         { sent: first, failing: made === undefined },
       ).then(

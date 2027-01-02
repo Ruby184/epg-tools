@@ -1990,6 +1990,54 @@ describe('grab', () => {
     expect(summary.fetched).toBe(0);
   });
 
+  it.each([
+    ['none', { signal: undefined }],
+    ['one put in its place', { signal: replaceOption(new AbortController().signal) }],
+  ])(
+    'ends on a cancel though a call waits behind a hold with no signal of the run’s: %s',
+    { timeout: 2000 },
+    async (_what, signal) => {
+      const controller = new AbortController();
+      const report = collect();
+      const running = grab(
+        [
+          makeConfig({
+            ky: {
+              retry: 0,
+              fetch: async () =>
+                new Response('{}', { status: 429, headers: { 'retry-after': '30' } }),
+            },
+            async request() {
+              return {};
+            },
+            async parseDay({ http, day }) {
+              for (let call = 0; call < 2; call++) {
+                await http.get(`${ANSWERING}detail`, signal).catch(() => undefined);
+              }
+
+              return [programme(`${day}T06:00:00.000Z`)];
+            },
+          }),
+        ],
+        {
+          cache: new MemoryCache(),
+          now: NOW,
+          signal: controller.signal,
+          reporter: (event) => {
+            report.reporter(event);
+
+            if (event.type === 'pacing:held') {
+              setTimeout(() => controller.abort(new Error('run cancelled')), 20);
+            }
+          },
+        },
+      );
+
+      await running;
+      expect(report.of('run:cancelled')).toHaveLength(1);
+    },
+  );
+
   it("asks the cache about a channel's whole window at once", async () => {
     const cache = new MemoryCache();
     const config = makeConfig({ days: 3, channels: [channel('one'), channel('two')] });
