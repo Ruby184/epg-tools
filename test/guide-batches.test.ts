@@ -293,7 +293,7 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
     to: Date | undefined,
     narrowed: boolean,
   ): Promise<string[][]> {
-    const guide = await prepareGuide(guideOptions, narrowed ? { from, to } : undefined);
+    const guide = await prepareGuide(guideOptions, narrowed ? to : undefined);
     const found: string[][] = [];
 
     for await (const { channel, programmes } of through(
@@ -329,6 +329,8 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
     // Open at one end or the other.
     [undefined, new Date(start + 30 * HOUR)],
     [new Date(start + 130 * HOUR), undefined],
+    // To what a source writes for no end, already the year 10000 in Bratislava.
+    [new Date(start + 130 * HOUR), new Date('9999-12-31T23:59:59Z')],
   ];
   const start = Date.parse(`${WEEK[0]}T00:00:00+02:00`);
   const stretches = stretchesFrom(start);
@@ -420,7 +422,23 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
     }
   });
 
-  it('reads only the days what is on in it can come from', async () => {
+  it('has what began days before it and is still on', async () => {
+    const long: XmltvProgramme = {
+      channel: 'one',
+      start: XmltvDate.from(new Date(start + 10 * HOUR)),
+      stop: XmltvDate.from(new Date(start + 84 * HOUR)),
+      title: [{ value: 'Off air' }],
+    };
+    const cache = await cacheWith([['a.tv', 'one', WEEK[0]!, [long]]]);
+    const guideOptions = options(cache, { sites: [site('a.tv', ['one'])], derived: [] });
+    const [from, to] = [new Date(start + 81 * HOUR), new Date(start + 83 * HOUR)];
+    const found = await onIn(guideOptions, from, to, true);
+
+    expect(found).toEqual(await onIn(guideOptions, from, to, false));
+    expect(found[0]![1]).toContain('Off air');
+  });
+
+  it('reads no more days than what is on in it can come from', async () => {
     const cache = await weekOf();
     let reads = 0;
     const counted: CacheStore = Object.assign(Object.create(cache) as CacheStore, {
@@ -430,8 +448,8 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
         return cache.read(...args);
       },
     });
-    const from = new Date(start + 74 * HOUR);
-    const to = new Date(start + 77 * HOUR);
+    const from = new Date(start + 2 * HOUR);
+    const to = new Date(start + 5 * HOUR);
     const guideOptions = options(counted);
 
     await onIn(guideOptions, from, to, false);
@@ -440,8 +458,8 @@ describe('a stretch of the guide', { timeout: 30_000 }, () => {
     reads = 0;
     await onIn(guideOptions, from, to, true);
 
-    // Three days of seven for a three-hour stretch — and a day more either
-    // side for the site keeping UTC days, whose own days the guide's straddle.
+    // Two days of seven for a stretch on the first — and a day more for the
+    // site keeping UTC days, whose own days the guide's straddle.
     expect(reads).toBeLessThan(whole / 2);
     expect(reads).toBeGreaterThan(0);
   });

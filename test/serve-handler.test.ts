@@ -1573,6 +1573,17 @@ describe('a handler’s programmes()', () => {
     ).toEqual([{ channel: 'one', titles: ['one at 6'] }]);
   });
 
+  it.each(['from', 'to'])('refuses an invalid date for %s', async (name) => {
+    const handler = await handlerFor(
+      configFor(['one']),
+      await cacheWith({ one: [hourOf('one', 6)] }),
+    );
+
+    await expect(all(handler, { channels: ['one'], [name]: new Date('soon') })).rejects.toThrow(
+      `programmes() was given an invalid date for ${name}`,
+    );
+  });
+
   it('hands over a channel with nothing on in the stretch, and nothing of one the guide does not have', async () => {
     const handler = await handlerFor(
       configFor(['one', 'two']),

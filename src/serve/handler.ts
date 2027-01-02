@@ -484,8 +484,9 @@ export interface GuideHandler {
    * For an app answering one channel at a time what the guide answers in bulk —
    * a player asking what is on now and next, or for a channel's week — without
    * writing the whole guide out to read it back in. Only the channels asked
-   * about are read, every day of the window for each, so what comes back is
-   * what the guide says of them and not an approximation of it:
+   * about are read, and only the days that what is on in the stretch can come
+   * from, so what comes back is what the guide says of them and not an
+   * approximation of it:
    *
    * ```ts
    * for await (const { channel, programmes } of handler.programmes({
@@ -507,8 +508,8 @@ export interface GuideHandler {
    * site carrying it. Not counted against
    * `concurrency`, and says nothing a merge for the guide would: a player
    * polling one channel is not a guide served, and should not wait behind one.
-   * Unlike `answer`, it rejects on a failure — it is a call for data rather than
-   * a request to reply to.
+   * Unlike `answer`, it rejects on a failure, or on a `from` or `to` that is an
+   * invalid date — it is a call for data rather than a request to reply to.
    */
   programmes(query: GuideProgrammesQuery): AsyncIterable<GuideChannelProgrammes>;
   /** Where the guide answers when it routes for itself — `serve.path`. */
@@ -2183,6 +2184,14 @@ export async function createGuideHandler(
 
   /** See {@link GuideHandler.programmes}. */
   async function* programmes(query: GuideProgrammesQuery): AsyncGenerator<GuideChannelProgrammes> {
+    for (const name of ['from', 'to'] as const) {
+      // Refused, since nothing is before or after one: every channel would come
+      // with nothing on.
+      if (Number.isNaN(query[name]?.getTime())) {
+        throw new TypeError(`programmes() was given an invalid date for ${name}`);
+      }
+    }
+
     if (query.channels.length === 0) {
       return;
     }
@@ -2203,9 +2212,9 @@ export async function createGuideHandler(
         channels: [...asked],
         ...(query.signal ? { signal: query.signal } : {}),
       },
-      // Only the days what is on in the stretch can come from: a now-and-next
-      // over a week's window reads two or three of its days, not seven.
-      { from: query.from, to: query.to },
+      // Only up to the day after the stretch: a now-and-next over the week to
+      // come reads two of its days, not seven.
+      query.to,
     );
 
     // The base the guide has when no request says otherwise: `serve.baseUrl`

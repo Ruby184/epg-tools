@@ -112,6 +112,28 @@ async function* readAhead<TItem, TResult>(
 export { defaultChannelInfo };
 
 /**
+ * The window's days to read for what starts before `until`, in order, and at
+ * least one: a channel with nothing on by then is still handed over, a step it
+ * finishes on saying so.
+ *
+ * From the first, as a programme is filed under the day it starts on and may
+ * run for days. And one past the last: a day is settled once the next has been
+ * folded in, its last programme's stop among it. Later by `shiftMs`, by which a
+ * derived channel reads its source later than the hours it shows.
+ */
+function daysFor(
+  days: readonly string[],
+  timeZone: string,
+  until: Date,
+  shiftMs: number,
+): readonly string[] {
+  const end = until.getTime() + shiftMs;
+  const last = days.findIndex((day) => wallTimeIn(addDays(day, 1), timeZone) >= end);
+
+  return last === -1 ? days : days.slice(0, last + 2);
+}
+
+/**
  * How many of the programmes after `outer` sit wholly inside it.
  *
  * Counts across the batch and into what is still held, since a container that
@@ -119,52 +141,6 @@ export { defaultChannelInfo };
  * lists are sorted by start, so the walk stops at the first start the container
  * does not reach — nothing later can be inside it.
  */
-/**
- * A stretch of the guide a reader is going to keep — `programmes()`'s `from`
- * and `to` — so that the merge reads only the days what is on in it can come
- * from. Either end left out is no end.
- */
-export interface GuideStretch {
-  readonly from?: Date | undefined;
-  readonly to?: Date | undefined;
-}
-
-/**
- * The window's days a stretch of it needs read, in order, and at least one:
- * a channel with nothing on in the stretch is still handed over, a step it
- * finishes on saying so.
- *
- * Its own days, the one before — for what is still on as it opens — and the
- * one after: a day is settled once the next has been folded in, its last
- * programme's stop among it. Wider by `shiftMs` at both ends, by which a
- * derived channel reads its source earlier or later than the hours it shows.
- */
-function daysFor(
-  days: readonly string[],
-  timeZone: string,
-  stretch: GuideStretch,
-  shiftMs: number,
-): readonly string[] {
-  // Where a day of the stretch falls among the window's: before the first is
-  // read as the first, after the last as one past it.
-  const indexOf = (time: number): number => {
-    const day = dayIn(new Date(time), timeZone);
-    const index = days.findIndex((windowDay) => windowDay >= day);
-
-    return index === -1 ? days.length : index;
-  };
-  const first =
-    stretch.from === undefined
-      ? 0
-      : Math.min(days.length - 1, Math.max(0, indexOf(stretch.from.getTime() - shiftMs) - 1));
-  const last =
-    stretch.to === undefined
-      ? days.length - 1
-      : Math.min(days.length - 1, indexOf(stretch.to.getTime() - 1 + shiftMs) + 1);
-
-  return days.slice(first, Math.max(first, last) + 1);
-}
-
 function holdsTwo(
   outer: XmltvProgramme,
   after: readonly XmltvProgramme[],
@@ -423,12 +399,12 @@ export interface GuideBatch {
 
 /**
  * The guide {@link BuildGuideOptions} describe, merged and not yet written —
- * or, given a `stretch`, as much of it as what is on in that stretch needs:
- * the same programmes there, for a reader that keeps only those.
+ * or, given `until`, as much of it as what starts before then needs: the same
+ * programmes there, for a reader that keeps only those.
  */
 export async function prepareGuide(
   options: BuildGuideOptions,
-  stretch?: GuideStretch,
+  until?: Date,
 ): Promise<PreparedGuide> {
   const now = options.now ?? new Date();
   const timeZone = resolveTimeZone(options.timeZone);
@@ -683,18 +659,18 @@ export async function prepareGuide(
   const filling = channelStrategy === 'keep-all' ? undefined : gaps;
 
   /**
-   * The days read: the window's, or a stretch's — see {@link daysFor} — wide
-   * enough for the furthest shift of a derived channel the guide has. Every
-   * one of the window's where gaps are filled: a block on in the stretch is
-   * laid from a programme any number of days before it, or to one after.
+   * The days read: the window's, or those up to `until` — see {@link daysFor} —
+   * and far enough for the furthest shift of a derived channel the guide has.
+   * Every one of them where gaps are filled: a block is laid up to a programme
+   * any number of days after it.
    */
   const reading =
-    stretch === undefined || gaps !== undefined || days.length === 0
+    until === undefined || gaps !== undefined || days.length === 0
       ? days
       : daysFor(
           days,
           timeZone,
-          stretch,
+          until,
           Math.max(0, ...registry.map((entry) => Math.abs(entry.derivedFrom?.offsetMs ?? 0))),
         );
 
