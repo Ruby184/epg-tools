@@ -2126,12 +2126,10 @@ describe('grabbing', () => {
     expect(stderr.match(/1 of 2 selected channels are produced by no site/g)).toHaveLength(1);
   });
 
-  it('prunes old days once the guide is written, whether or not they can be removed', async () => {
+  it('writes its guide before it says that old days could not be removed', async () => {
     const dir = await tempDir();
     const configFile = await configured(dir);
     const stdout = new Sink();
-    // How much of the guide was out as the cache was asked to prune.
-    const written: boolean[] = [];
 
     const refusing = config(dir, {
       cache: {
@@ -2141,7 +2139,6 @@ describe('grabbing', () => {
           driver.prune = async ({ before }) => {
             // Not today: what is on as today begins is in the day before.
             expect(before).toBe('2026-07-16');
-            written.push(stdout.text.endsWith('</tv>'));
 
             throw new Error('EACCES: permission denied, unlink');
           };
@@ -2159,8 +2156,8 @@ describe('grabbing', () => {
         stderr: new Sink(),
       }),
     ).rejects.toThrow('EACCES: permission denied, unlink');
-    expect(written).toEqual([true]);
     expect(stdout.text).toContain('p-2026-07-17');
+    expect(stdout.text.endsWith('</tv>')).toBe(true);
   });
 
   it('writes plain XML, however the config compresses its own guide', async () => {

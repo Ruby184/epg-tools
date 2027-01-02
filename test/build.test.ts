@@ -609,6 +609,20 @@ describe('a site whose fetched channel list cannot be saved', () => {
     expect(guide.programmes).toHaveLength(2);
   });
 
+  it('removes old days though the guide cannot be written', async () => {
+    const dir = await tempDir();
+    const epgConfig = config(dir, { days: 1, output: dir });
+
+    await runGrab(epgConfig, { now: new Date('2026-07-10T12:00:00.000Z') });
+    // The folder itself, which no guide can replace.
+    await expect(build(epgConfig, { now: NOW })).rejects.toThrow();
+
+    const xml = await collect(guideStream({ ...epgConfig, days: 30 }, { now: NOW, offset: -10 }));
+
+    expect(xml).toContain('start="20260717');
+    expect(xml).not.toContain('start="20260710');
+  });
+
   it('leaves a merge that may only read the cache its whole guide, and says so', async () => {
     const dir = await tempDir();
     const warnings: string[] = [];

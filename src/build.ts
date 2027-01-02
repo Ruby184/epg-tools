@@ -697,14 +697,18 @@ export async function buildWith(
       // is not written by a run that is going to reject.
       kept.rethrow();
 
-      if (options.signal?.aborted !== true) {
-        await write(guideOptions(resolved, options, now, cache), config);
+      // Before the guide is written, which reads none of those days: one that
+      // cannot be written would otherwise keep them all, a day more with each
+      // run. A day that cannot be removed fails the run, but only once the guide
+      // is written. By every site's calendar, that of one whose list failed this
+      // time among them.
+      try {
+        await pruneOldDays(config, cache, options, now);
+      } finally {
+        if (options.signal?.aborted !== true) {
+          await write(guideOptions(resolved, options, now, cache), config);
+        }
       }
-
-      // Once the guide is written, which reads none of those days: one that
-      // cannot be removed fails the run, and costs nobody the guide. By every
-      // site's calendar, that of one whose list failed this time among them.
-      await pruneOldDays(config, cache, options, now);
 
       return summary;
     }),
