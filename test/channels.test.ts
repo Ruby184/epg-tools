@@ -308,6 +308,10 @@ describe('matchChannels', () => {
     ['Azteca Uno -2 Horas', -120, 'Azteca Uno'],
     ['E4+1', 60, 'E4'],
     ['Channel 4+1 HD', 60, 'Channel 4 HD'],
+    ['ITV1+1', 60, 'ITV1'],
+    ['ТВ1+1', 60, 'ТВ1'],
+    ['Sport 1+2', 120, 'Sport 1'],
+    ['TV 1+1 +2', 120, 'TV 1+1'],
     ['TV2 + 1', 60, 'TV2'],
     ['НТВ (+3)', 180, 'НТВ'],
     ['НТВ+3', 180, 'НТВ'],
@@ -327,6 +331,8 @@ describe('matchChannels', () => {
     'CANAL+ 1',
     'CANAL+ 4K',
     '1+1 International',
+    'TV 1+1',
+    'Телеканал 1+1 HD',
     // A dash, and a hyphen.
     'UK - 5 USA',
     'Sansad TV - 1',
@@ -367,9 +373,12 @@ describe('matchChannels', () => {
     expect(timeshiftOf(name!)).toEqual({ offset, base: 'Sky One' });
   });
 
-  it.each(['E4+1', '1+1', 'CANAL+', 'UK - 5 USA'])('round-trips a shift of %s', (base) => {
-    expect(timeshiftOf(timeshiftName(base, 120)!)).toEqual({ offset: 120, base });
-  });
+  it.each(['E4+1', '1+1', 'TV 1+1', 'CANAL+', 'UK - 5 USA'])(
+    'round-trips a shift of %s',
+    (base) => {
+      expect(timeshiftOf(timeshiftName(base, 120)!)).toEqual({ offset: 120, base });
+    },
+  );
 
   it('declines an offset it cannot spell, rather than inventing one', () => {
     // 90 minutes has no form `TIMESHIFT` would read back: `Sky One +90` is

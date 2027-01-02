@@ -44,14 +44,15 @@ const QUALITY = /\b(?:UHDTV|FHDTV|HDTV|UHD|FHD|QHD|HEVC|H265|H\.265|4K|8K|HD|SD)
  * wants is a *timeshift of* something available rather than missing entirely.
  *
  * The sign follows a space or a bracket: `Sky One -1`, `НТВ (+3)`. A `+` may
- * follow the name itself, `E4+1`, when that has a letter in it: `1+1` is a
- * channel. A `-` there is a hyphen, `CHCH-DT-1`. A `+` may stand on its own,
- * `TV2 + 1`, where a `-` is the dash in `UK - 5 USA`; in `CANAL+ 1` it is the
- * name's. In brackets it is one digit, since `(+18)` is an age. Of two shifts
- * the last counts, `E4+1 +2`: what is before it takes all it can.
+ * follow the name itself, `E4+1`, when that has a letter in it, save in the
+ * word `1+1`, which is a channel: `TV 1+1`. A `-` there is a hyphen,
+ * `CHCH-DT-1`. A `+` may stand on its own, `TV2 + 1`, where a `-` is the dash in
+ * `UK - 5 USA`; in `CANAL+ 1` it is the name's. In brackets it is one digit,
+ * since `(+18)` is an age. Of two shifts the last counts, `E4+1 +2`: what is
+ * before it takes all it can.
  */
 const TIMESHIFT =
-  /^(.*[^\s([])[\s([]*((?<=[\s([])[+-]|\+(?<=\p{L}.*)|(?<=\s)\+\s)((?<![([].)\d\d|\d)(?:\s*h(?:rs?|ours?|oras?)?)?(?![\p{L}\p{N}]|[.,:/]\d)[)\]]?\s*(.*)$/isu;
+  /^(.*[^\s([])[\s([]*((?<=[\s([])[+-]|(?<!\s1(?=\+1\b))\+(?<=\p{L}.*)|(?<=\s)\+\s)((?<![([].)\d\d|\d)(?:\s*h(?:rs?|ours?|oras?)?)?(?![\p{L}\p{N}]|[.,:/]\d)[)\]]?\s*(.*)$/isu;
 
 /** The longest name a timeshift is read from — see {@link timeshiftOf}. */
 const LONGEST_NAME = 500;
