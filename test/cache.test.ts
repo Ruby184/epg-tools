@@ -2503,6 +2503,14 @@ describe('a look inside the cache', () => {
       meta: found.meta,
       error: new CorruptEntryError('An entry of the json codec holds no array of records'),
     });
+
+    await driver.write(key, new TextEncoder().encode('[null]'), found.meta as StoredEntryMeta);
+
+    expect(await store.inspect(key)).toEqual({
+      status: 'corrupt',
+      meta: found.meta,
+      error: new CorruptEntryError('An entry holds a record that is no programme: null'),
+    });
   });
 
   it('knows a corrupt entry by its name, as another copy of this package throws one', () => {

@@ -106,6 +106,11 @@ export function fromRecord(record: StoredProgramme): XmltvProgramme {
  * object for every programme read, for nobody.
  */
 function revived(record: StoredProgramme): XmltvProgramme {
+  // As a line or an array written by something else may hold: `null`, a number.
+  if (typeof record !== 'object' || record === null) {
+    throw new CorruptEntryError(`An entry holds a record that is no programme: ${String(record)}`);
+  }
+
   const programme = record as unknown as XmltvProgramme;
 
   for (const field of DATE_FIELDS) {
