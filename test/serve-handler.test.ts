@@ -1120,6 +1120,55 @@ describe('createGuideHandler', () => {
 
     expect(report.of('serve:stopped')).toHaveLength(1);
   });
+
+  it('calls off the lists it is still reading, once its server has shut down', async () => {
+    const report = collect();
+    const config = configFor(['one']);
+    const reading = Promise.withResolvers<AbortSignal>();
+    let shutWhile: boolean | undefined;
+
+    const handler = await handlerFor(
+      {
+        ...config,
+        sites: [
+          {
+            ...config.sites[0]!,
+            channels: async ({ signal }) => {
+              const called = Promise.withResolvers<never>();
+
+              signal!.addEventListener('abort', () => called.reject(signal!.reason));
+              reading.resolve(signal!);
+
+              return called.promise;
+            },
+          },
+        ],
+      },
+      await cacheWith({}),
+      {
+        reporter: report.reporter,
+        // Looks at the cache as the handler starts, which reads the lists.
+        grab: async ({ cached }) => {
+          await cached();
+
+          return undefined;
+        },
+        // Where requests waiting for the same lists may still be answered.
+        shutdown: async () => {
+          shutWhile = (await reading.promise).aborted;
+        },
+      },
+    );
+    const signal = await reading.promise;
+
+    await handler.close();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(shutWhile).toBe(false);
+    expect(signal.aborted).toBe(true);
+    // Not a source that failed: nobody is told of one.
+    expect(report.events.map(({ type }) => type)).toEqual(['serve:stopped']);
+  });
 });
 
 describe('on fastify', () => {

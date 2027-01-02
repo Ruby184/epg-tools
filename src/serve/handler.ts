@@ -1222,12 +1222,15 @@ export async function createGuideHandler(
    */
   const lastResolved = new Map<string, { site: AnySiteConfig; at: Date }>();
 
+  /** Ends a reading of the lists that `close` finds under way. */
+  const reading = new AbortController();
+
   /** Every site's list, the one each had last standing in for one that failed. */
   const lists = async (now: Date): Promise<AnySiteConfig[]> => {
     const sites = await resolveSites(config.sites, {
       emit,
       ...(config.siteConcurrency !== undefined ? { concurrency: config.siteConcurrency } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
+      signal: AbortSignal.any([reading.signal, ...(options.signal ? [options.signal] : [])]),
       store: cache,
       now,
       timeZone,
@@ -1969,6 +1972,10 @@ export async function createGuideHandler(
       // connections it still holds — after the grab has been called off, and
       // before the cache those requests are reading is taken away.
       await options.shutdown?.();
+      // Not before it: a server that answers what it has begun may be waiting
+      // for these. After it nobody is, and what a source says now would be
+      // reported, or stored, by a handler that has stopped.
+      reading.abort(new Error('the handler was closed'));
 
       // Aborted above, awaited here: a grab still unwinding would otherwise be
       // reading a store that `cache.close()` is about to take away.
