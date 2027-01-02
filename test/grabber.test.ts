@@ -3263,6 +3263,27 @@ describe('a site that streams its whole window', () => {
     expect(cache.entries.size).toBe(1);
   });
 
+  it('fails what it never reached when the stream throws nothing at all', async () => {
+    const cache = new MemoryCache();
+    const summary = await grab(
+      [
+        {
+          ...streamSite(() => []),
+          async *stream({ channels, days }) {
+            yield some(days[0]!, channels[0]!);
+            // As a promise rejected with no reason does.
+            await Promise.reject();
+          },
+        },
+      ],
+      { cache, now: NOW },
+    );
+
+    // Not a document that ended well, with nothing to say of the other three.
+    expect(summary).toMatchObject({ fetched: 1, empty: 0, failed: 3 });
+    expect(cache.entries.size).toBe(1);
+  });
+
   it('carries the run to a stop when it is cancelled mid-document', async () => {
     const cache = new MemoryCache();
     const controller = new AbortController();

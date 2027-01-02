@@ -1243,7 +1243,8 @@ export class SiteRun {
     const wrote = new Set<string>();
     const asking = this.#revalidationFor(request);
     let ignored = 0;
-    let failure: unknown;
+    /** What ended the pass, held in an object since it may throw `undefined`. */
+    let failure: { error: unknown } | undefined;
     /** Its channels and days, as its events say them: made once, where one is wanted. */
     let span: { channels: string[]; days: string[] } | undefined;
 
@@ -1365,7 +1366,7 @@ export class SiteRun {
         });
       }
     } catch (error) {
-      failure = error;
+      failure = { error };
     }
 
     // Every write that was started, before deciding what was missed: one of them
@@ -1376,11 +1377,11 @@ export class SiteRun {
       emit({ type: 'stream:ignored', site: this.#site, count: ignored });
     }
 
-    if (failure !== undefined && isUnchanged(failure)) {
+    if (failure !== undefined && isUnchanged(failure.error)) {
       // The whole document is unchanged — a 304 on the one request a pass makes.
       // Everything it was for keeps what it has, including anything it had
       // already said was unchanged before the answer came back.
-      this.#keep([...keeping, ...owed.values()], failure);
+      this.#keep([...keeping, ...owed.values()], failure.error);
 
       return;
     }
@@ -1390,15 +1391,15 @@ export class SiteRun {
       // Anything else would cache "nothing on" for a document that was cut off
       // half way. What it remembered on the way is dropped for the same reason.
       forget(asking);
-      this.#failRequest(request, owed.values(), failure);
+      this.#failRequest(request, owed.values(), failure.error);
       // What it did vouch for before it broke is still cached and still counted:
       // those entries were not touched, and saying they were lost would be wrong.
-      this.#keep(keeping, failure);
+      this.#keep(keeping, failure.error);
 
       return;
     }
 
-    this.#keep(keeping, failure);
+    this.#keep(keeping, undefined);
 
     if (owed.size === 0) {
       return;
