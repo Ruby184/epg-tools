@@ -594,8 +594,9 @@ export class ProgrammeBuilder extends XmltvElementBuilder {
   date(value: DateInput, options?: XmltvDateOptions): this {
     // What is written as a day or a year is one in any zone: moved by an offset,
     // it would be written with the hour it moved by.
-    const { offset: _ignored, ...written } = options ?? {};
-    const date = this.dated('date', value, isBareInstant(value) ? options : written);
+    const { offset, ...written } = options ?? {};
+    const moved = offset !== undefined && isBareInstant(value);
+    const date = this.dated('date', value, moved ? options : written);
 
     if (date !== undefined) {
       this.#programme.date = date;
