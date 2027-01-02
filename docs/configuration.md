@@ -1048,9 +1048,12 @@ when a source publishes overnight. A time of day alone can only mean once a day.
 Together they step through the day from `at` and start over at it, so
 `--grab-at 04:00` on its own is nightly at four, `--grab-every 6h --grab-at
 04:00` is six-hourly from four, and `7h` from four is 04:00, 11:00, 18:00 and
-01:00, then 04:00 again. An interval longer than a day starts over every so many
-days instead, counted from a Monday — `2d` is every other day, `7d` every Monday
-— so neither a restart nor a grab that runs on past midnight moves it.
+01:00, then 04:00 again. With a time of day, an interval longer than a day starts
+over every so many days instead, counted from Monday 5 January 1970 — `7d` is
+every Monday, `2d` every other day whatever the week, and `36h` from four is
+04:00, 16:00 the next day and 04:00 the day after — so neither a restart nor a
+grab that runs on past midnight moves it. Without one, `7d` counts from the
+start like any other interval.
 
 With **no** `at`, the first run is at startup — which is what "every six hours"
 means for something long-running, and what stops a fresh deployment serving an

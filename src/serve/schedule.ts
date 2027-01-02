@@ -207,9 +207,9 @@ export function resolveTimeOfDay(at: string, label: string): number {
  * you grab from then on, which is wrong when a source publishes overnight. A
  * time of day alone can only mean once a day. Together they step through the day
  * from that time and start over at it: `7h` from 04:00 is 04:00, 11:00, 18:00 and
- * 01:00, then 04:00 again. An interval longer than a day starts over every so many
- * days instead, counted from a Monday: `2d` is every other day and `7d` every
- * Monday, whenever the server was started.
+ * 01:00, then 04:00 again. With a time of day, an interval longer than a day
+ * starts over every so many days instead, counted from Monday 5 January 1970:
+ * `2d` is every other day and `7d` every Monday, whenever the server was started.
  *
  * The anchor is a wall-clock time rather than a fixed instant, so a daily
  * schedule keeps its hour across a daylight-saving change instead of sliding by

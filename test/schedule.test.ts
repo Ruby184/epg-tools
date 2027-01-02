@@ -157,8 +157,7 @@ describe('grabEvery anchored to a time of day', () => {
   });
 
   it('handles an interval that does not divide a day', async () => {
-    // 7h from 04:00 is 11:00, 18:00, then 01:00 — which belongs to the next
-    // day's anchor arithmetic, not this one's.
+    // 7h from 04:00 is 11:00, 18:00, then 01:00 the next morning.
     const sevenHourly = grabEvery('7h', { at: '04:00' });
 
     expect(await nextAt(sevenHourly, at('2026-09-10', '05:00'))).toBe('10 11:00');
@@ -198,6 +197,8 @@ describe('grabEvery anchored to a time of day', () => {
 
   it.each([
     ['2d', ['14 04:00', '16 04:00', '18 04:00', '20 04:00', '22 04:00']],
+    ['3d', ['14 04:00', '17 04:00', '20 04:00', '23 04:00', '26 04:00']],
+    ['25h', ['14 04:00', '15 05:00', '16 04:00', '17 05:00', '18 04:00']],
     ['36h', ['14 04:00', '15 16:00', '16 04:00', '17 16:00', '18 04:00']],
   ])('starts over every so many days, every %s', async (every, expected) => {
     const schedule = grabEvery(every, { at: '04:00' });
@@ -282,6 +283,8 @@ describe('grabEvery in a time zone', () => {
   it.each([
     ['1d', '2026-03-28T03:05:00Z', '2026-03-29T02:00:00.000Z'],
     ['1d', '2026-10-24T02:05:00Z', '2026-10-25T03:00:00.000Z'],
+    ['6h', '2026-03-29T02:05:00Z', '2026-03-29T08:00:00.000Z'],
+    ['6h', '2026-10-25T03:05:00Z', '2026-10-25T09:00:00.000Z'],
     ['7d', '2026-03-23T03:05:00Z', '2026-03-30T02:00:00.000Z'],
     ['7d', '2026-10-19T02:05:00Z', '2026-10-26T03:00:00.000Z'],
   ])('keeps its hour over such a night, every %s from %s', async (every, from, expected) => {
@@ -302,6 +305,21 @@ describe('grabEvery in a time zone', () => {
     await expect(
       nextFrom(grabEvery(every, { at: time, timeZone: BRATISLAVA }), from),
     ).resolves.toBe(expected);
+  });
+
+  // Half past midnight on Monday the 14th in Bratislava is still Sunday in UTC.
+  it.each([
+    ['1d', '2026-09-14T22:30:00.000Z'],
+    ['7d', '2026-09-20T22:30:00.000Z'],
+  ])('reads the day on that zone’s calendar, every %s', async (every, expected) => {
+    const from = '2026-09-13T22:35:00Z';
+
+    await expect(
+      nextFrom(grabEvery(every, { at: '00:30', timeZone: BRATISLAVA }), from),
+    ).resolves.toBe(expected);
+    await expect(nextFrom(grabEvery(every, { at: '00:30' }), from, BRATISLAVA)).resolves.toBe(
+      expected,
+    );
   });
 
   it('refuses a zone that is not one, while the config is being read', () => {
