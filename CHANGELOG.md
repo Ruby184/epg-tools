@@ -11,6 +11,111 @@ Conventional Commit messages on `main` — see
 hand-written, because that release was published before release-please took
 over; it describes what `0.1.0` actually shipped, not the surface since.
 
+## [0.10.0](https://github.com/Ruby184/epg-tools/compare/v0.9.0...v0.10.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **xmltv:** A programme's dates, a document's `meta.date`, what a context's `at` hands back and the `gapStart` and `gapEnd` of `fillGaps` are `XmltvDate`s, no longer `Date`s: `getUTCHours()` and the other Date fields are read through `toDate()`, and one is compared with a `Date` by `getTime()`. `JSON.stringify` of one, `String(date)`, `toLocaleString()` and a template string give its XMLTV text, `20260717200000 +0200`, so write `toISOString()` where a request, a client or a log wants ISO, and `toDate().toLocaleString()` where a person reads it. A date a site kept in its `state` under 0.9 is ISO text, which `new Date()` reads and `XmltvDate.parse` refuses, and one kept from now on is XMLTV text, which is the other way round: keep its `toISOString()` to go on reading both with `new Date()`. A plain object a site hands back makes its dates with `XmltvDate.from`, which throws on an Invalid Date, so an item with no start is skipped first; a plain `Date` there is now written in the run's offset, where it was written as `+0000`, as one from a `transform` still is. `parseXmltvDate`, `formatXmltvDate`, `xmltvDate`, `zonedXmltvDate` and `setXmltvZone` are `XmltvDate.parse`, `format`, `from`, `zoned` and a date's `inZone`. A date never changes, so `setXmltvZone(p.start, zone)` on a line of its own is `p.start = p.start.inZone(zone)`. The symbol API is gone — `XMLTV_OFFSET`, `XMLTV_PRECISION`, their getters and setters, and the types `WithXmltvOffset` and `WithXmltvPrecision` — for a date's `offset`, `null` where none was given, and `precision`, and `XmltvDate.from(date, { offset, precision })`, which makes one written otherwise and refuses a `null` offset; a date moved in time is its `shift(ms)`, in the same offset. `toRecord` is gone too: `JSON.stringify` makes a programme's record. A date that says `+0000`, parsed or made with `offset: 0`, is no longer bare, so a builder writes it as it says rather than in its zone, and so are the times of an Xtream panel on UTC, whose guide was written in the run's offset before. `structuredClone` and `postMessage` refuse an `XmltvDate`, which either would make a plain object of: copy a programme with a round trip, as in `fromRecord(JSON.parse(JSON.stringify(programme)))`.
+* a guide built from several sources writes one of two countries that name one country in one language — `DE` and `Germany`, `USA` and `United States` — rather than both, so it changes on upgrade. Set `merge.union.country: 'caseless'` to compare countries as before.
+* **grabber:** A planned request no longer holds a turn of the site's queue, so a fetch it makes without `ctx.http` — a client of its own, plain `fetch`, a call given a `fetch` of its own — is not spaced by `rateLimit`, does not wait out a hold, and is not counted: send it through `ctx.paced`. `requestsBy` and `site:done.requests` count calls through `http` and `paced` turns, not planned requests: a request making three calls counts three, one making none counts none, and an error a request throws of its own is not counted as a failure. A call's turn ends when its headers arrive, so `concurrency` bounds calls awaiting an answer, not downloads, and `requestMs` stops at the headers. `request:done.ms` includes each call's wait for its turn. ky's `context.label` is read as a request label, and a call whose label is none is refused. Node 22.3 or newer is required.
+* `ResolvedMatch.matches(a, b)` is replaced by `apart(a, b)`, which answers why two programmes are not one broadcast, or `undefined` where they are. `site:done.msBy` and `RequestCounts.waitedMs` are required. `Emit` carries a required `hears` set: make one with `emitter({ reporter })`, as `sitePacing` now insists. A run no longer makes its frequent events for kinds an `emitterReporter`'s emitter has no listener for, so an emitter whose own `emit` passes every event on needs `{ wants: () => true }`.
+* **grabber:** `requestsBy` is required on the `site:done` and `grab:done` event types. A reporter that throws makes `grab`, `runGrab`, `build`, `runMerge` and `guideStream` reject with a `ReporterError` (or a `RunFailedError`) once they are done, where its throw used to fail a site or the run part way; a build whose reporter throws only at its merge writes the guide, then rejects. An undici error carrying a 4xx `statusCode` is the source's answer: a channel list it fails no longer falls back to the stored one.
+* **cache:** `CacheDriver.list()` is required, so a driver of your own must list what it holds. `CacheCodec.decode` is handed the entry's meta, and the codecs of `CODECS` throw `CorruptEntryError` for what they cannot read — the json one answered `[]` before. `epg prune` is `epg cache prune`.
+* **merge:** a guide built from several sources writes one of two texts that say the same thing rather than both, so it changes on upgrade: fewer titles, categories and descriptions, none of them rewritten. Set `merge.union: 'exact'` to write every text as the sources gave them, as before.
+
+### Features
+
+* --explain reads back what a run said ([e8ca24a](https://github.com/Ruby184/epg-tools/commit/e8ca24a5fed72c054dbf087f5387e39eaa283819))
+* a country is read as one, however a source writes it ([454e8df](https://github.com/Ruby184/epg-tools/commit/454e8dfcead6a500ea150196b7bd2bc0446ffd5f))
+* **cache:** epg cache says what a cache holds ([d47de60](https://github.com/Ruby184/epg-tools/commit/d47de60d6336d38012c4743d539aa0af9eea1849))
+* **grabber:** a request may ask for one of its own ([49aa7dc](https://github.com/Ruby184/epg-tools/commit/49aa7dc03891530e7084962755903418043503eb))
+* **grabber:** a run says what its requests were for ([e918a4e](https://github.com/Ruby184/epg-tools/commit/e918a4efa3d5dbbde190d7db1aa5bdf8baa1950c))
+* **grabber:** a site remembers a programme's details between runs ([83438e7](https://github.com/Ruby184/epg-tools/commit/83438e7842afb5e04faa3a62c3a5e40aa0b7d897))
+* **grabber:** a site remembers a programme's details between runs ([d2e0dca](https://github.com/Ruby184/epg-tools/commit/d2e0dca7a4594954633d69c3e537a57f03d498f5))
+* **grabber:** a stream can fail one channel-day and go on ([028b0f0](https://github.com/Ruby184/epg-tools/commit/028b0f0d0c313845d212234e334bc3b7812e56be))
+* **grabber:** a weekly timetable as a site ([81e0ac0](https://github.com/Ruby184/epg-tools/commit/81e0ac0f4ec620ff1b0698121b98c34ee2fd5b21))
+* **grabber:** every call through a site's client is paced ([eed155f](https://github.com/Ruby184/epg-tools/commit/eed155f0eac7925006d405c29bc102557f1fc2db))
+* **merge:** a derived channel may be its source under a second id ([18e50b3](https://github.com/Ruby184/epg-tools/commit/18e50b3e2221c324f76569484fb95c19a4440627))
+* **merge:** texts two sources spell differently are written once ([a1ebee5](https://github.com/Ruby184/epg-tools/commit/a1ebee5b16f675bee958b6cf8734db86dadd342a))
+* **serve:** a guide handler hands over a few channels' programmes as data ([719bddc](https://github.com/Ruby184/epg-tools/commit/719bddc9b9ebfb89100710d935f8772fb82b3095))
+* **serve:** programmes() reads only the days a stretch needs ([cbe14a4](https://github.com/Ruby184/epg-tools/commit/cbe14a42346cf590e649ade361c4d10b473e24ad))
+* **xmltv:** a date is an XmltvDate, which says how it was written ([d98e9b2](https://github.com/Ruby184/epg-tools/commit/d98e9b27137a1fbe23385ad6144d25b5db3731dd))
+* **xmltv:** a title's episode numbering is read off it ([c7e2655](https://github.com/Ruby184/epg-tools/commit/c7e265567c7e9edcdbeba1ef6c22013d19056a88))
+* **xmltv:** a title's episode numbering is read off it ([75eec6f](https://github.com/Ruby184/epg-tools/commit/75eec6f84403486c6b3d8633faff4ee18ef68bbd))
+
+
+### Bug Fixes
+
+* **build:** `cover`, `derived` and `meta` are asked as a merge asks them ([c975575](https://github.com/Ruby184/epg-tools/commit/c975575460336c0b5a03cf54c1f290360335637a))
+* **build:** a guide is written before old days are pruned ([02e9297](https://github.com/Ruby184/epg-tools/commit/02e9297cc44a698564725c1784ac435d593d1fc7))
+* **build:** old days are pruned though the guide cannot be written ([f262ebf](https://github.com/Ruby184/epg-tools/commit/f262ebff8b4ef582d6b3dfd62c208836ffdf2493))
+* **cache:** a record that is no programme is a corrupt entry ([670b109](https://github.com/Ruby184/epg-tools/commit/670b109ddfc4ba6dcbd43ad55462cfbe49004b28))
+* **cache:** a thread can write more than one channel-day with nothing on ([a571195](https://github.com/Ruby184/epg-tools/commit/a571195fe0d41369704746eaa774cb3c17b1818d))
+* **channels:** `TV 1+1` is a channel, and not `TV 1` an hour later ([fd27496](https://github.com/Ruby184/epg-tools/commit/fd274964531fe7542013064fc53247e2a7492588))
+* **channels:** a raised letter in a name is beside it ([4b32700](https://github.com/Ruby184/epg-tools/commit/4b32700023520af57ed7acf87379a3f37ffc6a2d))
+* **channels:** names are matched in any script, and shifts in any spelling ([d304912](https://github.com/Ruby184/epg-tools/commit/d30491272f83f36afde3b106e76862a858af8511))
+* **core:** an empty TZ is UTC, as the clock has it ([6817e0c](https://github.com/Ruby184/epg-tools/commit/6817e0c99a6695d32955585634e7819ef0fa9053))
+* **grabber:** a body is read whatever its parts are ([ec9746f](https://github.com/Ruby184/epg-tools/commit/ec9746f28633badaa1b72129d72d8e002cf2626e))
+* **grabber:** a body that has come is not given up as stalled ([a40b28b](https://github.com/Ruby184/epg-tools/commit/a40b28b9525bbaf01a574231c093493efff7a973))
+* **grabber:** a call through a site's client keeps to its caller and its queue ([877caa1](https://github.com/Ruby184/epg-tools/commit/877caa1715973796c9d4da133b1052e31a5e5390))
+* **grabber:** a cancelled run does not wait for a call held back ([8e4d14b](https://github.com/Ruby184/epg-tools/commit/8e4d14b21adc1b30e3fe99bf1127e60f4997874a))
+* **grabber:** a channel list that cannot be saved costs no other site ([376fead](https://github.com/Ruby184/epg-tools/commit/376feadac01f5ef787f2ee70918a5511cf8f4118))
+* **grabber:** a channel-day that failed is asked for again, not if it changed ([a7349f3](https://github.com/Ruby184/epg-tools/commit/a7349f3b6d1080608fad84e3c007cf5d9d85a876))
+* **grabber:** a guide is asked for though its playlist has not changed ([564fe56](https://github.com/Ruby184/epg-tools/commit/564fe562eae05c0ee9d4743dfef0f368d829b829))
+* **grabber:** a server's grabs read the playlist again ([7848f45](https://github.com/Ruby184/epg-tools/commit/7848f453090565a11881e16ca9f7444bb318ba95))
+* **grabber:** a site in a thread keeps its state, and says its notes, whole ([1363b86](https://github.com/Ruby184/epg-tools/commit/1363b86145b8a019986a62f8b01ca373a92f746c))
+* **grabber:** a site is handed what it said about its cached channel list ([1a105d1](https://github.com/Ruby184/epg-tools/commit/1a105d1fc174319073935e923bb6d907ee1cde30))
+* **grabber:** a stream that throws nothing has still failed ([ac52180](https://github.com/Ruby184/epg-tools/commit/ac521800ce44347f5f7d88e55d1ab99570731f1d))
+* **grabber:** a timeout is kept wherever a call's hooks give it ([2b2347f](https://github.com/Ruby184/epg-tools/commit/2b2347f3e0d2cc72924865811110eb19e4929415))
+* **grabber:** a tv_grab site west of UTC is asked for today ([6445d21](https://github.com/Ruby184/epg-tools/commit/6445d217bf3b8ce0583f14fbfcf8e0eeccb09601))
+* **grabber:** a zone on the run's clock under another name is the run's calendar ([add3748](https://github.com/Ruby184/epg-tools/commit/add374893eb91c44d706f6e636adce1456278bb9))
+* **m3u:** a last line that is too long no longer takes an entry with it ([1802c46](https://github.com/Ruby184/epg-tools/commit/1802c465e212dd53d8e85eb4f76fcf1f667a8db9))
+* **merge:** a chain of shifts that adds up to nothing is a channel of its own ([516b72d](https://github.com/Ruby184/epg-tools/commit/516b72dff2ea098228b9bbb5e04223fe63f6371c))
+* **merge:** a channel ahead of its source opens with what is still on ([2aa2f6d](https://github.com/Ruby184/epg-tools/commit/2aa2f6d65b3af91546686fd39db5c63d8c90059b))
+* **merge:** a day on another clock keeps what it runs on into past its midnight ([6f13fe1](https://github.com/Ruby184/epg-tools/commit/6f13fe1bb98233338a7d93863ac3d57e5f65af9f))
+* **merge:** a gap of very many filler blocks is filled ([af96b14](https://github.com/Ruby184/epg-tools/commit/af96b14dba9a078776c297db15c53a5fe455e90b))
+* **merge:** a guide has what is still on as its first day begins ([e5a402d](https://github.com/Ruby184/epg-tools/commit/e5a402d7d05bec4073b357d1d7c6a44a5cf69372))
+* **merge:** filler keeps to the guide, and off programmes with no stop ([e67a770](https://github.com/Ruby184/epg-tools/commit/e67a7706d5120d1acfc51f672ee280cdbf6a9039))
+* **serve:** `grabEvery` skips no step and keeps its hour ([804081d](https://github.com/Ruby184/epg-tools/commit/804081dd75b8bf537ee9e7aad218761d8321f968))
+* **serve:** `programmes()` hands over a channel of any size ([37947c0](https://github.com/Ruby184/epg-tools/commit/37947c024d16a6db5b3c5817c0638a2ff2ef9e1e))
+* **serve:** `programmes()` has what began days before and is still on ([4f8f45f](https://github.com/Ruby184/epg-tools/commit/4f8f45f01cf9649b158d5c89ce7b387af7e5a2e9))
+* **serve:** a closed handler stops reading the channel lists ([d142feb](https://github.com/Ruby184/epg-tools/commit/d142feb2ae0d6a7d48d146170e849fd7989953e7))
+* **serve:** a grab schedule that failed is asked again ([c090cc6](https://github.com/Ruby184/epg-tools/commit/c090cc62cb28f198b2da3cdf6329bbec6da88c2e))
+* **serve:** a health check does not wait for a channel list ([ce2134f](https://github.com/Ruby184/epg-tools/commit/ce2134ffca112b7cd32de0d4bc9643b58834c998))
+* **serve:** a poller is told when a channel is renamed ([88b0879](https://github.com/Ruby184/epg-tools/commit/88b087902949807e3cf95a80932bbff7f0253577))
+* **serve:** a server whose package was replaced still grabs ([af9da45](https://github.com/Ruby184/epg-tools/commit/af9da4507eb8e4304f1a087c430014832c34c146))
+* **serve:** every poll is served the guide a merge would write ([c0f8d37](https://github.com/Ruby184/epg-tools/commit/c0f8d371fe0dbcf1452e25364f581a11c42613c4))
+* **serve:** the ends of a chain of shifts can be asked for without its middle ([3e578f7](https://github.com/Ruby184/epg-tools/commit/3e578f787c89fb5fe84642c4c1a99cefda796dae))
+* three time-zone fixes: the hour the clocks change, the run's clock under another name, and days that run past midnight ([c6c1b57](https://github.com/Ruby184/epg-tools/commit/c6c1b5730b1c16a4bb0fcc646364f99b30fb959f))
+* **tv-grab:** a program grabs and writes its guide as `epg build` does ([c312b76](https://github.com/Ruby184/epg-tools/commit/c312b767669afafe18554a952273fbda37fe8582))
+* **xmltv:** `zoned` and `inZone` refuse a time zone that is undefined ([f303ce0](https://github.com/Ruby184/epg-tools/commit/f303ce0938c1246fd4958a666e1060da23eddd53))
+* **xmltv:** a country is read however its name is spaced ([f62cd7f](https://github.com/Ruby184/epg-tools/commit/f62cd7fb2bec3c85c4de71c93182ae5775882837))
+* **xmltv:** a programme's date is written as given, whatever its offset ([009150e](https://github.com/Ruby184/epg-tools/commit/009150e1b10fb4ce040dc2e55be3ef570390abda))
+* **xmltv:** a time on the hour the clocks change is read on the right side ([b932ab9](https://github.com/Ruby184/epg-tools/commit/b932ab96f07174cf85206494527364f4e2da2f0f))
+* **xmltv:** an actor's guest="no" is written back ([2363896](https://github.com/Ruby184/epg-tools/commit/2363896a9ec00b12c6c5f6f300e33933aa014e1a))
+
+
+### Performance
+
+* **cache:** a decoded entry's records become programmes where they lie ([d283e22](https://github.com/Ruby184/epg-tools/commit/d283e22d6f90dc02cbc332641c9a352ae250341e))
+* **m3u:** reading and writing do less for the same playlist ([c70a028](https://github.com/Ruby184/epg-tools/commit/c70a0282a95065ec2e0fe07300c58e9b9c4f9cff))
+* **merge:** a guide is written a channel-day at a time, and shaped as data ([b05df10](https://github.com/Ruby184/epg-tools/commit/b05df10e6deeecfb2f88b3282aa61c2530ac5445))
+* **merge:** the merge stops making what it throws away ([247f865](https://github.com/Ruby184/epg-tools/commit/247f865afd78e49bf52106ffada37b9fa6f0a65e))
+* **xmltv:** shaping, dates and the writer do less for the same document ([6cf1235](https://github.com/Ruby184/epg-tools/commit/6cf12355f710e9e4ebd428160f4807a70d72ab8e))
+
+
+### Refactoring
+
+* **merge:** stages are factories, put one after another by through() ([2a50549](https://github.com/Ruby184/epg-tools/commit/2a50549992f8ced3c38a43d0305801e25f7e65c1))
+* **xmltv:** `date()` names the offset it may leave out ([8b6cb7a](https://github.com/Ruby184/epg-tools/commit/8b6cb7a2c418d06be84f99f6f5434402386c792d))
+
+
+### Documentation
+
+* **serve:** what `grabEvery` counts its days from ([31bc253](https://github.com/Ruby184/epg-tools/commit/31bc253600fb53b25e773372cf9a8dc34c21bd90))
+* the benchmarks, measured again ([d43a664](https://github.com/Ruby184/epg-tools/commit/d43a664c98af0c668cfd875a952d1bd11fd336b8))
+
 ## [0.9.0](https://github.com/Ruby184/epg-tools/compare/v0.8.0...v0.9.0) (2026-10-16)
 
 
