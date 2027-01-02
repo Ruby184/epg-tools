@@ -2144,12 +2144,14 @@ touched is no longer a record of what anyone said — which is why it is off by
 default. The reason to turn it on is a consumer that handles a partly-covered
 day badly; measure yours before assuming it is the problem.
 
-Two limits. A programme with no `stop` leaves the gap after it unmeasurable, so
+Three limits. A programme with no `stop` leaves the gap after it unmeasurable, so
 it is skipped rather than guessed at — with `fillStop: false` that is nearly
-every programme, and `fillGaps` will do little but the leading edge. And it does
-nothing under `channelStrategy: 'keep-all'`, where a channel has more than one
-entry and each would fill the other's silence; it says so once rather than
-doing it.
+every programme, and `fillGaps` will do little but the leading edge. A gap is
+filled no further than a day past the guide, which is as far as a source's own
+day runs on, so that one programme with a wrong year does not have the years up
+to it filled. And it does nothing under `channelStrategy: 'keep-all'`, where a
+channel has more than one entry and each would fill the other's silence; it says
+so once rather than doing it.
 
 `epg filter` does not fill: it subsets a guide somebody else wrote, and never
 runs a merge.

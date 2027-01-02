@@ -689,6 +689,10 @@ export async function prepareGuide(
   // comes later.
   const windowStart = days.length > 0 ? bounds.get(days[0]!)!.from : 0;
   const windowEnd = days.length > 0 ? bounds.get(days.at(-1)!)!.to : Number.MAX_SAFE_INTEGER;
+  // How far a gap between two programmes is filled: a day past the guide, as a
+  // source's own day runs on past it. Not to a programme any further off, whose
+  // year is wrong: decades of half hours are a million blocks.
+  const gapsEnd = windowEnd + 24 * 60 * 60_000;
 
   /**
    * The guide's first day, where the day before it is read for what is on as the
@@ -1102,29 +1106,21 @@ export async function prepareGuide(
     // ever alive, whatever the guide's size.
     let pending: XmltvProgramme[] = [];
     /**
-     * How far this channel is covered, and which channel that is.
+     * How far this channel is covered: what a filler block is laid from.
      *
      * A running maximum rather than the last stop seen: with `clipOverlaps` off,
      * or under `concat`, a later programme can end before an earlier one did,
      * and a filler block laid from the shorter of the two would sit on top of a
-     * real programme.
+     * real programme. Never before the guide's start, which is what it begins at
+     * where the edges are filled.
      *
-     * `undefined` where the gap after a programme cannot be measured — it had no
-     * `stop` — which is a different thing from the channel having covered
-     * nothing, and is why `covering` is tracked apart from it.
+     * `undefined` where there is nothing to fill from: after a programme with no
+     * `stop`, as the guide does not know when it ended, and before the first one
+     * where the edges are left alone.
      */
     let coveredUntil: number | undefined;
     /** The entry `coveredUntil` belongs to, by identity: `keep-all` reuses ids. */
     let covering: RegistryEntry | undefined;
-    /**
-     * Whether this channel has produced anything at all.
-     *
-     * Not the same question as `coveredUntil !== undefined`, and conflating them
-     * is a way to fill a whole window over the top of real programmes: a channel
-     * whose last programme has no `stop` has an unmeasurable tail *and* an unset
-     * `coveredUntil`, but it is emphatically not empty.
-     */
-    let emitted = false;
     /** The offset to write a synthesized time in — the last real one seen. */
     let offset = 0;
     /**
@@ -1269,8 +1265,7 @@ export async function prepareGuide(
       // this one.
       if (covering !== entry) {
         covering = entry;
-        coveredUntil = undefined;
-        emitted = false;
+        coveredUntil = filling?.edges ? windowStart : undefined;
         offset = 0;
       }
 
@@ -1314,38 +1309,27 @@ export async function prepareGuide(
         // Blocks are laid before the programme that ends the gap, and never go
         // through `finish`: they are born with both ends, so `clipOverlaps` has
         // nothing to do, and handing one to `fillStop` would be circular.
-        if (filling !== undefined && (coveredUntil !== undefined || filling.edges)) {
-          const from = coveredUntil ?? windowStart;
-
-          if (from < start) {
-            out.push(...blocks(entry.xmltvId, from, start, offset, filling));
-          }
+        if (filling !== undefined && coveredUntil !== undefined && coveredUntil < start) {
+          out.push(
+            ...blocks(entry.xmltvId, coveredUntil, Math.min(start, gapsEnd), offset, filling),
+          );
         }
 
         out.push(finished);
-        emitted = true;
 
         // No `stop` means the gap after it cannot be measured — the guide does
         // not know when it ended — so the next gap is skipped rather than
-        // guessed at. That is what `undefined` says here, as against "nothing
-        // covered yet", which `covering` above distinguishes.
+        // guessed at.
         coveredUntil =
           finished.stop === undefined
             ? undefined
-            : Math.max(coveredUntil ?? Number.NEGATIVE_INFINITY, finished.stop.getTime());
+            : Math.max(coveredUntil ?? windowStart, finished.stop.getTime());
       }
 
-      if (last) {
-        // The trailing edge, and the whole window for a channel that had
-        // nothing at all — which is the same case, since `coveredUntil` is then
-        // still unset and the fill runs from the window's start.
-        if (filling !== undefined && filling.edges) {
-          const from = coveredUntil ?? (emitted ? undefined : windowStart);
-
-          if (from !== undefined && from < windowEnd) {
-            out.push(...blocks(entry.xmltvId, from, windowEnd, offset, filling));
-          }
-        }
+      // The trailing edge, and the whole window for a channel that had nothing
+      // at all — which is the same case, covered as far as the window's start.
+      if (last && filling?.edges && coveredUntil !== undefined && coveredUntil < windowEnd) {
+        out.push(...blocks(entry.xmltvId, coveredUntil, windowEnd, offset, filling));
       }
 
       // Every step's, a channel's last among them however empty: that is what

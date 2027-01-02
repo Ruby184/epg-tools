@@ -1479,6 +1479,80 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       expect(laid(await fill({ fillGaps: true }, {}))).toHaveLength(48);
     });
 
+    it('lays nothing after a programme that does not say when it ends', async () => {
+      const found = laid(
+        await fill(
+          { fillStop: false, fillGaps: { blockMs: 5 * 60 * 60_000 } },
+          {
+            [`site-a.sk|X|${DAY}`]: [
+              prog('X', '2026-01-15T10:00:00Z', 'Open ended'),
+              prog('X', '2026-01-15T14:00:00Z', 'After', undefined, {
+                stop: XmltvDate.from(new Date('2026-01-15T19:00:00Z')),
+              }),
+            ],
+          },
+        ),
+      );
+
+      // Not over it either, from the window's start again.
+      expect(found).toEqual([
+        '0000-0500 No information',
+        '0500-1000 No information',
+        '1400-1900 After',
+        '1900-0000 No information',
+      ]);
+    });
+
+    it('fills a hole in the hours a source runs on past the guide', async () => {
+      const found = laid(
+        await fill(
+          { fillGaps: { edges: false } },
+          {
+            [`site-a.sk|X|${DAY}`]: [
+              prog('X', '2026-01-15T23:00:00Z', 'Late', undefined, {
+                stop: XmltvDate.from(new Date('2026-01-16T01:00:00Z')),
+              }),
+              prog('X', '2026-01-16T02:00:00Z', 'Later', undefined, {
+                stop: XmltvDate.from(new Date('2026-01-16T03:00:00Z')),
+              }),
+            ],
+          },
+        ),
+      );
+
+      expect(found).toEqual([
+        '2300-0100 Late',
+        '0100-0130 No information',
+        '0130-0200 No information',
+        '0200-0300 Later',
+      ]);
+    });
+
+    it.each([
+      // What `new Date(null)` is, and how a source may say "no end".
+      ['1970-01-01T00:00:00Z', ['20260115150000-20260116000000']],
+      ['2099-12-31T00:00:00Z', ['20260115150000-20260116150000', '20260116150000-20260117000000']],
+    ])('fills no years between the guide and a programme of %s', async (start, rest) => {
+      const output = await fill(
+        { fillGaps: { blockMs: 24 * 60 * 60_000 } },
+        {
+          [`site-a.sk|X|${DAY}`]: [
+            ...withHole[`site-a.sk|X|${DAY}`]!,
+            prog('X', start, 'Wrong year'),
+          ],
+        },
+      );
+      const blocks = output.matchAll(
+        /start="(\d+) \+0000" stop="(\d+) \+0000" channel="X"><title>No information/g,
+      );
+
+      expect([...blocks].map(([, from, to]) => `${from}-${to}`)).toEqual([
+        '20260115000000-20260115100000',
+        '20260115110000-20260115140000',
+        ...rest,
+      ]);
+    });
+
     it('refuses a blockMs that would never finish a gap', async () => {
       await expect(fill({ fillGaps: { blockMs: 0 } }, withHole)).rejects.toThrow(
         /blockMs must be a positive number/,
