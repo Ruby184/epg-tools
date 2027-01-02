@@ -1310,9 +1310,12 @@ export async function prepareGuide(
         // through `finish`: they are born with both ends, so `clipOverlaps` has
         // nothing to do, and handing one to `fillStop` would be circular.
         if (filling !== undefined && coveredUntil !== undefined && coveredUntil < start) {
-          out.push(
-            ...blocks(entry.xmltvId, coveredUntil, Math.min(start, gapsEnd), offset, filling),
-          );
+          const until = Math.min(start, gapsEnd);
+
+          // One at a time: a call takes only so many arguments.
+          for (const block of blocks(entry.xmltvId, coveredUntil, until, offset, filling)) {
+            out.push(block);
+          }
         }
 
         out.push(finished);
@@ -1329,7 +1332,9 @@ export async function prepareGuide(
       // The trailing edge, and the whole window for a channel that had nothing
       // at all — which is the same case, covered as far as the window's start.
       if (last && filling?.edges && coveredUntil !== undefined && coveredUntil < windowEnd) {
-        out.push(...blocks(entry.xmltvId, coveredUntil, windowEnd, offset, filling));
+        for (const block of blocks(entry.xmltvId, coveredUntil, windowEnd, offset, filling)) {
+          out.push(block);
+        }
       }
 
       // Every step's, a channel's last among them however empty: that is what

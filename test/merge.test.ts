@@ -1391,6 +1391,26 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       expect(laid(await fill({}, withHole))).toEqual(['1000-1100 Before', '1400-1500 After']);
     });
 
+    it(
+      'fills a gap with more blocks than a call takes arguments',
+      { timeout: 20_000 },
+      async () => {
+        // One before the programme and one after it, of 12 hours each.
+        const output = await fill(
+          { fillGaps: { blockMs: 300 } },
+          {
+            [`site-a.sk|X|${DAY}`]: [
+              prog('X', '2026-01-15T12:00:00Z', 'Noon', undefined, {
+                stop: XmltvDate.from(new Date('2026-01-15T12:01:00Z')),
+              }),
+            ],
+          },
+        );
+
+        expect(output.split('No information')).toHaveLength(144_000 + 143_800 + 1);
+      },
+    );
+
     it('lays blocks end to end across a hole', async () => {
       const found = laid(await fill({ fillGaps: { edges: false } }, withHole));
 
