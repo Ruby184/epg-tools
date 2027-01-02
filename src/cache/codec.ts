@@ -11,18 +11,16 @@
  * saves them. A driver that brings a codec of its own is handed programmes on
  * the main thread instead.
  *
- * Most codecs keep JSON, and a `Date` carries two things this package promises
- * to keep — the offset the source wrote it in, and how precise the source was —
- * on symbol keys, which `JSON.stringify` does not see. An ISO timestamp is the
- * instant and nothing else, so a programme stored that way comes back `+0000`,
- * and a `<date>` of `2020` comes back as a midnight timestamp. The XMLTV form is
- * what the two were read from, so it is what a record writes its dates in, and
- * what they survive in.
+ * Most codecs keep JSON, and a date writes itself into it as the source gave it
+ * — its XMLTV form, the offset where there was one and the digits it had — see
+ * `XmltvDate.toJSON`. An ISO timestamp would be the instant and nothing else: a
+ * programme stored that way would come back `+0000`, and a `<date>` of `2020`
+ * as a midnight timestamp.
  */
 
 import { parseXmltvString, serializeProgramme } from '../xmltv/main.js';
 import type { SerializeOptions } from '../xmltv/main.js';
-import { formatXmltvDate, getXmltvOffset, parseXmltvDate, XmltvDateError } from '../xmltv/date.js';
+import { XmltvDate, XmltvDateError } from '../xmltv/date.js';
 import { XmltvInputError } from '../xmltv/scan.js';
 import type { XmltvProgramme } from '../xmltv/types.js';
 import { errorMessage } from '../core/error.js';
@@ -81,35 +79,13 @@ export class CorruptEntryError extends Error {
  * The date-valued fields of a programme. `previouslyShown.start` is the one a
  * level down, and handled beside them.
  *
- * By name in both directions, which is what makes the two symmetrical. Reading
- * has nothing but the string to go on — a title of `2020`, a production date of
- * `2020` and an extension attribute that happens to hold a datetime are the same
- * four characters — so it converts where dates are known to live rather than
- * wherever one seems to be, and writing does the same so that the pair agree.
+ * Reading has nothing but the string to go on — a title of `2020`, a production
+ * date of `2020` and an extension attribute that happens to hold a datetime are
+ * the same four characters — so it converts by name, where dates are known to
+ * live, rather than wherever one seems to be. Writing needs no list: a date
+ * writes itself.
  */
 const DATE_FIELDS = ['start', 'stop', 'pdcStart', 'vpsStart', 'date'] as const;
-
-/** One programme as a record: a plain object, its dates in XMLTV form. */
-export function toRecord(programme: XmltvProgramme): StoredProgramme {
-  const record: StoredProgramme = { ...programme };
-
-  for (const field of DATE_FIELDS) {
-    const value = programme[field];
-
-    if (value !== undefined) {
-      record[field] = storedDate(value);
-    }
-  }
-
-  if (programme.previouslyShown?.start !== undefined) {
-    record.previouslyShown = {
-      ...programme.previouslyShown,
-      start: storedDate(programme.previouslyShown.start),
-    };
-  }
-
-  return record;
-}
 
 /**
  * The programme one record stands for, dates and all.
@@ -121,32 +97,46 @@ export function toRecord(programme: XmltvProgramme): StoredProgramme {
  * reading its meta.
  */
 export function fromRecord(record: StoredProgramme): XmltvProgramme {
-  const programme = { ...record } as unknown as XmltvProgramme;
+  return revived({ ...record });
+}
+
+/**
+ * The programme a record stands for, made where it lies — for one this module
+ * has just parsed, which nothing else holds: a copy first would be one more
+ * object for every programme read, for nobody.
+ */
+function revived(record: StoredProgramme): XmltvProgramme {
+  // As a line or an array written by something else may hold: `null`, a number.
+  if (typeof record !== 'object' || record === null) {
+    throw new CorruptEntryError(`An entry holds a record that is no programme: ${String(record)}`);
+  }
+
+  const programme = record as unknown as XmltvProgramme;
 
   for (const field of DATE_FIELDS) {
     if (programme[field] !== undefined) {
-      programme[field] = parseXmltvDate(String(programme[field]));
+      programme[field] = XmltvDate.parse(String(programme[field]));
     }
   }
 
   if (programme.previouslyShown?.start !== undefined) {
     programme.previouslyShown = {
       ...programme.previouslyShown,
-      start: parseXmltvDate(String(programme.previouslyShown.start)),
+      start: XmltvDate.parse(String(programme.previouslyShown.start)),
     };
   }
 
   return programme;
 }
 
-/** One programme as a line: its record, as JSON. */
+/** One programme as a line: as JSON, its dates as its source gave them. */
 export function toLine(programme: XmltvProgramme): string {
-  return JSON.stringify(toRecord(programme));
+  return JSON.stringify(programme);
 }
 
 /** The programme one line stands for. */
 export function fromLine(line: string): XmltvProgramme {
-  return fromRecord(JSON.parse(line) as StoredProgramme);
+  return revived(JSON.parse(line) as StoredProgramme);
 }
 
 /**
@@ -186,7 +176,7 @@ export const CODECS = {
   },
   /** The records' array, as JSON: what sqlite and memory keep. */
   json: {
-    encode: (programmes) => utf8(JSON.stringify(programmes.map(toRecord))),
+    encode: (programmes) => utf8(JSON.stringify(programmes)),
     decode: (body, meta) =>
       readAs('json', meta, () => {
         // Bytes that are not the records' array say nothing about their
@@ -198,7 +188,7 @@ export const CODECS = {
           throw new CorruptEntryError('An entry of the json codec holds no array of records');
         }
 
-        return (parsed as StoredProgramme[]).map(fromRecord);
+        return (parsed as StoredProgramme[]).map(revived);
       }),
   },
   /**
@@ -246,9 +236,6 @@ export function codecOf(codec: CodecName | CacheCodec): CacheCodec {
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 
-/** A day with nothing on. */
-const NOTHING = new Uint8Array(0);
-
 /**
  * Text as UTF-8, in a buffer of its own: room for the worst case, encoded once.
  *
@@ -261,13 +248,10 @@ const NOTHING = new Uint8Array(0);
  * the entry is written, which for one channel-day is kilobytes.
  *
  * Its own buffer rather than a slice of Node's pool, so a thread can transfer
- * it to the main thread instead of copying it.
+ * it to the main thread instead of copying it — a day with nothing on, too: one
+ * shared by them all would be gone once the first had been sent.
  */
 function utf8(source: string): Uint8Array {
-  if (source === '') {
-    return NOTHING;
-  }
-
   const room = Buffer.allocUnsafeSlow(source.length * 3);
   const { written } = ENCODER.encodeInto(source, room);
 
@@ -328,15 +312,4 @@ function isInputError(error: unknown): boolean {
     error instanceof XmltvDateError ||
     error instanceof XmltvInputError
   );
-}
-
-/**
- * One date as it is stored: the XMLTV form, and its trailing offset only when
- * there is one to keep.
- *
- * A zero offset and no offset mean the same thing — both read back as UTC — so
- * `2020 +0000` would be noise in a file people do read.
- */
-function storedDate(value: Date): string {
-  return formatXmltvDate(value, { offset: getXmltvOffset(value) !== 0 });
 }

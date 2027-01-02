@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/main.js';
 import {
@@ -43,6 +43,8 @@ const GUIDE =
 let running: Server | undefined;
 
 afterEach(async () => {
+  vi.useRealTimers();
+
   const server = running;
 
   running = undefined;
@@ -308,6 +310,59 @@ describe('defineM3uSite', () => {
     const playlists = source.asked.filter((request) => request.url?.includes('playlist') === true);
 
     expect(playlists).toHaveLength(1);
+  });
+
+  it('reads it again on the next night of a server', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+
+    const entry = (name: string) => `#EXTINF:-1 tvg-id="a.tv",${name}\r\nhttp://e/a\r\n`;
+    const playlist = {
+      header: (base: string) => `x-tvg-url="${base}guide.xml"`,
+      entries: entry('Channel A'),
+    };
+    const source = await serve(playlist);
+    const site = defineM3uSite({ site: 'playlist.example', url: source.url });
+    const run = async () => {
+      // As a `tv_grab_*` program does, to see what is new.
+      const [channel] = await resolveChannels(site);
+
+      await grab([site], { cache: store(), now: NOW, days: 1 });
+
+      return [channel?.name, ...source.asked.splice(0).map(({ url }) => url)];
+    };
+
+    expect(await run()).toEqual(['Channel A', '/playlist.m3u', '/guide.xml']);
+
+    playlist.header = (base) => `x-tvg-url="${base}guide.xml?moved"`;
+    playlist.entries = entry('Channel A HD');
+    vi.advanceTimersByTime(86_400_000);
+
+    expect(await run()).toEqual(['Channel A HD', '/playlist.m3u', '/guide.xml?moved']);
+  });
+
+  it('asks for it outright, since a 304 would say nothing of the guide', async () => {
+    const source = await serve();
+    const cache = store();
+    const run = async () => {
+      // A site of its own each time, as every `epg grab` has.
+      const site = defineM3uSite({ site: 'playlist.example', url: source.url });
+
+      await grab([site], { cache, now: NOW, days: 1 });
+
+      return source.asked
+        .splice(0)
+        .map(({ url, headers }) => [url, headers['if-modified-since'] !== undefined]);
+    };
+
+    expect(await run()).toEqual([
+      ['/playlist.m3u', false],
+      ['/guide.xml', false],
+    ]);
+    // The channels are in the cache by now, and it is read for the guide's url.
+    expect(await run()).toEqual([
+      ['/playlist.m3u', false],
+      ['/guide.xml', true],
+    ]);
   });
 
   it('reads a gzipped playlist', async () => {

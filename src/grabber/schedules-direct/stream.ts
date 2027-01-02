@@ -175,9 +175,7 @@ export async function* schedulesDirectPass(
   if (!remapped) {
     state.set(MAPPING, fingerprint);
 
-    // Only what has left the window, which the run has already pruned from
-    // the cache — an md5 with no entry behind it is the one thing this must
-    // not keep.
+    // Only what has left the window, which nothing asks about again.
     pruneMd5(state, days[0] ?? toDayString(new Date()));
   } else {
     // What this site writes has changed, so what is cached is not what it

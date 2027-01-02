@@ -29,13 +29,9 @@ import type {
   StoredProgramme,
   StoredStateMeta,
 } from '../src/cache/main.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CODECS, CorruptEntryError, type CacheCodec, type CodecName } from '../src/cache/codec.js';
-import {
-  getXmltvOffset,
-  getXmltvPrecision,
-  parseXmltvDate,
-  parseXmltvString,
-} from '../src/xmltv/main.js';
+import { parseXmltvString } from '../src/xmltv/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 
 /**
@@ -63,8 +59,8 @@ function stamped(meta: CacheEntryMeta): StoredEntryMeta {
 function programme(overrides: Partial<XmltvProgramme> = {}): XmltvProgramme {
   return {
     channel: 'one.example.com',
-    start: new Date('2026-07-17T18:00:00.000Z'),
-    stop: new Date('2026-07-17T19:00:00.000Z'),
+    start: XmltvDate.from(new Date('2026-07-17T18:00:00.000Z')),
+    stop: XmltvDate.from(new Date('2026-07-17T19:00:00.000Z')),
     title: [{ value: 'Evening News', lang: 'en' }],
     ...overrides,
   };
@@ -349,16 +345,16 @@ describe('a cache of ndjson files', () => {
     expect(await store.read(key)).toHaveLength(1);
   });
 
-  it('round-trips programmes through ndjson with Dates revived', async () => {
+  it('round-trips programmes through ndjson with dates revived', async () => {
     const store = ndjson({ dir });
     const programmes = [
       programme(),
       programme({
-        start: new Date('2026-07-17T19:00:00.000Z'),
-        stop: new Date('2026-07-17T20:30:00.000Z'),
+        start: XmltvDate.from(new Date('2026-07-17T19:00:00.000Z')),
+        stop: XmltvDate.from(new Date('2026-07-17T20:30:00.000Z')),
         title: [{ value: 'Movie Night' }],
         previouslyShown: {
-          start: new Date('2026-01-02T20:00:00.000Z'),
+          start: XmltvDate.from(new Date('2026-01-02T20:00:00.000Z')),
           channel: 'two.example.com',
         },
       }),
@@ -369,11 +365,11 @@ describe('a cache of ndjson files', () => {
 
     expect(read).toBeDefined();
     expect(read).toHaveLength(2);
-    expect(read![0]!.start).toBeInstanceOf(Date);
-    expect(read![0]!.stop).toBeInstanceOf(Date);
+    expect(read![0]!.start).toBeInstanceOf(XmltvDate);
+    expect(read![0]!.stop).toBeInstanceOf(XmltvDate);
     expect(read![0]!.start.getTime()).toBe(Date.parse('2026-07-17T18:00:00.000Z'));
     expect(read![0]!.stop!.getTime()).toBe(Date.parse('2026-07-17T19:00:00.000Z'));
-    expect(read![1]!.previouslyShown!.start).toBeInstanceOf(Date);
+    expect(read![1]!.previouslyShown!.start).toBeInstanceOf(XmltvDate);
     expect(read![1]!.previouslyShown!.start!.getTime()).toBe(
       Date.parse('2026-01-02T20:00:00.000Z'),
     );
@@ -471,8 +467,7 @@ describe('a cache of ndjson files', () => {
   });
 
   it('keeps the offset and precision a date was written with', async () => {
-    const { parseXmltvString, serializeProgramme, getXmltvOffset, getXmltvPrecision } =
-      await import('../src/xmltv/main.js');
+    const { parseXmltvString, serializeProgramme } = await import('../src/xmltv/main.js');
     const source =
       '<?xml version="1.0"?><tv><programme start="20260807203000 +0200" ' +
       'stop="20260807221500 +0200" channel="one.tv"><title>Film</title><date>2020</date>' +
@@ -484,15 +479,14 @@ describe('a cache of ndjson files', () => {
       await store.write(key, [original]);
       const [back] = (await store.read(key))!;
 
-      // A `Date` is an instant; the offset the source wrote it in and how
-      // precise it was live on symbol keys beside it, which JSON does not see.
-      // So the entry holds the XMLTV form, and what comes back out serializes
-      // to exactly what went in — `+0200` still, and a year still a year.
+      // The entry holds each date in the form the source gave it, so what
+      // comes back out serializes to exactly what went in — `+0200` still, and
+      // a year still a year.
       expect(serializeProgramme(back!)).toBe(serializeProgramme(original));
-      expect(getXmltvOffset(back!.start)).toBe(120);
-      expect(back!.date).toBeInstanceOf(Date);
-      expect(getXmltvPrecision(back!.date!)).toBe(4);
-      expect(getXmltvOffset(back!.previouslyShown!.start!)).toBe(120);
+      expect(back!.start.offset ?? 0).toBe(120);
+      expect(back!.date).toBeInstanceOf(XmltvDate);
+      expect(back!.date!.precision).toBe(4);
+      expect(back!.previouslyShown!.start!.offset ?? 0).toBe(120);
     }
   });
 
@@ -503,23 +497,26 @@ describe('a cache of ndjson files', () => {
     // coming back a string and throwing at the serializer — which is how the
     // production `<date>` was missed.
     const dated = programme({
-      start: new Date('2026-07-17T18:00:00.000Z'),
-      stop: new Date('2026-07-17T19:00:00.000Z'),
-      pdcStart: new Date('2026-07-17T18:01:00.000Z'),
-      vpsStart: new Date('2026-07-17T18:02:00.000Z'),
-      date: new Date('2020-01-01T00:00:00.000Z'),
-      previouslyShown: { start: new Date('2019-05-05T10:00:00.000Z'), channel: 'two.example' },
+      start: XmltvDate.from(new Date('2026-07-17T18:00:00.000Z')),
+      stop: XmltvDate.from(new Date('2026-07-17T19:00:00.000Z')),
+      pdcStart: XmltvDate.from(new Date('2026-07-17T18:01:00.000Z')),
+      vpsStart: XmltvDate.from(new Date('2026-07-17T18:02:00.000Z')),
+      date: XmltvDate.from(new Date('2020-01-01T00:00:00.000Z')),
+      previouslyShown: {
+        start: XmltvDate.from(new Date('2019-05-05T10:00:00.000Z')),
+        channel: 'two.example',
+      },
     });
 
     await store.write(key, [dated]);
     const [back] = (await store.read(key))!;
 
     for (const field of ['start', 'stop', 'pdcStart', 'vpsStart', 'date'] as const) {
-      expect(back![field], field).toBeInstanceOf(Date);
+      expect(back![field], field).toBeInstanceOf(XmltvDate);
       expect(back![field]!.toISOString(), field).toBe(dated[field]!.toISOString());
     }
 
-    expect(back!.previouslyShown!.start).toBeInstanceOf(Date);
+    expect(back!.previouslyShown!.start).toBeInstanceOf(XmltvDate);
     expect(back!.previouslyShown!.start!.toISOString()).toBe('2019-05-05T10:00:00.000Z');
   });
 
@@ -682,7 +679,10 @@ describe('a cache of xmltv files', () => {
     const store = xmltv({ dir });
     const programmes = [
       programme(),
-      programme({ start: new Date('2026-07-17T19:00:00.000Z'), title: [{ value: 'Late Show' }] }),
+      programme({
+        start: XmltvDate.from(new Date('2026-07-17T19:00:00.000Z')),
+        title: [{ value: 'Late Show' }],
+      }),
     ];
 
     await store.write(key, programmes, { grabbedAt: '2026-07-17T08:00:00.000Z' });
@@ -694,7 +694,7 @@ describe('a cache of xmltv files', () => {
 
     expect(read).toHaveLength(2);
     expect(read![0]!.channel).toBe('one.example.com');
-    expect(read![0]!.start).toBeInstanceOf(Date);
+    expect(read![0]!.start).toBeInstanceOf(XmltvDate);
     expect(read![0]!.start.getTime()).toBe(Date.parse('2026-07-17T18:00:00.000Z'));
     expect(read![0]!.stop!.getTime()).toBe(Date.parse('2026-07-17T19:00:00.000Z'));
     expect(read![0]!.title[0]!.value).toBe('Evening News');
@@ -913,7 +913,7 @@ describe('CacheManager', () => {
     }
   }
 
-  it('gives an inherited driver dates it can store, and Dates back', async () => {
+  it('gives an inherited driver dates it can store, and dates back', async () => {
     const driver = new RecordingDriver();
     const store = cache(driver);
     const [original] = parseXmltvString(
@@ -923,9 +923,9 @@ describe('CacheManager', () => {
 
     await store.write(key, [original!]);
 
-    // Nothing the driver holds is a `Date`: neither the offset nor the precision
-    // would have survived `JSON.stringify`, so the record keeps the XMLTV form.
-    // A driver that names `json` keeps exactly what that codec wrote.
+    // The record keeps each date in its XMLTV form, the offset and the digits
+    // with it: what `JSON.stringify` makes of an `XmltvDate`. A driver that
+    // names `json` keeps exactly what that codec wrote.
     const [record] = driver.records(key);
 
     expect(record!.start).toBe('20260807203000 +0200');
@@ -935,21 +935,23 @@ describe('CacheManager', () => {
     // And what the store holds is what comes back, both of them intact.
     const [back] = (await store.read(key))!;
 
-    expect(back!.start).toBeInstanceOf(Date);
-    expect(getXmltvOffset(back!.start)).toBe(120);
-    expect(back!.date).toBeInstanceOf(Date);
-    expect(getXmltvPrecision(back!.date!)).toBe(4);
+    expect(back!.start).toBeInstanceOf(XmltvDate);
+    expect(back!.start.offset ?? 0).toBe(120);
+    expect(back!.date).toBeInstanceOf(XmltvDate);
+    expect(back!.date!.precision).toBe(4);
   });
 
   it('leaves the caller their own programmes, unconverted', async () => {
-    const mine = programme({ previouslyShown: { start: new Date('2019-05-05T10:00:00.000Z') } });
+    const mine = programme({
+      previouslyShown: { start: XmltvDate.from(new Date('2019-05-05T10:00:00.000Z')) },
+    });
 
     await cache(new RecordingDriver()).write(key, [mine]);
 
     // A record is a copy: a caller that goes on using its programmes after
     // caching them must not find their dates turned into strings underneath.
-    expect(mine.start).toBeInstanceOf(Date);
-    expect(mine.previouslyShown!.start).toBeInstanceOf(Date);
+    expect(mine.start).toBeInstanceOf(XmltvDate);
+    expect(mine.previouslyShown!.start).toBeInstanceOf(XmltvDate);
   });
 
   it('counts the programmes itself rather than believing the caller', async () => {
@@ -1251,10 +1253,10 @@ describe('MemoryCacheDriver', () => {
     await store.write(key, [original!]);
     const [back] = (await store.read(key))!;
 
-    // Records rather than `Date`s, and the two things a `Date` carries beside
-    // its instant come back with it.
-    expect(getXmltvOffset(back!.start)).toBe(120);
-    expect(getXmltvPrecision(back!.date!)).toBe(4);
+    // Kept as JSON, and what a date says beside its instant — the offset, and
+    // how many digits — comes back with it.
+    expect(back!.start.offset ?? 0).toBe(120);
+    expect(back!.date!.precision).toBe(4);
     expect(await store.getMeta(key)).toMatchObject({ programmeCount: 1 });
   });
 
@@ -1415,8 +1417,8 @@ describe.skipIf(sqlite === undefined)('SqliteCacheDriver', () => {
 
     const [back] = (await store.read(key))!;
 
-    expect(getXmltvOffset(back!.start)).toBe(120);
-    expect(getXmltvPrecision(back!.date!)).toBe(4);
+    expect(back!.start.offset ?? 0).toBe(120);
+    expect(back!.date!.precision).toBe(4);
   });
 
   it('keeps one row per channel-day, however often it is written', async () => {
@@ -1846,12 +1848,12 @@ describe('a channel-day a thread encoded for its store', () => {
   /** Two programmes carrying what an encoding has to keep: an offset, and a year. */
   const offered = (): XmltvProgramme[] => [
     programme({
-      start: parseXmltvDate('20260717200000 +0200'),
-      stop: parseXmltvDate('20260717210000 +0200'),
-      date: parseXmltvDate('2020'),
+      start: XmltvDate.parse('20260717200000 +0200'),
+      stop: XmltvDate.parse('20260717210000 +0200'),
+      date: XmltvDate.parse('2020'),
     }),
     programme({
-      start: parseXmltvDate('20260717210000 +0200'),
+      start: XmltvDate.parse('20260717210000 +0200'),
       title: [{ value: 'Neskoro', lang: 'sk' }],
     }),
   ];
@@ -1879,11 +1881,31 @@ describe('a channel-day a thread encoded for its store', () => {
       const read = await store.read(encoded);
 
       expect(read).toEqual(await store.read(key));
-      expect(getXmltvOffset(read![0]!.start)).toBe(120);
-      expect(getXmltvPrecision(read![0]!.date!)).toBe(4);
+      expect(read![0]!.start.offset ?? 0).toBe(120);
+      expect(read![0]!.date!.precision).toBe(4);
       expect((await store.getMeta(encoded))?.programmeCount).toBe(2);
     });
   }
+
+  it.each(drivers)(
+    'says of a date from the %s driver whether it gave an offset',
+    async (name, make) => {
+      const store = cache(make());
+
+      await store.write(key, [
+        programme({
+          start: XmltvDate.parse('20260717200000'),
+          stop: XmltvDate.parse('20260717210000 +0000'),
+        }),
+      ]);
+
+      const [back] = (await store.read(key))!;
+
+      // An XMLTV document always says one, being read by others too.
+      expect(back!.start.offset).toBe(name === 'xmltv' ? 0 : null);
+      expect(back!.stop!.offset).toBe(0);
+    },
+  );
 
   it('writes the same ndjson file, byte for byte, as programmes would have', async () => {
     const store = ndjson({ dir });
@@ -2481,6 +2503,14 @@ describe('a look inside the cache', () => {
       meta: found.meta,
       error: new CorruptEntryError('An entry of the json codec holds no array of records'),
     });
+
+    await driver.write(key, new TextEncoder().encode('[null]'), found.meta as StoredEntryMeta);
+
+    expect(await store.inspect(key)).toEqual({
+      status: 'corrupt',
+      meta: found.meta,
+      error: new CorruptEntryError('An entry holds a record that is no programme: null'),
+    });
   });
 
   it('knows a corrupt entry by its name, as another copy of this package throws one', () => {
@@ -2756,7 +2786,7 @@ describe('a look inside the cache', () => {
       expect(await driver.readMeta(key)).toBeUndefined();
       expect(warned).toEqual([
         'one 2026-07-17: removed from the cache, its programmes unreadable (cut short) — ' +
-          'the day is grabbed again by the next run',
+          'the day is grabbed again by the next run that covers it',
       ]);
     }
   });

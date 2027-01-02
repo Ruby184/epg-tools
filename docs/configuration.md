@@ -112,7 +112,7 @@ flag.
 | `timeZone` | `string` | the process's zone — `TZ`, UTC where unset | Whose calendar says which day is today, as an IANA name like `'Europe/Bratislava'` — see [which day is today](#which-day-is-today). `--timezone` overrides it. |
 | `cache` | `EpgCacheConfig` | see [below](#cache-reference) | Where and how cached days are kept. |
 | `siteConcurrency` | `number` | all sites at once | How many sites grab in parallel. Lower it when many sites would otherwise open too many connections at once. |
-| `localConcurrency` | `number` | `16` | How much cache work and parsing runs at once **across every site** — see [How caching works](#how-caching-works) — and, on the way back out, how many channel-days a merge [reads ahead of the writer](#across-the-day-boundary). Bounds open files rather than pacing any source; a parse waiting on its own `ctx.paced` request does not count against it. |
+| `localConcurrency` | `number` | `16` | How much cache work and parsing runs at once **across every site** — see [How caching works](#how-caching-works) — and, on the way back out, how many channel-days a merge [reads ahead of the writer](#across-the-day-boundary). Bounds open files rather than pacing any source; a parse waiting on a request of its own does not count against it. |
 | `threads` | `boolean \| number` | `false` | Run the sites in worker threads, so one site's parsing cannot hold up another's: `true` for one thread per core, a number for at most that many — see [Sites in threads of their own](#sites-in-threads-of-their-own). `--threads[=n]` / `--no-threads` override it. |
 | `merge` | `MergeOptions` | `{ cover: 'all', channelStrategy: 'merge-programmes', programmeStrategy: 'merge', fillStop: true, clipOverlaps: true, dropContainers: true }` | Who grabs a channel several sites offer (`cover`) and how the ones that did are combined, what counts as the same broadcast (`match`), and how the programmes are [cleaned up](#cleaning-up-the-output) on the way out — see [Merge strategies](#merge-strategies). |
 | `derived` | `DerivedChannel[] \| (context) => DerivedChannel[] \| Promise<DerivedChannel[]>` | none | Channels that are other channels shifted — a `+1` and its like, costing no requests. A function is asked per run, with the channels there turned out to be. See [Derived channels](#derived-channels). |
@@ -142,7 +142,7 @@ export default defineConfig({
     sourceInfoName: 'Example TV',
     sourceInfoUrl: 'https://example.tv',
     sourceDataUrl: 'https://api.example.tv/epg',
-    // date: xmltvDate('20260717000000 +0200'),
+    // date: XmltvDate.parse('20260717000000 +0200'),
   },
 });
 ```
@@ -157,9 +157,9 @@ export default defineConfig({
 Non-DTD attributes go in `extraAttributes` and are emitted verbatim.
 
 `meta` may also be a **function**, asked the same question [`derived`](#derived-channels)
-is and given the same context — the channels the sites resolved to, this run's
-`now` and `timeZone`, and `log`/`warn`. It is for what cannot be written down ahead of a run
-that decides it:
+is and given the same context — the channels the sites resolved to, as `cover`
+leaves them, this run's `now` and `timeZone`, and `log`/`warn`. It is for what
+cannot be written down ahead of a run that decides it:
 
 ```ts
 export default defineConfig({
@@ -168,7 +168,7 @@ export default defineConfig({
   meta: ({ channels, now }) => ({
     generatorInfoName: 'epg-tools',
     sourceInfoName: `Example TV — ${String(channels.length)} channels`,
-    date: xmltvDate(now),
+    date: XmltvDate.from(now),
   }),
 });
 ```
@@ -190,9 +190,9 @@ that follows the lineup still moves the tag, because the lineup does.
 | field | type | default | what it is |
 |---|---|---|---|
 | `dir` | `string` | `.epg-cache` in the working directory | Cache root. **Make it absolute** if the config is also used by a [grabber](./tv-grab.md), which runs from wherever it is called. |
-| `driver` | `'ndjson' \| 'xmltv' \| 'sqlite' \| 'memory' \| CacheDriverFactory` | `'ndjson'` | Where and how cached days are kept. Both names are **one file** per channel-day under `dir`, its own meta included. `ndjson` writes `<day>.ndjson`: a meta line (`grabbedAt`, `programmeCount`, and the two versions [an entry records about itself](./api.md#what-an-entry-says-about-itself)), then one JSON programme per line, with dates in XMLTV form (`20260807203000 +0200`) so the offset the source wrote them in and how precise it was both survive. `xmltv` writes `<day>.xml`, one small indented document — its root element carrying `date` as XMLTV means it, and its meta in a [processing instruction](./xmltv.md#processing-instructions) rather than in an attribute no DTD defines. Whether an entry then validates is down to the listing in it: a cache keeps whatever the site produced, [provider extensions](#provider-extensions) included, and the merge reads them back — so leaving them out is a decision for the guide, not for the cache. Pick it when something other than this package reads the cache. A driver reads **its own** entries only, so switching means starting the cache again. `sqlite` keeps the whole cache in one `cache.sqlite` under `dir` instead of a file per channel-day — worth it at thousands of channels, where a directory tree is tens of thousands of inodes to walk and back up; it needs Node 24 (or 22.5 with `--experimental-sqlite`), and is [loaded only when named](./api.md#epg-toolscachesqlite). `memory` keeps entries only as long as the process, which is enough for a `build` — its grab and its merge share one cache — and nothing for two commands, since `epg grab` and then `epg merge` would find the second one empty. Or pass a function returning a [driver of your own](./api.md#a-driver-of-your-own) — `({ dir, signal }) => driver`, or a [builder](./api.md#epg-toolscache) that takes your options and returns one — which is how a cache ends up in a database, a bucket, or nowhere at all. It may await, so opening a connection belongs there. |
+| `driver` | `'ndjson' \| 'xmltv' \| 'sqlite' \| 'memory' \| CacheDriverFactory` | `'ndjson'` | Where and how cached days are kept. Both names are **one file** per channel-day under `dir`, its own meta included. `ndjson` writes `<day>.ndjson`: a meta line (`grabbedAt`, `programmeCount`, and the two versions [an entry records about itself](./api.md#what-an-entry-says-about-itself)), then one JSON programme per line, with dates in XMLTV form (`20260807203000 +0200`) so the offset the source wrote them in and how precise it was both survive. `xmltv` writes `<day>.xml`, one small indented document — its root element carrying `date` as XMLTV means it, and its meta in a [processing instruction](./xmltv.md#processing-instructions) rather than in an attribute no DTD defines. Whether an entry then validates is down to the listing in it: a cache keeps whatever the site produced, [provider extensions](#provider-extensions) included, and the merge reads them back — so leaving them out is a decision for the guide, not for the cache. Pick it when something other than this package reads the cache. A driver reads **its own** entries only, so switching means starting the cache again. `sqlite` keeps the whole cache in one `cache.sqlite` under `dir` instead of a file per channel-day — worth it at thousands of channels, where a directory tree is tens of thousands of inodes to walk and back up; it needs Node 24 (or 22.5 with `--experimental-sqlite`), and is [loaded only when named](./api.md#epg-toolscachesqlite). `memory` keeps entries only as long as the process, which is enough for a `build` or a `tv_grab_*` program — whose grab and merge share one cache, though it never has [the day before the window](#across-the-day-boundary) — and nothing for two commands, since `epg grab` and then `epg merge` would find the second one empty. Or pass a function returning a [driver of your own](./api.md#a-driver-of-your-own) — `({ dir, signal }) => driver`, or a [builder](./api.md#epg-toolscache) that takes your options and returns one — which is how a cache ends up in a database, a bucket, or nowhere at all. It may await, so opening a connection belongs there. |
 | `staleness` | `Partial<StalenessPolicy>` | `{ refetchAll: false, alwaysRefetchDays: 1, maxAgeDays: 7, emptyMaxAgeDays: 1 }` | When a cached day is refetched. `refetchAll` is what `--refresh` sets: every day in the window is fetched whatever the cache holds, and it reaches days behind today, which `alwaysRefetchDays` never does. `alwaysRefetchDays: 1` means today only, `2` today and tomorrow, `0` never force-refetch. `maxAgeDays` busts anything grabbed longer ago than that, and `emptyMaxAgeDays` does the same for an entry that came back with **no programmes** — a source that was briefly broken is asked again the next day instead of leaving a hole for a week, while a channel that genuinely has nothing on costs one request a day rather than one per run. `0` refetches an empty day on any later run; a value as large as `maxAgeDays` turns the distinction off. |
-| `prune` | `boolean` | `true` | Remove cached days older than today after a successful grab. |
+| `prune` | `boolean` | `true` | Remove cached days older than yesterday after a grab. Yesterday stays for [what is still on as today begins](#across-the-day-boundary). |
 | `invalidate` | `(meta, key) => boolean` | — | One more reason a cached entry is void. The stored shape is [already checked](./api.md#what-an-entry-says-about-itself), so this is for what that cannot describe: a release whose *grabbing* changed rather than its storing, a site whose channel ids were renamed, a cache to be emptied gradually. Return `true` and the entry goes, so the day reads as never grabbed. |
 
 ## CLI reference
@@ -208,7 +208,7 @@ epg channels --against playlist.m3u  # which wanted channels will get no guide
 epg filter guide.xml --channels my-60.m3u -o small.xml  # subset a guide you have
 epg cache stats      # how much is cached, per site
 epg cache show example.tv   # what is cached for a site, as XMLTV
-epg cache prune      # drop cached days older than today
+epg cache prune      # drop cached days older than yesterday
 epg init-grabber tv_grab_sk_example   # write an XMLTV grabber for this config
 epg build -d 14 -o public/epg.xml
 epg build --offset 1 # start the window tomorrow instead of today
@@ -249,7 +249,7 @@ epg build -o /home/hts/.hts/tvheadend/epggrab/xmltv.sock  # write into a socket
 | `--against <file>` | `channels` only: what you want a guide for — an M3U playlist, a `*.channels.xml` or an XMLTV guide |
 | `--write` | `channels` only: write the ids the report suggested back into `--against`, in place — or to `-o` |
 | `--check` | `channels` only: exit 1 unless every wanted channel matched by id |
-| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default today |
+| `--before <day>` | `cache prune` only: remove days before `YYYY-MM-DD`, default yesterday |
 | `--keys` | `cache state` with a group only: the keys it holds, not what it holds — see [looking inside the cache](#looking-inside-the-cache) |
 | `--log-level <l>` | how much to report: `error`, `warn`, `info` (default) or `debug` |
 | `-v, --verbose` | same as `--log-level debug` — every channel-day |
@@ -547,6 +547,44 @@ code is inert and the text is doing the work.
 > what keeps "no extensions" meaning "a document that validates". If you want
 > both, you want two documents, which is what one cache is for.
 
+#### Countries, written one way
+
+`countries` rewrites `<country>` text by the country it names, read with
+[`countryCode`](./xmltv.md#countries) in each text's own `lang`, then in the
+profile's `languages`, then in English:
+
+```ts
+countries: { isoCode: true }      // the ISO 3166-1 code, with no lang: <country>DE</country>
+countries: true                   // the same
+countries: { languages: ['sk'] }  // its name in each language: <country lang="sk">Nemecko</country>
+countries: { languages: ['sk', 'cs'], isoCode: true }
+// the code first, then each name in the order listed:
+// <country>DE</country> <country lang="sk">Nemecko</country> <country lang="cs">Německo</country>
+```
+
+A country one source writes as `DE`, another as `Germany` and a third as an
+untagged `Nemecko` then goes out once, in the forms the consumer reads. A
+text that names no country it can read — `Československo` — goes out as it
+came, and so does a code `Intl` has no name for in a language asked, with no
+`lang`. A language `Intl` has no country names in — `cz` for Czech, which is
+`cs` — is refused, rather than written in whatever language the server runs
+in.
+
+Like `categories`, it runs before `keep`, which is handed what it wrote: so
+`keep: { 'programme/country': 2 }` counts the elements written rather than a
+source's spellings — two countries in one form, or one in two — and not at all
+where `drop` leaves countries out. Another order, or fewer of the forms, is a
+picker's — the code last rather than first:
+
+```ts
+keep: {
+  'programme/country': (all) => [
+    ...all.filter((country) => country.lang !== undefined),
+    ...all.filter((country) => country.lang === undefined),
+  ],
+}
+```
+
 #### Against `transform`
 
 `merge.transform` can do anything a profile can and more, so the difference is
@@ -637,42 +675,44 @@ merge, and `--reporter text -v` shows which of the two a poll got.
 
 **What decides it.** A guide is a stream, so its bytes cannot be hashed without
 buffering the document this package exists not to buffer. The cache answers
-instead: the newest `grabbedAt` across the window, with how many entries are in
-it. That reading is metadata only — no payloads, no parsing, no serializing —
-worked out at most once a second, and once for however many polls arrive
-together. The second is `revalidateMs`, an option to `serveGuide` and
-`createGuideHandler` rather than a config field or a flag.
+instead: when each entry of the window and of the day before it was grabbed, and
+how many programmes it has. That reading is metadata only — no payloads, no
+parsing, no serializing — worked out at most once a second, and once for however
+many polls arrive together. The second is `revalidateMs`, an option to
+`serveGuide` and `createGuideHandler` rather than a config field or a flag. What
+the guide says of its channels counts as well, so one that was renamed or given
+another logo is a new guide to a poller, though nothing was grabbed.
 
 **How much that actually saves is a driver question**, and by more than you
-would guess. Measured over 3,500 channel-days (500 channels × 7 days), medians
-of five rounds:
+would guess. Measured over 3,500 channel-days (500 channels × 7 days, 84,000
+programmes), medians of five rounds:
 
 | | a `304` poll | the whole guide, for scale |
 |---|---|---|
-| `ndjson` (the default) | 230 ms | 840 ms |
-| `sqlite` | **32 ms** | 840 ms |
+| `ndjson` (the default) | 250 ms | 1,320 ms |
+| `sqlite` | **36 ms** | 880 ms |
 
 On a file cache the sweep is one `open` and one read per channel-day, so it
-costs a *quarter* of generating the guide rather than nothing like it — the
+costs a *fifth* of generating the guide rather than nothing like it — the
 per-file syscall dominates, and the entries are small. On `sqlite` the same
 sweep is one query. **If you are serving a guide of any size, that is the
 driver to use**; the win over the network is the same either way, but the work
-on your machine is twelve times smaller.
+on your machine is seven times smaller.
 
 The keys are asked for in bounded batches (64 at a time, 8 in flight) rather
 than as one enormous question. That is the caller's decision to make and not the
 store's — a batch is one piece of work by the cache's own contract, precisely so
 a store cannot multiply a caller's bound into a descriptor storm.
 
-The one thing it cannot see is a channel that was not in the window when the
-reading was taken: the entries are looked up by the channel list already in
-hand, so a grab that adds a channel and refreshes nothing else writes a key
-nobody asks about. The list is therefore resolved again when the fingerprint
-moves, and in any case once ten minutes are up — a ceiling on how long a new
-channel can stay invisible, without letting a poll drive the request that
-resolving a fetched channel list can mean. The ten minutes are `sitesMaxAgeMs`,
-which like `revalidateMs` is an option to `serveGuide` and
-`createGuideHandler`, with no config field or flag.
+The one thing it cannot see is what has changed in a channel list since that was
+read: the entries are looked up by the list already in hand, so a grab that adds
+a channel and refreshes nothing else writes a key nobody asks about. The list is
+therefore resolved again when the fingerprint moves, and in any case once ten
+minutes are up — a ceiling on how long a new channel can stay invisible, or an
+old name in the guide, without letting a poll drive the request that resolving a
+fetched channel list can mean. The ten minutes are `sitesMaxAgeMs`, which like
+`revalidateMs` is an option to `serveGuide` and `createGuideHandler`, with no
+config field or flag.
 
 **`SIGHUP` skips the wait.** The ceiling is a guess at how long a new channel
 may stay unseen; `kill -HUP` is you saying you know:
@@ -910,7 +950,11 @@ it. With no route they route by path instead and answer anything else with a
 all three is `handler.answer(request)`, which takes a method, a url — or a
 route, for an app that has routed already — headers and a signal, and returns
 `{ status, headers, body }` with nothing of any transport in it — that is the
-seam a framework nobody here has heard of is adapted at.
+seam a framework nobody here has heard of is adapted at. Beside them,
+`handler.programmes({ channels, from, to })` hands over what the guide says of a
+few channels as data, a channel at a time — for an app answering per channel,
+such as an Xtream Codes player's now and next; see
+[the guide as data](./api.md#on-a-server-of-your-own).
 
 A mounted handler is the whole of a served guide: the same ETags, the same
 snapshot of the channel lists, the same concurrency limit, and the scheduled
@@ -924,11 +968,12 @@ guide — it reads the same metadata sweep the ETag comes from, so a container
 healthcheck costs what a poll's `304` costs.
 
 It never asks a **source** anything. A guide request re-resolves channel lists
-that have gone past `sitesMaxAgeMs`; a probe does not, whatever their age,
-because what it reports is what this server holds and a source being down is
-not a reason to fail it. The one exception is the first probe on a server that
-has not served anything yet: without a channel list there is no grid to count,
-so that one resolves as any first request would.
+that have gone past `sitesMaxAgeMs`; a probe does not, whatever their age, nor
+does it wait for a request that is doing so, because what it reports is what
+this server holds and a source being down is not a reason to fail it. The one
+exception is a server that has not served anything yet: without a channel list
+there is no grid to count, so until there is one a probe resolves it, as any
+first request would.
 
 ```json
 {
@@ -945,9 +990,9 @@ so that one resolves as any first request would.
 against how many it would hold if every site had answered for every day. That is
 the number to alert on — a guide can be fresh and most of the way missing.
 
-`ok` is narrow on purpose. It is `false`, with a **503**, only when nothing at
-all is cached: the one unambiguous "cannot do its job", so a healthcheck fails
-until the first grab lands and passes after. How stale is too stale is your
+`ok` is narrow on purpose. It is `false`, with a **503**, only when nothing of
+the window is cached: the one unambiguous "cannot do its job", so a healthcheck
+fails until the first grab lands and passes after. How stale is too stale is your
 judgement, not this server's, so the age is reported and not ruled on. With
 nothing cached `grabbedAt` is `null` rather than 1970.
 
@@ -1000,9 +1045,15 @@ grabs at four.
 The two halves answer each other. An interval alone **drifts** — restart at
 three in the afternoon and that is when you grab from then on, which is wrong
 when a source publishes overnight. A time of day alone can only mean once a day.
-Together the next run is the earliest `at + n × every` still ahead of now, so
-`--grab-at 04:00` on its own is nightly at four and `--grab-every 6h --grab-at
-04:00` is six-hourly from four.
+Together they step through the day from `at` and start over at it, so
+`--grab-at 04:00` on its own is nightly at four, `--grab-every 6h --grab-at
+04:00` is six-hourly from four, and `7h` from four is 04:00, 11:00, 18:00 and
+01:00, then 04:00 again. With a time of day, an interval longer than a day starts
+over every so many days instead, counted from Monday 5 January 1970 — `7d` is
+every Monday, `2d` every other day whatever the week, and `36h` from four is
+04:00, 16:00 the next day and 04:00 the day after — so neither a restart nor a
+grab that runs on past midnight moves it. Without one, `7d` counts from the
+start like any other interval.
 
 With **no** `at`, the first run is at startup — which is what "every six hours"
 means for something long-running, and what stops a fresh deployment serving an
@@ -1033,7 +1084,9 @@ Called once at startup and again after each grab **finishes** — after, so a gr
 that overruns its own interval can never stack another behind itself. Return a
 `Date` or an epoch millisecond count; return something at or before `from` to
 run as soon as possible, and `undefined` to stop scheduling and carry on
-serving. `runs` is how many have already finished, `0` at startup.
+serving. `runs` is how many have already finished, `0` at startup. A schedule
+that throws, or answers with something that is not a time, is reported as
+`serve:grabFailed` and asked again a minute later.
 
 `cached()` is the one thing a schedule cannot find out for itself: the cache
 *file* exists from the moment the server opens it, so whether there is anything
@@ -1253,7 +1306,9 @@ epg channels --against playlist.m3u --format json
 `--against` takes an **M3U playlist, a `*.channels.xml`, or an XMLTV guide**,
 sniffed rather than taken from the extension: all three get renamed, and `.xml`
 alone does not say which of the last two a file is. What it is compared against
-is the channels your configured sites can produce.
+is the channels your configured sites can produce — less any that
+[`cover`](#choosing-per-channel) leaves to nobody — and the
+[derived](#derived-channels) ones.
 
 Only what is wrong is printed — a channel matched by id says nothing, which is
 what keeps the output the size of the problem rather than the size of the
@@ -1539,8 +1594,8 @@ export default defineConfig({
 ```
 
 Today is where the window starts, which days `alwaysRefetchDays` fetches again,
-what `epg try` asks for and where a prune stops; and the window's days run
-from midnight to midnight on that clock when the guide is
+what `epg try` asks for and, a day back, where a prune stops; and the window's
+days run from midnight to midnight on that clock when the guide is
 [clamped](#cleaning-up-the-output) to them. Left out, it is the process's own
 zone — what `TZ` says, and UTC in a container that sets none — and a schedule's
 `at` is read on the same clock, so the two cannot disagree. Set it when the
@@ -1597,8 +1652,10 @@ request — and no old cache has to be deleted by hand.
 
 Everything else is served from disk. A run says how many channel-days came back
 empty (`Grab done: 42 fetched (3 empty), …`), since nothing else would: no
-request failed, and the entries are cached like any other. Old days are pruned automatically after a
-grab (disable with `cache.prune: false`).
+request failed, and the entries are cached like any other. Days older than
+yesterday are pruned automatically after a grab (disable with `cache.prune:
+false`). Where one cannot be removed, `epg build` or a `tv_grab_*` program still
+writes its guide before it says so.
 
 A refetched channel-day need not mean a download. A site with
 [`conditionalGet`](./site-config.md#asking-only-when-it-is-worth-it) asks the
@@ -1627,8 +1684,10 @@ Raising it is worth pairing with `UV_THREADPOOL_SIZE`, which is what actually
 runs Node's file operations (four threads by default).
 
 A parse that is waiting on a request of its own — a detail fetched through
-`ctx.paced` — gives its slot up for as long as it waits, and takes one back,
-ahead of parses that have not started, before it goes on. Waiting on the
+`ctx.http` or `ctx.paced` — gives its slot up for as long as it waits for the
+answer, and takes one back, ahead of parses that have not started, before it
+goes on: reading the body of a call through `ctx.http` is done on the slot it
+took back. Waiting on the
 network is neither of the two things this bounds, and holding the slot through
 it let one site that fetches a detail per programme fill every slot in the run
 with parses waiting on its own pacing: every other site's parses, however
@@ -1902,7 +1961,14 @@ higher-priority source's:
 |---|---|---|
 | `title`, `subTitle` | `'match'` | the match's `normalizeTitle` makes them the same — by default case, accents and spacing aside, so a title rule that loosens what is one broadcast loosens what is one title too |
 | `desc` | `'contained'` | one contains the other as whole words, but for case, spacing and a trailing `…` — a teaser cut off with `…` may end part way through one; the one containing it stands where the other stood, so a fuller description from a lower-priority source replaces the teaser it completes, while `Krimi` beside `Krimiseriál o …` stays |
-| `category`, `keyword`, `country` | `'caseless'` | they are the same but for case, spacing, hyphens and underscores — as a [profile](#output-profiles) finds a category's genre, so `Sci-Fi` and `Sci Fi` are one |
+| `category`, `keyword` | `'caseless'` | they are the same but for case, spacing, hyphens and underscores — as a [profile](#output-profiles) finds a category's genre, so `Sci-Fi` and `Sci Fi` are one |
+| `country` | `'country'` | they name one country, however written — `DE` and `Germany`, `USA` and `United States` — read with [`countryCode`](./xmltv.md#countries) in the text's own `lang` and in English; one it cannot read is compared as `'caseless'` compares |
+
+`'country'` compares within a language, as every mode does, so a source that
+writes a country in Slovak and in English keeps both. A
+[profile](#countries-written-one-way) is what writes every country one way —
+as a code, or in the languages the consumer reads — and once. `'country'` is
+for `country` alone, and refused on any other field.
 
 `merge.union` sets any of them to another mode: `'exact'` for the texts as
 the sources gave them, as every field had them before, any of the others,
@@ -1940,7 +2006,7 @@ fix both because it has the programme that follows:
 | `fillStop` | `true` (cap 6 h) | A programme with no `stop` gets the next one's start — capped, so the gap where a channel goes off air for the night stays a gap instead of becoming one nine-hour programme. `{ maxMs: 1_800_000 }` for a cap of your own, `false` to leave ends missing. |
 | `clipOverlaps` | `true` | A `stop` that reaches past the next programme's start is pulled back to it. |
 | `dropContainers` | `true` | Drop a programme that wholly contains two or more others — a magazine block published beside its own parts. `clipOverlaps` cannot reach it, and without this the guide genuinely overlaps. |
-| `clampToWindow` | `false` | Leave out programmes starting outside the guide's window. Off, because a source handing back a few hours past the last day is giving you something. |
+| `clampToWindow` | `false` | Leave out programmes starting outside the guide's window, [the one still on as it begins](#across-the-day-boundary) included. Off, because a source handing back a few hours past the last day is giving you something. |
 | `fillGaps` | `false` | Put a placeholder where the schedule says nothing — see [filling the gaps](#filling-the-gaps). The one rule here that **invents**, which is why it is off. |
 | `transform` | — | The last word on every programme: `(programme, { xmltvId, next, timeZone, log, warn }) => programme \| null`. |
 
@@ -2064,18 +2130,31 @@ to it rather than overrunning — so a filled guide still passes
 `lang`: the guide cannot know the channel's language, and the wrong one is worse
 than none.
 
+`gapStart` and `gapEnd` are the whole gap's, as [`XmltvDate`s](./xmltv.md#dates)
+in the offset the block is written in, so a block can take either as it is. This
+fills each gap with one block, however long it is:
+
+```ts
+fillGaps: {
+  programme: (block, { index, gapEnd }) =>
+    index === 0 ? { ...block, stop: gapEnd } : undefined,
+}
+```
+
 **Be clear about what this is.** Everything else in this section reshapes what a
 source gave you. This adds programmes no source reported, so a guide it has
 touched is no longer a record of what anyone said — which is why it is off by
 default. The reason to turn it on is a consumer that handles a partly-covered
 day badly; measure yours before assuming it is the problem.
 
-Two limits. A programme with no `stop` leaves the gap after it unmeasurable, so
+Three limits. A programme with no `stop` leaves the gap after it unmeasurable, so
 it is skipped rather than guessed at — with `fillStop: false` that is nearly
-every programme, and `fillGaps` will do little but the leading edge. And it does
-nothing under `channelStrategy: 'keep-all'`, where a channel has more than one
-entry and each would fill the other's silence; it says so once rather than
-doing it.
+every programme, and `fillGaps` will do little but the leading edge. A gap is
+filled no further than a day past the guide, which is as far as a source's own
+day runs on, so that one programme with a wrong year does not have the years up
+to it filled. And it does nothing under `channelStrategy: 'keep-all'`, where a
+channel has more than one entry and each would fill the other's silence; it says
+so once rather than doing it.
 
 `epg filter` does not fill: it subsets a guide somebody else wrote, and never
 runs a merge.
@@ -2090,6 +2169,17 @@ appears once, and programmes come out in start order across the boundary (under
 `concat` too, which keeps both copies but no longer emits them out of order).
 The working set is two days of one channel — flat in the size of the guide,
 whichever way.
+
+The guide's first day has one before it as well, and what is still on as the
+guide begins is in that day's entry: a film from 23:00 to 01:30, or the whole
+night of a source whose day runs 06:00 to 06:00. So where nothing a channel has
+for the first day has begun by midnight, the guide reads the day before it too,
+each source's up to where its first day begins, and a prune keeps that day.
+Nothing is requested for it: an earlier run left it in the cache, and the very
+first run does without. So does a guide that starts on a day still to come
+(`--offset 1`), since what is on as that day begins is the end of a guide of the
+days before it. A site on [another calendar](#which-day-is-today) may have it in
+either case: the day of its own that covers the first hours began before them.
 
 Cache entries are read **ahead of the writer**, `localConcurrency` of them at a
 time (`readAhead` on `generateGuide` directly). A merge is otherwise all
@@ -2121,8 +2211,8 @@ export default defineConfig({
 |---|---|---|---|
 | `xmltvId` | `string` | **required** | The new channel's id. Nothing else may produce it. |
 | `from` | `string` | **required** | The `xmltvId` it shifts — any site's channel, or another derived channel. |
-| `offset` | `number` | **required** | Minutes, and under a day. `60` is a `+1`; a negative value shifts earlier. |
-| `name` | `string` | the source's name with the shift appended | Its display name. The shift is appended only for a whole number of hours; any other offset keeps the source's name as it is, and the merge warns. |
+| `offset` | `number` | **required** | Minutes, and under a day. `60` is a `+1`; a negative value shifts earlier, and `0` is the same channel under a second id. |
+| `name` | `string` | the source's name with the shift appended | Its display name. The shift is appended only for a whole number of hours; any other, or none, keeps the source's name as it is, and the merge warns. |
 | `logo` | `string` | the source's | An icon of its own. |
 | `lang` | `string` | the source's | The language of `name`. |
 | `channelInfo` | `(element) => XmltvChannel` | — | The last word on the `<channel>` element, given the one this would have emitted. |
@@ -2138,15 +2228,23 @@ matches by name even before its `tvg-id` is set.
 the offsets summed, since a shift of a shift is one shift, and it takes its name
 from that root — so a `+2` reads as one.
 
-**A lineup nobody writes down takes a function instead of a list.** It is asked
-once per run, with the channels the sites resolved to — so a `+1` follows a
-lineup that a provider sync rewrites between grabs, which a list cannot:
-`epg serve` reads its configuration once and goes on serving under it.
+An `offset` of `0` gives a channel a second id, for a playlist whose HD entry has
+a `tvg-id` no site produces:
 
 ```ts
-derived: ({ channels, warn }) =>
+{ xmltvId: 'skyone.hd.uk', from: 'skyone.uk', offset: 0, name: 'Sky One HD' },
+```
+
+**A lineup nobody writes down takes a function instead of a list.** It is asked
+once per run, with the channels the sites resolved to, as
+[`cover`](#merge-strategies) leaves them — so a `+1` follows a lineup that a
+provider sync rewrites between grabs, which a list cannot: `epg serve` reads its
+configuration once and goes on serving under it.
+
+```ts
+derived: ({ channels }) =>
   channels
-    .filter((channel) => channel.data?.timeshift === true)
+    .filter((channel) => (channel.data as { timeshift?: boolean } | undefined)?.timeshift)
     .map((channel) => ({
       xmltvId: `${channel.xmltvId}.plus1`,
       from: channel.xmltvId,
@@ -2170,12 +2268,13 @@ source's cached days again, so a channel with three derivations is read four
 times, and each site's `transform` runs over the same rows four times. Write
 transforms that do not care how often they run.
 
-**The hole at one end.** A `+1` channel's first hour would have to come from the
-day *before* the window, which was never grabbed — so the guide's first hour of
-a `+1` channel is empty, and its last hour spills past the end (kept by default,
-like any spill; `clampToWindow` removes it). A negative offset mirrors both.
-Grab a day more than you publish — `days: 8` with `clampToWindow: true` — for a
-derived channel with no hole in it.
+**The hole at one end.** A `-1` channel's last hour would have to come from the
+day *after* the window, which was never grabbed — so the guide's last hour of a
+`-1` channel is empty. Make the guide a day longer than you need (`days: 8`), and
+the hole is in the day you do not. A `+1` channel's first hour comes from the day
+*before* the window, which [the guide reads](#across-the-day-boundary) once an
+earlier run has cached it, and its last hour spills past the end (kept by
+default, like any spill; `clampToWindow` removes it).
 
 **Limits.** An offset must be under a day: the merge holds a day back and emits
 what no later day can reach, and a bigger shift would spend the margin that

@@ -262,7 +262,7 @@ describe('render', () => {
     ],
     [
       { type: 'request:done', site: 'a.tv', channels: ['one'], days: ['2026-09-01'], ms: 412 },
-      '[a.tv] one 2026-09-01: answered in 412ms',
+      '[a.tv] one 2026-09-01: done in 412ms',
     ],
     [
       {

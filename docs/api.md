@@ -147,7 +147,7 @@ const reporter = Object.assign((event: EpgEvent) => metrics.increment(event.type
 | a whole-document source | `stream:gaps`, `stream:ignored` |
 | pacing | `pacing:held` (with `retryAfterMs`, where the source said how long, and `lengthened`, where it made a running hold longer), `pacing:slowed`, `pacing:recovered`, `pacing:rateLimit` |
 | merging, tidying | `merge:channel`, `merge:unmatched` (each programme that nearly merged, at `debug`), `merge:summary` (what the sources made of each other), `merge:done`, `merge:note`, `merge:warning`, `prune:done` |
-| [serving](./configuration.md#serving-the-guide) | `serve:started` (with the `url`), `serve:response` (`method`, `path`, `status`, `ms`), `serve:reloaded`, `serve:disconnected`, `serve:failed`, `serve:grabFailed` (a scheduled grab that threw outright, rather than one of its sites failing), `serve:stopped` |
+| [serving](./configuration.md#serving-the-guide) | `serve:started` (with the `url`), `serve:response` (`method`, `path`, `status`, `ms`), `serve:reloaded`, `serve:disconnected`, `serve:failed`, `serve:grabFailed` (a scheduled grab that threw outright, rather than one of its sites failing; or a schedule that failed, with the reason as the error's `cause`, and is asked again in a minute), `serve:stopped` |
 
 ### What a run cost, and what the merge made of it
 
@@ -171,9 +171,9 @@ the worst stall at 41ms while the thread was busy 93% of the time. Its cost show
 as every other site slowing while it runs, not as a large `loopMaxMs`.
 
 `site:done` says what the site **cost**, beside what it fetched. `requests` is
-how many times the source was asked — every slot the site's queue gave out, a
-`ctx.paced` fetch inside a parse included, which is why it is not the same as
-counting `request:done` events. A channel list is one of them only when it was
+how many times the source was asked — every call through the site's `http`
+and every `ctx.paced` turn, a detail fetched inside a parse included, which is
+why it is not the same as counting `request:done` events. A channel list is one of them only when it was
 fetched: one written out in the config, or still fresh in the cache, asks the
 source nothing and counts as nothing. `ms` is how long the site took; `requestMs` is
 how long its requests spent waiting on the source. A site whose `ms` is close
@@ -224,34 +224,40 @@ and nothing worth the name beside a source that takes any.
 ```
 
 `requestMs` is the label's share of the site's `requestMs`, the time spent
-waiting on the source — not of `ms`, which is the site's wall clock.
+waiting on the source — not of `ms`, which is the site's wall clock. A call
+through the site's `http` is waited on until it is answered, its body read
+after; a `paced` turn for all it does.
 `waitedMs` is how long its requests sat in the site's queue before each was
 sent: for the source to stop holding them, for the site's `rateLimit`, or for
 one of its `concurrency` slots. Both are each request's own time added up, so
-four in flight together for a second each are four seconds. A parse's `paced`
-calls go ahead of the planned requests, so where both wait it is the planned
-ones whose `waitedMs` grows — and a planned request is asked for only once the
-response before it has been parsed and written, so that wait is in `msBy`,
-not here.
+four in flight together for a second each are four seconds. A request is
+each call through the site's `http`, its retries folded in, and each `paced`
+turn, whatever it sent: a planned request that calls through neither counts
+none. A parse's or a pass's calls, and any `paced` turn, go ahead of a planned
+request's, so where both wait it is the planned ones whose `waitedMs` grows —
+and a planned request is asked for only once the response before it has been
+parsed and written, so that wait is in `msBy`, not here.
 
 A label is the site's to name: [`requestLabel`](./site-config.md#reference)
 for its own requests — a request site's planned ones, or, since a stream has
-none, the fetches of a pass that give no label — and
-[`paced(task, { label })`](./site-config.md#a-parse-that-needs-another-request)
-for the rest. A label is a word with a letter in it, in any script, or words
+none, the calls of a pass that give no label — and
+[`paced(task, { label })`](./site-config.md#a-parse-that-needs-another-request),
+or ky's `context: { label }` on a single call, for the rest. A parse's calls
+that give none are `paced`. A label is a word with a letter in it, in any script, or words
 joined by `.`, `_`, `/` or `-` — `detail`, `v2/episodes` — so it reads as one
 name on the text line, not as a status, and is never `channels`. A site with a
 `requestLabel` that is not one is refused, and asks its source for nothing but
 its channel list, where the run settles every list before it grabs: a `build`,
 whose guide still writes what the site has cached, or a grab with a selection
 or a `cover` to apply. A `paced` call with one throws where it is called, past any `.catch`
-meant for the request, and is said once as a warning of the site's, past a
-`try` around the `await` too. A label names a kind of request, not one request:
+meant for the request, and a call through `http` with one fails; either is
+said once as a warning of the site's, past a `try` around the `await` too. A label names a kind of request, not one request:
 a site whose requests come under more than 64 labels is warned once, and every
 one is still counted.
 
-Without one, a request site's planned requests are `request`, a parse's `paced`
-calls are `paced`, and a stream's fetches are `stream`. A channel list that was
+Without one, a request site's planned requests' calls are `request`, a
+parse's calls and any `paced` turn are `paced`, and a stream's calls are
+`stream`. A channel list that was
 fetched is `channels`, the calls of Schedules Direct's lineup among it, and
 Schedules Direct names the rest of its own: `md5`, `schedules` and `programs`.
 They come in the order each was first sent.
@@ -260,12 +266,15 @@ A request is counted as its turn comes, so one a cancel dropped before it is
 not, and one already under way when the cancel came is. A failure is counted
 where the request threw it, so a `404` the site goes on to catch is counted all
 the same: by its status, `timeout`, `network` where nothing answered, or
-`error` for anything else the request threw — a Schedules Direct refusal
-answered at `200` among them. A request the cancel itself stopped is not
+`error` for anything else a `paced` turn threw — a Schedules Direct refusal
+answered at `200` among them. A `paced` task is one request, counted by what
+it throws: a failure it catches inside is its own. A request the cancel itself stopped is not
 counted as failed — one that threw the cancel's reason, or an `AbortError`,
 read down the error's `cause` chain — though what a source answered before or
 as the cancel came still is; and a `304` that said a channel-day is unchanged
-is an answer. A request a parse sent and did not wait for counts in its site's
+is an answer. So is a call's answer the site could not read, a body that is
+not JSON: the request that throws it fails its channel-days, and the call is
+not counted failed. A request a parse sent and did not wait for counts in its site's
 `site:done` as far as it had got by then, and in `grab:done` as far as it has
 by the end of the run.
 
@@ -591,14 +600,15 @@ while serving), `server` (a server of your own to listen with — see below),
 opened is closed by `close()`. Each overrides the config's `serve` field of the
 same name, where there is one.
 
-The validator is the cache's, not the document's: a guide is a generator, so
-hashing its bytes would mean buffering it. What is read per poll is the window's
-metadata — no payloads, no parsing, no serializing — at most once per
-`revalidateMs`, once for however many polls arrive together, and in bounded
-batches rather than as one enormous question.
+The validator is the cache's and the channel lists', not the document's: a guide
+is a generator, so hashing its bytes would mean buffering it. What is read per
+poll is the metadata of the window and of the day before it — no payloads, no
+parsing, no serializing — at most once per `revalidateMs`, once for however many
+polls arrive together, and in bounded batches rather than as one enormous
+question.
 
 What that saves depends on the driver by more than one would guess: over 3,500
-channel-days a `304` costs 230ms on the default file cache against 32ms on
+channel-days a `304` costs 250ms on the default file cache against 36ms on
 `sqlite`, where the sweep is a single query. See [serving the
 guide](./configuration.md#serving-the-guide). Those lookups are keyed by the channel list in hand,
 which is re-resolved when the fingerprint moves and at least every
@@ -624,8 +634,8 @@ hono.get('/epg.xml', (c) => handler.fetch('guide')(c.req.raw)); // or fetch-styl
 await handler.close();                                          // yours to close
 ```
 
-It gives back `{ answer, node, fastify, fetch, guidePath, healthPath, config, reload, close }`
-and takes everything `serveGuide` does except `port`, `host`, `keepAliveMs` and
+It gives back `{ answer, node, fastify, fetch, programmes, guidePath, healthPath, config,
+reload, close }` and takes everything `serveGuide` does except `port`, `host`, `keepAliveMs` and
 `server`, which are about the listening. `shutdown`, which both take, is a hook
 run while stopping, after the scheduled grab has been called off and before the
 cache is let go of, which is where ending the requests still in flight belongs.
@@ -671,6 +681,49 @@ Asking for `health` by name says so in the type, so that body needs no
 narrowing. Abandoning the guide's iterable is the supported way to stop: it
 ends the merge and gives back the concurrency slot. `answer` never rejects; a
 failure is a `500` with the reason already reported.
+
+`programmes(query)` is the guide as data, a few channels at a time — for an app
+that answers per channel what the guide answers in bulk, a player asking what
+is on now and next or for a channel's week, without writing the whole guide out
+to parse it back in:
+
+```ts
+for await (const { channel, programmes } of handler.programmes({
+  channels: ['jednotka.sk', 'dvojka.sk'],   // the guide's ids, derived ones too
+  from: new Date(),                         // still on at this instant or later
+  to: new Date(Date.now() + 3 * 3_600_000), // starting before this one
+  signal,
+})) {
+  // channel: the <channel> as the guide writes it; programmes: its XmltvProgrammes
+}
+```
+
+It is what the served guide says of those channels: the same snapshot of the
+cache, the same merge, transforms, window and derived shifts, and the same
+output profile and extensions — the profile shapes the data as it shapes the
+document. Only the channels asked about are read, and the window only up to the
+day after the stretch, and as much further as a derived channel shifts; every day
+where `merge.fillGaps` is on. It is read from its first day, as a programme may
+run for days, so what comes back is the guide's answer rather than an
+approximation of it, a now-and-next over the week to come reading two of its
+days, or three late in the evening. A programme belongs to the stretch if it starts before `to` and its stop —
+its start, with none — is after `from`, so what is on now is in it.
+
+Each channel comes as the guide writes it: once, in the guide's order, whether
+or not it has anything on in the stretch — and under `merge.channelStrategy:
+'keep-all'`, once for each site that carries it, as the guide writes a
+`<channel>` for each. One the guide does not have is not there, a derived
+channel's source is read without being handed over unless it is asked for
+itself, and an empty list reads nothing. A programme without a stop is in the
+stretch only if it starts after `from`. A picture's relative url is resolved
+against the guide's fixed base — `serve.baseUrl` where it is a url, `baseUrl`
+otherwise — and not against a host's, there being no request to read one off;
+a list the profile leaves nothing of is left out, as the document leaves out the
+element. It is not counted against `concurrency` and reports nothing a merge for
+the guide would — a player polling one channel is not a guide served, and should
+not queue behind one — and unlike `answer` it rejects on a failure, or on a
+`from` or `to` that is an invalid date. Breaking out of the loop, or aborting
+`signal`, stops the merge.
 
 To keep the command instead of writing a program, `serve.server` hands
 `epg serve` a server of yours, returning the `http.Server` it is listening on
@@ -736,13 +789,13 @@ are not re-exported at all.
 | Serve | `serveGuide`, `createGuideHandler`, `grabEvery` — the `DEFAULT_*` values and `outputFingerprint` are on [`epg-tools/serve`](#epg-toolsserve) only |
 | Days | `toDayString`, `dayToDate`, `addDays`, `diffDays`, `dayRange` |
 | Options parsing | `parseOptions`, `OptionError` |
-| XMLTV | `escapeXml`, `escapeXmlText`, `escapeXmlAttribute`, `serializeChannel`, `serializeProgramme`, `writeXmltvStream`, `writeXmltvToFile`, `parseXmltvStream`, `parseXmltvFile`, `validateXmltv`, every [date helper](./xmltv.md#dates) and the [zone helpers](./xmltv.md#named-zones) |
-| Episode numbers, genres | `parseXmltvNsEpisodeNum`, `formatXmltvNsEpisodeNum`, `parseOnscreenEpisodeNum`, `formatOnscreenEpisodeNum`, `parseDdProgidEpisodeNum`, `formatDdProgidEpisodeNum`, `parseTitleNumbering`, `stripTitleSeason`, `DVB_GENRES`, `genreKey`, `genreOf` |
+| XMLTV | `escapeXml`, `escapeXmlText`, `escapeXmlAttribute`, `serializeChannel`, `serializeProgramme`, `writeXmltvStream`, `writeXmltvToFile`, `parseXmltvStream`, `parseXmltvFile`, `validateXmltv`, [`XmltvDate`](./xmltv.md#dates) and the [zone helpers](./xmltv.md#named-zones) |
+| Episode numbers, genres, countries | `parseXmltvNsEpisodeNum`, `formatXmltvNsEpisodeNum`, `parseOnscreenEpisodeNum`, `formatOnscreenEpisodeNum`, `parseDdProgidEpisodeNum`, `formatDdProgidEpisodeNum`, `parseTitleNumbering`, `stripTitleSeason`, `DVB_GENRES`, `genreKey`, `genreOf`, `countryCode` |
 | Output profiles | `OUTPUT_PROFILE_NAMES`, `OUTPUT_PROFILES`, `resolveProfile` |
 | M3U | `parseM3uStream`, `parseM3uFile`, `parseM3uString`, `serializeM3uEntry`, `serializeM3uHeader`, `writeM3uStream`, `writeM3uToFile`, `M3uParseStream`, `M3uSerializeStream` |
 | Channels | `parseChannelsXml`, `serializeChannelsXml`, `serializeChannelsXmlEntry`, `matchChannels`, `timeshiftOf`, `timeshiftName` |
-| Cache | `CacheManager`, `CODECS`, `toRecord`, `fromRecord`, `FsCacheDriver`, `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`, `isStale`, `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES` |
-| Grabber | `grab`, `defineSiteConfig`, `defineStreamSiteConfig`, `defineXmltvSite`, `defineM3uSite`, `defineXtreamSite`, `defineSchedulesDirectSite`, `schedulesDirectAccount`, `defineCommandSite`, `defineTvGrabCommandSite`, `resolveChannels`, `resolveSites`, `channelsFromM3u`, `channelsFromChannelsXml`, `guideUrlsFromM3u`, `xtreamChannelExtras`, `xtreamProgrammeExtras`, `schedulesDirectChannelExtras`, `schedulesDirectProgrammeExtras`, `SCHEDULES_DIRECT_CHANNEL_ID`, `channelElement`, `siteHttp`, `kyWith`, `sitePacing`, `retryAfterMs`, `isUnchanged`, `UnchangedError` |
+| Cache | `CacheManager`, `CODECS`, `fromRecord`, `FsCacheDriver`, `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`, `isStale`, `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES` |
+| Grabber | `grab`, `defineSiteConfig`, `defineStreamSiteConfig`, `defineXmltvSite`, `defineM3uSite`, `defineXtreamSite`, `defineSchedulesDirectSite`, `schedulesDirectAccount`, `defineCommandSite`, `defineTvGrabCommandSite`, `defineGridSite`, `resolveChannels`, `resolveSites`, `channelsFromM3u`, `channelsFromChannelsXml`, `guideUrlsFromM3u`, `xtreamChannelExtras`, `xtreamProgrammeExtras`, `schedulesDirectChannelExtras`, `schedulesDirectProgrammeExtras`, `SCHEDULES_DIRECT_CHANNEL_ID`, `channelElement`, `siteHttp`, `kyWith`, `sitePacing`, `retryAfterMs`, `isUnchanged`, `UnchangedError` |
 | Site state | `SiteStateHandle`, `StateKey`, `TrackedMap`, `channelsMaxAgeMs`, `DEFAULT_CHANNELS_MAX_AGE_DAYS` — see [what a site remembers](#what-a-site-remembers-between-runs) |
 | Selection | `channelSelection`, `unmatched` — what `channels` means once `derived` is taken into account, and what it asked for that nothing produced |
 | Merge | `mergeProgrammes`, `mergeProgrammeLists`, `mergeInto`, `backfillInto`, `resolveMatch`, `normalizeTitle`, `titlesMatch`, `DEFAULT_MATCH`, `resolveUnion`, `ResolvedUnion`, `DEFAULT_UNION`, `generateGuide`, `writeGuide`, `defaultChannelInfo` |
@@ -761,11 +814,12 @@ class its serializer throws, whose module imports nothing. Full detail in
 - **Parse** — `parseXmltvFile`, `parseXmltvStream`, `parseXmltvString`*, `XmltvParseStream`*
 - **Serialize** — `writeXmltvStream`, `writeXmltvToFile`, `serializeChannel`, `serializeProgramme`, `serializeDocumentHeader`*, `serializeDocumentFooter`*, `serializeProcessingInstruction`*, `XmltvSerializeStream`*
 - **Builders*** — `ProgrammeBuilder`, `ChannelBuilder`, `XmltvDocumentBuilder`
-- **Dates** — `parseXmltvDate`, `formatXmltvDate`, `xmltvDate`, `getXmltvOffset`, `setXmltvOffset`, `getXmltvPrecision`, `setXmltvPrecision`, `XMLTV_OFFSET`, `XMLTV_PRECISION`, `XmltvDateError`
-- **Zones** — `zonedXmltvDate`, `xmltvZone`, `setXmltvZone`, `xmltvZoneOffset` — see [named zones](./xmltv.md#named-zones)
+- **Dates** — `XmltvDate`, made by its statics `parse`, `from` and `zoned` and written by `format`, and `XmltvDateError`
+- **Zones** — `xmltvZone`, `xmltvZoneOffset`, with `XmltvDate.zoned` and a date's `inZone` — see [named zones](./xmltv.md#named-zones)
 - **Episode numbers** — `parseXmltvNsEpisodeNum`, `formatXmltvNsEpisodeNum`, `parseOnscreenEpisodeNum`, `formatOnscreenEpisodeNum`, `parseDdProgidEpisodeNum`, `formatDdProgidEpisodeNum` — see [episode numbers](./xmltv.md#episode-numbers)
 - **Numbering in titles** — `parseTitleNumbering`, `stripTitleSeason` — see [numbering in titles](./xmltv.md#numbering-in-titles)
 - **Genres** — `DVB_GENRES`, `genreOf`, and `genreKey`, the folding `genreOf` matches by — see [genres](./xmltv.md#genres)
+- **Countries** — `countryCode`, a code or a name in the languages asked as its ISO 3166-1 code — see [countries](./xmltv.md#countries)
 - **Output profiles** — `OUTPUT_PROFILES`, `OUTPUT_PROFILE_NAMES`, `resolveProfile` — see [output profiles](./configuration.md#output-profiles)
 - **Validate** — `validateXmltv` — see [validating a guide](./configuration.md#validating-a-guide)
 - **Other** — `escapeXml` and the two named forms it takes its rule from, `escapeXmlText` and `escapeXmlAttribute` — text escapes `&`, `<` and `>`, an attribute those and `"`; `escapeXml(value, quotes)` says which quotes would end the value where it is going
@@ -809,8 +863,8 @@ M3U one above.
 
 `CacheManager`, the drivers `FsNdjsonCacheDriver`, `FsXmltvCacheDriver`,
 `MemoryCacheDriver`* and `NoCacheDriver`* with the abstract `FsCacheDriver` the
-file ones build on, the codecs a driver names in `CODECS` and the `toRecord` /
-`fromRecord` pair they build on, `CorruptEntryError`, `CACHE_SCHEMA`*, `STATE_SCHEMA`*, `isStale`,
+file ones build on, the codecs a driver names in `CODECS` and the `fromRecord`
+they read a record back with, `CorruptEntryError`, `CACHE_SCHEMA`*, `STATE_SCHEMA`*, `isStale`,
 `DEFAULT_STALENESS`, `CACHE_DRIVER_NAMES`, and the `CacheStore` / `CacheDriver` /
 `CacheManagerOptions` / `FsCacheDriverOptions` / `CacheCodec` / `CodecName` /
 `ChannelDayKey` / `CachedKey` / `CacheListOptions` / `Inspected` / `Unusable` / `CacheEntryMeta` / `StoredEntryMeta` / `StoredProgramme` /
@@ -949,14 +1003,17 @@ What an entry's bytes are is the driver's **`codec`**, and naming one of
 
 A record is a programme as a plain object whose dates are XMLTV strings, so
 neither the offset the source wrote them in nor how precise it was is lost
-through `JSON.stringify`. A name is also what a site in a [thread of its
-own](./configuration.md#sites-in-threads-of-their-own) can be handed: the
-thread encodes its channel-day with the same codec and sends the bytes over,
-and the main thread only stamps and saves them.
+through `JSON.stringify`. An `'xmltv'` entry is a document other programs read
+too, so each of its times says an offset: one the source gave none comes back
+as `+0000`, its `offset` `0` rather than `null`. A name is also what a site in a
+[thread of its own](./configuration.md#sites-in-threads-of-their-own) can be
+handed: the thread encodes its channel-day with the same codec and sends the
+bytes over, and the main thread only stamps and saves them.
 
 A driver that keeps something none of these make — fewer fields, a format of
 its own — brings a **`CacheCodec`** instead, an object with `encode(programmes)`
-and `decode(body, meta)`; `toRecord` and `fromRecord` are there to build one on. It
+and `decode(body, meta)`. `JSON.stringify` makes a programme a record, each date
+in its XMLTV form, and `fromRecord` makes one a programme again. It
 runs on the main thread only, since a thread cannot be handed code: a site in a
 thread sends its programmes, and the manager encodes them there.
 
@@ -998,7 +1055,7 @@ const gzipped: CacheCodec = {
 The codecs of `CODECS` throw it for what their parser cannot read — JSON that
 is not JSON, a date that is no date, a document that is not XMLTV — with the
 parser's error as its `cause`, and for a programme count other than the meta's:
-they give back exactly what they were given. Anything else they throw is a
+they give back every programme they were given. Anything else they throw is a
 fault of this package's, and thrown as it is. Each takes the meta now, and
 throws where before the `json` one answered `[]` and the other two threw the
 parser's error itself. A codec of a driver's own may give back other than it
@@ -1016,9 +1073,10 @@ the bytes, rather than writing them out, keeps a copy of the view:
 
 Before 0.7.0 a driver said what it keeps by extending `CacheDriverBase` and
 overriding `toStored` / `fromStored`, with `toRecord` / `fromRecord` beneath
-them, and its `read` and `write` passed whatever those made. All four are gone,
-and `toRecord` / `fromRecord` are plain functions now: a driver keeps bytes, and
-its codec says what they are.
+them, and its `read` and `write` passed whatever those made. All four are gone:
+a driver keeps bytes, and its codec says what they are. `fromRecord` is a plain
+function now; `toRecord` went in 0.10, since `JSON.stringify` makes the same
+record of a programme whose dates are `XmltvDate`s.
 
 ### What an entry says about itself
 
@@ -1052,7 +1110,7 @@ already refused never reaches it.
 
 `warn(message, key)` on `CacheManager` is where it says it removed an entry
 whose codec said it was damaged — a line cut short, an edit — so the day is
-missing from anything built from the cache until the next run grabs it again.
+missing from anything built from the cache until the next run that covers it.
 Only that: an entry removed for a schema this version does not read, or by
 `invalidate`, is what an upgrade or a config asked for. A run passes it on as a
 `site:warning` of the site whose day it was, whether a grab came across it or a
@@ -1113,10 +1171,12 @@ before asking the cache for anything. Which is why a driver needs no `initialize
 of its own to go with `close`: nothing is ever handed a driver that is not ready,
 because it was built by something that could wait.
 
-A `build` asks the config for one cache and hands it to both halves, so a driver
-that opens a database opens it once and `driver: 'memory'` is enough to build a
-whole guide without touching disk. Two commands cannot share that, though: `epg
-grab` and then `epg merge` are two processes, and the second finds nothing.
+A `build`, which a `tv_grab_*` program runs too, asks the config for one cache
+and hands it to both halves, so a driver that opens a database opens it once and
+`driver: 'memory'` is enough to build a guide without touching disk, though it
+never has [the day before the window](./configuration.md#across-the-day-boundary).
+Two commands cannot share that: `epg grab` and then `epg merge` are two
+processes, and the second finds nothing.
 
 `new FsNdjsonCacheDriver({ dir, signal? })` — the format is the driver, and the
 signal belongs to it rather than to each call, since a driver belongs to one
@@ -1172,7 +1232,7 @@ cannot tell which it is serving.
 
 `grab`, `defineSiteConfig`, `defineStreamSiteConfig`, `defineXmltvSite`,
 `defineM3uSite`, `defineXtreamSite`, `defineCommandSite`,
-`defineTvGrabCommandSite`, `runCommand`*, `splitXmltvDocument`*,
+`defineTvGrabCommandSite`, `defineGridSite`, `runCommand`*, `splitXmltvDocument`*,
 `streamBytes`*, `documentBytes`*, `dayOf`*, `asGrabberChannel`*,
 `xmltvChannelInfo`*, `defineSchedulesDirectSite`, `schedulesDirectAccount`,
 `SCHEDULES_DIRECT_CHANNEL_ID`, `resolveChannels`, `resolveSites`,
@@ -1211,7 +1271,12 @@ One site's list failing rejects the whole call unless `failed(site, error)`
 says what to do with that site instead: answer a site to use in its place, or
 `undefined` to leave it out. `build`, `runGrab`, `serve` and the merge all pass
 one, so one source down costs that source and nothing else; a cancelled run
-rejects either way. Settling the lists and then grabbing, as `build` does — and
+rejects either way. A list that was fetched but could not be saved is no failure
+there: it is used, with a warning. A `build` or `runGrab` that settled it saves
+it again in the site's own turn, and fails the site where it still cannot be;
+after a `resolveSites` of your own, the next run fetches it again.
+
+Settling the lists and then grabbing, as `build` does — and
 `runGrab` too, whenever it has a selection (`channels`) or a `cover` that
 narrows — hand what failed to `grab` as `failedSites: [{ site, error }]`: each
 is reported and counted as a list that failed in the grab's own hands —
@@ -1362,7 +1427,8 @@ channels](./configuration.md#derived-channels).
 `serveGuide`, `createGuideHandler`, `grabEvery`, `outputFingerprint`*, the
 `GuideServer` / `ServeOptions` / `EpgServeConfig` / `GuideListening` /
 `GuideHandler` / `GuideHandlerOptions` / `GuideRequest` / `GuideRoute` /
-`GuideAnswer` / `GuideHealth` / `Replying` / `ReplyingRequest` / `NextGrab` /
+`GuideAnswer` / `GuideHealth` / `GuideProgrammesQuery` / `GuideChannelProgrammes` /
+`Replying` / `ReplyingRequest` / `NextGrab` /
 `GrabEveryOptions` / `GrabScheduleContext` / `GuideCached` types, with
 `DEFAULT_SERVE_PORT`*, `DEFAULT_SERVE_HOST`*, `DEFAULT_SERVE_PATH`*,
 `DEFAULT_HEALTH_PATH`*, `DEFAULT_REVALIDATE_MS`*, `DEFAULT_KEEP_ALIVE_MS`* and

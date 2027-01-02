@@ -82,7 +82,7 @@ function breaksLine(value: string): boolean {
 const BAD_ATTRIBUTE_NAME = /^$|[\s="',]/;
 
 /**
- * ` key="value"` for each attribute, in the order the record holds them, each
+ * ` key="value"` for each attribute, in the order the map holds them, each
  * with the space that separates it from what came before.
  *
  * Always quoted, even for a value that arrived unquoted. A quoted value is what
@@ -97,28 +97,28 @@ const BAD_ATTRIBUTE_NAME = /^$|[\s="',]/;
  * strings none), and writing one regardless produces a line that parses as
  * something else entirely.
  */
-function attributes(record: Map<string, string>, on: string): string {
+function attributes(on: M3uHeader | M3uEntry): string {
   let out = '';
 
   // Destructured straight off the Map's iterator, which measured as quick as
   // `keys()` plus a `get()` per attribute and reads better. Both are well
   // ahead of the `Object.keys`/`Object.entries` walk a record needed.
-  for (const [name, value] of record) {
+  for (const [name, value] of on.attributes) {
     if (BAD_ATTRIBUTE_NAME.test(name)) {
       throw new TypeError(
-        `Invalid M3U attribute name ${JSON.stringify(name)} on ${on}: must be non-empty and free of whitespace and ="',`,
+        `Invalid M3U attribute name ${JSON.stringify(name)} on ${where(on)}: must be non-empty and free of whitespace and ="',`,
       );
     }
 
     if (value.includes('"')) {
       throw new TypeError(
-        `Invalid M3U attribute ${name} on ${on}: a value cannot contain a double quote, and this format has no way to escape one`,
+        `Invalid M3U attribute ${name} on ${where(on)}: a value cannot contain a double quote, and this format has no way to escape one`,
       );
     }
 
     if (breaksLine(value)) {
       throw new TypeError(
-        `Invalid M3U attribute ${name} on ${on}: a value cannot contain a line break`,
+        `Invalid M3U attribute ${name} on ${where(on)}: a value cannot contain a line break`,
       );
     }
 
@@ -128,9 +128,14 @@ function attributes(record: Map<string, string>, on: string): string {
   return out;
 }
 
+/** Where a bad attribute was, for the error that refuses it. */
+function where(on: M3uHeader | M3uEntry): string {
+  return 'duration' in on ? `the entry ${JSON.stringify(on.name)}` : 'the #EXTM3U line';
+}
+
 /** The `#EXTM3U` line, with whatever the header carries. */
 export function serializeM3uHeader(header?: M3uHeader, options?: M3uSerializeOptions): string {
-  return `#EXTM3U${header ? attributes(header.attributes, 'the #EXTM3U line') : ''}${options?.eol ?? '\n'}`;
+  return `#EXTM3U${header ? attributes(header) : ''}${options?.eol ?? '\n'}`;
 }
 
 /**
@@ -181,7 +186,7 @@ export function serializeM3uEntry(entry: M3uEntry, options?: M3uSerializeOptions
   // since the comma that ends the attribute list is what introduces it.
   let out = `#EXTINF:${entry.duration}`;
 
-  out += attributes(entry.attributes, `the entry ${JSON.stringify(entry.name)}`);
+  out += attributes(entry);
   out += `,${entry.name}${eol}`;
 
   for (const directive of entry.directives ?? []) {
@@ -209,17 +214,34 @@ export async function* writeM3uStream(
   options?: M3uWriteOptions,
 ): AsyncGenerator<string> {
   const highWaterMark = options?.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
+  const { entries } = input;
   let pending = serializeM3uHeader(input.header, options);
 
-  for await (const entry of input.entries) {
+  /** Write one more, and say whether that makes a chunk. */
+  const add = (entry: M3uEntry): boolean => {
     // Between entries, which is as often as a playlist gives the chance.
     options?.signal?.throwIfAborted();
 
     pending += serializeM3uEntry(entry, options);
 
-    if (pending.length >= highWaterMark) {
-      yield pending;
-      pending = '';
+    return pending.length >= highWaterMark;
+  };
+
+  if (Symbol.asyncIterator in entries) {
+    for await (const entry of entries) {
+      if (add(entry)) {
+        yield pending;
+        pending = '';
+      }
+    }
+  } else {
+    // A list in hand has nothing to wait for, and waiting for each of its
+    // entries all the same costs half as much as writing them does.
+    for (const entry of entries) {
+      if (add(entry)) {
+        yield pending;
+        pending = '';
+      }
     }
   }
 
@@ -283,6 +305,7 @@ export interface M3uSerializeStream {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class M3uSerializeStream extends Transform {
   readonly #options: M3uSerializeStreamOptions | undefined;
   /** Base attributes accumulated from `header` events (the option wins). */

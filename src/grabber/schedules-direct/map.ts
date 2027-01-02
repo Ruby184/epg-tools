@@ -479,20 +479,18 @@ function people(entries: WirePerson[] | undefined): SchedulesDirectPerson[] {
     return [];
   }
 
-  return (
-    entries
-      .filter((entry) => (entry.name ?? '') !== '')
-      // `billingOrder` is a zero-padded string, so it sorts correctly as text —
-      // but only while the padding holds, and a missing one must not come first.
-      .toSorted((left, right) =>
-        (left.billingOrder ?? '99').localeCompare(right.billingOrder ?? '99'),
-      )
-      .map((entry) => ({
-        name: entry.name!,
-        ...(entry.role === undefined ? {} : { role: entry.role }),
-        ...(entry.characterName === undefined ? {} : { characterName: entry.characterName }),
-      }))
-  );
+  return entries
+    .filter((entry) => (entry.name ?? '') !== '')
+    // `billingOrder` is a zero-padded string, so it sorts correctly as text —
+    // but only while the padding holds, and a missing one must not come first.
+    .toSorted((left, right) =>
+      (left.billingOrder ?? '99').localeCompare(right.billingOrder ?? '99'),
+    )
+    .map((entry) => ({
+      name: entry.name!,
+      ...(entry.role === undefined ? {} : { role: entry.role }),
+      ...(entry.characterName === undefined ? {} : { characterName: entry.characterName }),
+    }));
 }
 
 /** What an `audioProperties` entry has to say about subtitling. */

@@ -137,19 +137,20 @@ export class M3uTag {
    * branch below — so the whole difference is where an *unquoted* value stops.
    */
   attributes(options?: M3uAttributeOptions): Map<string, string> {
+    const v = this.value;
     const into = new Map<string, string>();
-    const to = options?.to ?? this.value.length;
+    const to = options?.to ?? v.length;
     const separator = options?.separator === ',' ? COMMA : NO_SEPARATOR;
     let at = options?.from ?? 0;
 
     while (at < to) {
-      while (at < to && WS_TABLE[this.value.charCodeAt(at)]) {
+      while (at < to && WS_TABLE[v.charCodeAt(at)]) {
         at++;
       }
 
       const nameFrom = at;
 
-      while (at < to && NAME_TABLE[this.value.charCodeAt(at)]) {
+      while (at < to && NAME_TABLE[v.charCodeAt(at)]) {
         at++;
       }
 
@@ -159,57 +160,46 @@ export class M3uTag {
         continue;
       }
 
-      const name = this.value.slice(nameFrom, at);
+      const name = v.slice(nameFrom, at);
 
-      while (at < to && WS_TABLE[this.value.charCodeAt(at)]) {
+      while (at < to && WS_TABLE[v.charCodeAt(at)]) {
         at++;
       }
 
-      if (this.value.charCodeAt(at) !== EQ) {
-        // A bare word with no this.value. Not an attribute, and not worth a warning
+      if (v.charCodeAt(at) !== EQ) {
+        // A bare word with no value. Not an attribute, and not worth a warning
         // in a format where free text begins a few characters later.
         continue;
       }
 
       at++;
 
-      while (at < to && WS_TABLE[this.value.charCodeAt(at)]) {
+      while (at < to && WS_TABLE[v.charCodeAt(at)]) {
         at++;
       }
 
-      if (this.value.charCodeAt(at) === QUOT) {
-        const openedAt = at;
+      if (v.charCodeAt(at) === QUOT) {
+        const openedAt = at++;
+        const close = v.indexOf('"', at);
 
-        at++;
-
-        const valueFrom = at;
-
-        while (at < to && this.value.charCodeAt(at) !== QUOT) {
-          at++;
-        }
-
-        into.set(name, this.value.slice(valueFrom, at));
-
-        if (at >= to) {
+        if (close === -1 || close >= to) {
           // Opened and never closed: what was read is kept, and a caller with
-          // warnings to report is told where the quote that opened it was. The
-          // loop ends here too, so this happens at most once.
+          // warnings to report is told where the quote that opened it was.
+          into.set(name, v.slice(at, to));
           options?.onUnterminated?.(openedAt);
-        } else {
-          at++;
+          break;
         }
+
+        into.set(name, v.slice(at, close));
+        at = close + 1;
       } else {
         const valueFrom = at;
 
-        while (
-          at < to &&
-          !WS_TABLE[this.value.charCodeAt(at)] &&
-          this.value.charCodeAt(at) !== separator
-        ) {
+        while (at < to && !WS_TABLE[v.charCodeAt(at)] && v.charCodeAt(at) !== separator) {
           at++;
         }
 
-        into.set(name, this.value.slice(valueFrom, at));
+        into.set(name, v.slice(valueFrom, at));
       }
     }
 
@@ -328,17 +318,17 @@ export class M3uScanner<TEvent> {
 
     // Still throwing away a line that ran past the bound. Nothing in it is
     // parsed, including a newline's worth of it that may have been counted
-    // already — the line is over when its newline turns up.
+    // already — the line is over when its newline turns up, or the playlist ends.
     if (this.#skipping) {
       const ends = buf.indexOf('\n');
 
-      if (ends === -1) {
+      if (ends === -1 && !final) {
         return '';
       }
 
       this.#skipping = false;
       this.#line++;
-      at = ends + 1;
+      at = ends === -1 ? buf.length : ends + 1;
     }
 
     while (true) {

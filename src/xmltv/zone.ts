@@ -14,7 +14,6 @@
  * historical changes included.
  */
 
-import { daysInMonth, keepXmltvOffset, setXmltvPrecision, XmltvDateError } from './date.js';
 import type { XmltvDate } from './date.js';
 
 const MINUTE = 60_000;
@@ -35,7 +34,8 @@ function formatterFor(timeZone: string): Intl.DateTimeFormat {
   if (formatter === undefined) {
     try {
       formatter = new Intl.DateTimeFormat('en-US', {
-        timeZone,
+        // As text: `undefined`, a zone left out, would be read as this machine's.
+        timeZone: String(timeZone),
         // `h23` rather than `hour12: false`, which leaves midnight as hour 24 in
         // some locales — and would put every midnight programme a day early.
         hourCycle: 'h23',
@@ -208,7 +208,7 @@ function wallOf(timeZone: string, instant: number): number {
  * zones carried before standard time was adopted are not something a guide can
  * express, and no listing is from 1880 anyway.
  */
-export function xmltvZoneOffset(timeZone: string, at: Date = new Date()): number {
+export function xmltvZoneOffset(timeZone: string, at: Date | XmltvDate = new Date()): number {
   return offsetAt(timeZone, at.getTime());
 }
 
@@ -228,7 +228,7 @@ export function xmltvZoneOffset(timeZone: string, at: Date = new Date()): number
  * twice answers to it either way — which is how a first attempt at this returned
  * the second 02:30 of the night rather than the first.
  */
-function resolve(wall: number, timeZone: string): { instant: number; offset: number } {
+export function resolveWall(wall: number, timeZone: string): { instant: number; offset: number } {
   const before = offsetAt(timeZone, wall - DAY);
   const after = offsetAt(timeZone, wall + DAY);
 
@@ -263,22 +263,22 @@ function resolve(wall: number, timeZone: string): { instant: number; offset: num
 
 /**
  * What a named zone is worth at a given moment, for
- * {@link parseXmltvDate}'s timezone map.
+ * {@link XmltvDate.parse}'s timezone map.
  *
  * Sources write the ambiguous ones: a guide stamped `CET` in July means `+0200`
  * and the same guide in January means `+0100`, which no fixed number can say.
  *
  * ```ts
- * parseXmltvDate('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') });
+ * XmltvDate.parse('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') });
  * ```
  *
  * It takes the wall clock the digits spell out and answers with the offset that
- * turns them into the right instant — the same reading {@link zonedXmltvDate}
+ * turns them into the right instant — the same reading {@link XmltvDate.zoned}
  * does, so a source whose datetimes are named in one place and bare in another
  * comes out to the same moment either way.
  *
  * Those two agree on the instant always, and on the digits except for an hour
- * the clocks skipped, which cannot be written down twice: `zonedXmltvDate` moves
+ * the clocks skipped, which cannot be written down twice: `XmltvDate.zoned` moves
  * such a time past the gap, where a parsed one keeps the digits it was given and
  * takes the offset from before the change. `20260329023000 CET` and
  * `202603290330 +0200` are the same moment written two ways, and a guide built
@@ -286,99 +286,5 @@ function resolve(wall: number, timeZone: string): { instant: number; offset: num
  */
 export function xmltvZone(timeZone: string): (wall: Date) => number {
   return (wall) =>
-    Math.round((wall.getTime() - resolve(wall.getTime(), timeZone).instant) / MINUTE);
-}
-
-/**
- * How much of a local time was given: `2026`, `2026-07`, … down to the second,
- * with or without separators.
- *
- * The same digit counts XMLTV uses for precision, so a source that says only
- * `2026-07-17 20:00` is written back out as `202607172000` rather than gaining a
- * `:00` it never claimed.
- */
-const LOCAL = /^(\d{4})(?:-?(\d{2})(?:-?(\d{2})(?:[T ]?(\d{2})(?::?(\d{2})(?::?(\d{2}))?)?)?)?)?$/;
-
-/**
- * A wall-clock time in a named zone, as a `Date` that knows the offset it was
- * written in.
- *
- * ```ts
- * zonedXmltvDate('2026-07-17 20:00', 'Europe/Bratislava'); // 18:00Z, +0200
- * zonedXmltvDate('20261225183000', 'Europe/Bratislava'); // 17:30Z, +0100
- * ```
- *
- * The instant is what the guide is built and merged from; the offset is what it
- * is written with, so a listing reads as the source published it — which is what
- * XMLTV carries an offset for at all.
- *
- * Takes the XMLTV digit form or the ISO-ish one, truncated anywhere from the
- * year down. What it will not take is a time that already carries an offset:
- * something ending `+0200` or `Z` needs no zone to interpret it, and passing
- * both is a mistake worth hearing about rather than a preference to resolve.
- * {@link parseXmltvDate} is for those.
- */
-export function zonedXmltvDate(local: string, timeZone: string): XmltvDate {
-  const fields = LOCAL.exec(local.trim());
-
-  if (fields === null) {
-    throw new XmltvDateError(
-      local,
-      'expected a local datetime with no offset, such as "2026-07-17 20:00"',
-      0,
-    );
-  }
-
-  const [, year, month, day, hour, minute, second] = fields;
-  const fieldsGiven = [year, month, day, hour, minute, second].filter(
-    (field) => field !== undefined,
-  );
-  const numbers = fieldsGiven.map(Number);
-  const [y, mo = 1, d = 1, h = 0, mi = 0, sec = 0] = numbers;
-
-  // Checked before the date is built rather than read back out of it, because
-  // `Date.UTC` rolls anything out of range into something valid-looking and says
-  // nothing: month 13 becomes January of the next year, 31 April becomes 1 May,
-  // and a year of `0099` becomes 1999.
-  if (
-    y! < 100 ||
-    mo < 1 ||
-    mo > 12 ||
-    d < 1 ||
-    d > daysInMonth(y!, mo) ||
-    h > 23 ||
-    mi > 59 ||
-    sec > 59
-  ) {
-    throw new XmltvDateError(local, 'expected a real date', 0);
-  }
-
-  const wall = Date.UTC(y!, mo - 1, d, h, mi, sec);
-  const { instant, offset } = resolve(wall, timeZone);
-  const date = new Date(instant);
-
-  // Kept even at zero: the zone was named, which a builder tells apart from an
-  // instant that came with nothing to say about how to write it.
-  keepXmltvOffset(date, offset);
-  // Four digits for the year and two for each field after it, which is how the
-  // rest of this module counts precision.
-  setXmltvPrecision(date, fieldsGiven.length * 2 + 2);
-
-  return date as XmltvDate;
-}
-
-/**
- * The same instant, written in a zone.
- *
- * For a source that gives an instant rather than a wall clock — an epoch
- * timestamp, an ISO string in UTC — where the guide should still read locally.
- * Nothing about *when* changes; what changes is the offset it is rendered in,
- * and with it the digits a reader sees.
- *
- * ```ts
- * setXmltvZone(new Date('2026-07-17T18:00:00Z'), 'Europe/Bratislava'); // 20:00 +0200
- * ```
- */
-export function setXmltvZone(date: Date, timeZone: string): Date {
-  return keepXmltvOffset(date, xmltvZoneOffset(timeZone, date));
+    Math.round((wall.getTime() - resolveWall(wall.getTime(), timeZone).instant) / MINUTE);
 }

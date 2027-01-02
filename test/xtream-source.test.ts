@@ -193,12 +193,41 @@ describe('defineXtreamSite', () => {
   });
 
   it('reads the panel`s own offset out of the listing, rather than guessing', async () => {
-    const xml = await guide(await panel());
+    // Not out of the zone the panel names, which is for a listing with no clock.
+    const xml = await guide(await panel({ profile: { server_info: { timezone: 'UTC' } } }));
 
     // `start` is wall clock and `start_timestamp` is the same instant in epoch
     // seconds, so their difference is the offset — +0200 here.
     expect(xml).toContain('start="20260906200000 +0200"');
     expect(xml).toContain('stop="20260906210000 +0200"');
+  });
+
+  it('writes a panel on UTC as the panel does, whatever zone the run is in', async () => {
+    const at = Date.parse(`${DAY}T18:00:00Z`) / 1000;
+    const source = await panel({
+      listings: () => ({
+        epg_listings: [
+          listing(`${DAY}T18:00:00`, `${DAY}T19:00:00`, 'News', {
+            start_timestamp: String(at),
+            stop_timestamp: String(at + 3600),
+          }),
+        ],
+      }),
+    });
+    const cache = store();
+
+    await grab([site(source.url)], { cache, now: NOW, timeZone: 'Europe/Bratislava' });
+
+    const [news] = (await cache.read({
+      site: 'panel.example',
+      channelId: 'jednotka.sk',
+      day: DAY,
+    }))!;
+
+    expect([news!.start.text, news!.stop!.text]).toEqual([
+      '20260906180000 +0000',
+      '20260906190000 +0000',
+    ]);
   });
 
   it('maps a channel onto the DTD where it can', async () => {
@@ -305,6 +334,37 @@ describe('defineXtreamSite', () => {
     expect(xml).toContain('Kept');
     expect(xml).not.toContain('Dropped');
     expect(xml).not.toContain('Zero');
+  });
+
+  it('leaves out a time that is none, and nothing else of the channel', async () => {
+    const at = (hour: number) => Date.parse(`${DAY}T${hour}:00:00Z`) / 1000;
+    const source = await panel({
+      listings: () => ({
+        epg_listings: [
+          listing(`${DAY}T18:00:00`, `${DAY}T19:00:00`, 'News'),
+          // Milliseconds where seconds belong, as a start and as a stop.
+          listing(`${DAY}T19:00:00`, `${DAY}T20:00:00`, 'Never', {
+            start_timestamp: String(at(17) * 1000),
+          }),
+          listing(`${DAY}T20:00:00`, `${DAY}T21:00:00`, 'Film', {
+            stop_timestamp: String(at(19) * 1000),
+          }),
+          // And the end of time, for one that has no end.
+          listing(`${DAY}T22:00:00`, `${DAY}T23:00:00`, 'Night', {
+            stop_timestamp: '253402300799',
+          }),
+          // Seconds, few as they are, and no year and month: there is no 60th.
+          listing(`${DAY}T23:00:00`, `${DAY}T23:30:00`, 'Late', { stop_timestamp: '360060' }),
+        ],
+      }),
+    });
+
+    expect((await guide(source)).match(/<title[^>]*>[^<]*/g)).toEqual([
+      '<title lang="sk">News',
+      '<title lang="sk">Film',
+      '<title lang="sk">Night',
+      '<title lang="sk">Late',
+    ]);
   });
 
   it('falls back to the stream id when the panel names no epg id', async () => {

@@ -3,11 +3,11 @@ import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { getDefaultHighWaterMark, Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { GrabberError } from '../core/error.js';
 import { escapeXmlAttribute, escapeXmlText } from './escape.js';
-import { formatXmltvDate } from './date.js';
-import { pick, resolveProfile } from './profile.js';
-import type { DropRef, ProfileRef, ResolvedProfile } from './profile.js';
+import { XmltvDate } from './date.js';
+import type { ProfileRef } from './profile.js';
+import { keepFrom, shapeChannel, shapeProgramme, shapingOf, type Shaping } from './shape.js';
+import { absoluteUrl, resolvedBase } from './url.js';
 import type {
   XmltvProcessingInstruction,
   XmltvProcessingInstructionPosition,
@@ -17,7 +17,6 @@ import type {
   XmltvChannel,
   XmltvCredits,
   XmltvDocumentMeta,
-  XmltvEpisodeNum,
   XmltvExtraElement,
   XmltvIcon,
   XmltvImage,
@@ -199,21 +198,22 @@ interface Fmt {
   unit: string;
   nl: string;
   /**
-   * The extension policy. Not to be confused with `profile.keep`, which is
-   * about how many of a repeated DTD element go out; this one is about
-   * non-DTD attributes and elements.
+   * The extension policy, for the `<tv>` element's own attributes — which no
+   * shaping reaches. Not to be confused with `profile.keep`, which is about how
+   * many of a repeated DTD element go out.
    */
   keep: boolean | ExtensionFilter;
   /**
-   * {@link SerializeOptions.profile} resolved, `undefined` when there is none.
+   * {@link SerializeOptions.profile} and {@link SerializeOptions.extensions} as
+   * shaping — see `shape.ts` — `undefined` when there is nothing to shape.
    *
    * Declared as always-present-possibly-undefined rather than optional, and set
-   * unconditionally below, so every `Fmt` in a run has one shape. Making it
-   * optional cost ~10% on a guide that passes an empty profile: two hidden
+   * unconditionally below, so every `Fmt` in a run has one shape. Making the
+   * profile optional cost ~10% on a guide that passes an empty one: two hidden
    * classes turned `f.unit`, `f.nl` and `f.keep` polymorphic in the hottest
    * loop this package has.
    */
-  profile: ResolvedProfile | undefined;
+  shaping: Shaping | undefined;
   /**
    * {@link SerializeOptions.baseUrl}, parsed once — and declared the same way
    * `profile` is, for the same reason: one hidden class.
@@ -221,306 +221,109 @@ interface Fmt {
   baseUrl: URL | undefined;
 }
 
-/** Shared, so nothing is allocated for an element that is absent or dropped. */
+/** Shared, so nothing is allocated for an element that is absent. */
 const NONE: readonly never[] = [];
-
-/**
- * Whether an element at this path is written at all.
- *
- * One property load and, at most, one `Set.has` on a literal string. The
- * `profile?.drop === undefined` guard is what keeps an unprofiled document
- * from paying for any of this.
- */
-function kept(f: Fmt, path: string): boolean {
-  return f.profile?.drop === undefined || !f.profile.drop.has(path);
-}
-
-/**
- * The elements at this path that survive `OutputProfile`'s `drop` and `keep`, in the order they should be written.
- *
- * Hands back the caller's own array when no profile has an opinion, so a
- * document that is not being shaped copies nothing.
- */
-function chosen<T>(f: Fmt, path: string, elements: readonly T[] | undefined): readonly T[] {
-  if (elements === undefined || !kept(f, path)) {
-    return NONE;
-  }
-
-  const rule = f.profile?.keep?.get(path);
-
-  return rule === undefined ? elements : pick(rule, elements);
-}
-
-/**
- * The predicate an allowlist resolves to, kept per array rather than per call.
- *
- * `makeFmt` runs once per element — `serializeChannel` and `serializeProgramme`
- * each call it — so building the `Set` there would rebuild it for every
- * programme in the guide. Weak, because the array is the caller's and the
- * options object it sits in may not outlive one call.
- */
-const ALLOWLISTS = new WeakMap<readonly string[], ExtensionFilter>();
-
-function keepFrom(extensions: SerializeOptions['extensions'] = true): boolean | ExtensionFilter {
-  if (typeof extensions === 'boolean' || typeof extensions === 'function') {
-    return extensions;
-  }
-
-  let filter = ALLOWLISTS.get(extensions);
-
-  if (filter === undefined) {
-    const names = new Set(extensions);
-
-    filter = ({ name }) => names.has(name);
-    ALLOWLISTS.set(extensions, filter);
-  }
-
-  return filter;
-}
 
 function makeFmt(options: SerializeOptions | undefined): Fmt {
   const indent = options?.indent;
   const unit = typeof indent === 'number' ? ' '.repeat(Math.max(0, indent)) : (indent ?? '');
-  const profile = options?.profile;
 
   return {
     unit,
     nl: unit === '' ? '' : '\n',
     keep: keepFrom(options?.extensions),
-    // Set either way, to keep one hidden class — see `Fmt.profile`.
-    // `resolveProfile` caches, so this is a lookup rather than a compile per
-    // element.
-    profile: profile === undefined ? undefined : resolveProfile(profile),
+    // Set either way, to keep one hidden class — see `Fmt.shaping`.
+    shaping: shapingOf(options),
     baseUrl: resolvedBase(options?.baseUrl),
   };
 }
 
-/** As `resolveProfile` keeps its compiled profiles: once per base, not per element. */
-const BASES = new Map<string, URL>();
-
-/**
- * How many parsed bases are kept.
- *
- * A guide has one base, and a process has a handful: this is a cache for the
- * element loop, not a store. The cap is what keeps it one — `epg serve` with
- * `baseUrl: true` hands over a `URL` precisely so that a `Host` header never
- * reaches this, and a bound here means a caller who does pass strings from
- * somewhere untrusted is wrong about the speed rather than about the memory.
- */
-const MAX_BASES = 64;
-
-/**
- * {@link SerializeOptions.baseUrl} as a `URL`.
- *
- * `makeFmt` runs once per element, so parsing the same base again for every
- * channel and every programme of a guide would be a url parsed a hundred
- * thousand times to arrive at the same answer — the reason the profile beside
- * it is compiled once too.
- *
- * A base that is not an absolute url **throws**, and here rather than at the
- * first picture: every other option shapes what a document says, while this one
- * quietly fails to, and a typo that left every url relative would be found by
- * reading the guide rather than by running it.
- */
-function resolvedBase(value: string | URL | undefined): URL | undefined {
-  if (value === undefined || value instanceof URL) {
-    // Already one: a caller that built it — `epg serve`, from the host that
-    // asked — has nothing to parse and nothing to be wrong about.
-    return value;
-  }
-
-  let held = BASES.get(value);
-
-  if (held === undefined) {
-    try {
-      held = new URL(value);
-    } catch {
-      throw new GrabberError(
-        `baseUrl must be an absolute url — "${value}" is not one. A relative base cannot make a relative url absolute.`,
-      );
-    }
-
-    if (BASES.size >= MAX_BASES) {
-      // The oldest, which a `Map` hands over first. One guide's base is used
-      // for every element of it, so the one being evicted is never the one in
-      // use.
-      BASES.delete(BASES.keys().next().value!);
-    }
-
-    BASES.set(value, held);
-  }
-
-  return held;
-}
-
-/**
- * A url that already says where it is — `https:`, `data:`, `mailto:`.
- *
- * Asked before `new URL` rather than left to it, which is the difference
- * between a base costing nothing on a guide whose urls are already absolute and
- * costing 1.6× on one: constructing a `URL` is the expense, and it is the same
- * expense whether or not there turns out to be anything to resolve.
- *
- * It also keeps the promise this makes more exactly than parsing would. `new
- * URL('https://cdn/x.png').href` normalises — a trailing slash on a bare
- * origin, percent-encoding, a lower-cased host — and a source's own url is
- * meant to come back as it came.
- *
- * A protocol-relative `//cdn/x.png` has no scheme, so it does not match and is
- * resolved, which is what it needs.
- */
-const ABSOLUTE = /^[a-z][\d+.a-z-]*:/i;
-
-/**
- * A picture's url, resolved against {@link SerializeOptions.baseUrl}.
- *
- * `URL` is what decides relative from absolute, since that is exactly what it
- * is for: `https://cdn/x.png` and a `data:` name where they are and come back
- * untouched, while `/logos/one.png` lands on the base.
- *
- * A protocol-relative `//cdn/x.png` keeps its host and takes the base's scheme,
- * which is what resolving it means — and the right answer for a document that
- * is read somewhere other than over the connection it was served on, where
- * "whatever scheme this page used" has no meaning at all.
- */
+/** A picture's url, resolved against {@link SerializeOptions.baseUrl} — see {@link absoluteUrl}. */
 function absolute(f: Fmt, src: string): string {
-  if (f.baseUrl === undefined || ABSOLUTE.test(src)) {
-    return src;
-  }
-
-  try {
-    return new URL(src, f.baseUrl).href;
-  } catch {
-    // The source's own url, not an option somebody typed: a picture nothing can
-    // parse is left as it came, the way a programme nothing can read is skipped
-    // rather than thrown over.
-    return src;
-  }
+  return absoluteUrl(src, f.baseUrl);
 }
 
 type AttrValue = string | number | undefined;
 
-function attrs(pairs: [string, AttrValue][]): string {
-  let out = '';
-
-  for (const [name, value] of pairs) {
-    // `null` is off the type, but a model built by hand or revived from JSON
-    // can carry one, and `String(null)` would write it out as `name="null"`.
-    if (value !== undefined && value !== null) {
-      out += ` ${name}="${escapeXmlAttribute(String(value))}"`;
-    }
-  }
-
-  return out;
+/** ` name="value"`, or nothing for a value that is not there. */
+function attr(name: string, value: AttrValue): string {
+  // `null` is off the type, but a model built by hand or revived from JSON
+  // can carry one, and `String(null)` would write it out as `name="null"`.
+  return value === undefined || value === null
+    ? ''
+    : ` ${name}="${escapeXmlAttribute(String(value))}"`;
 }
 
-/** One element; self-closing when `text` is undefined. */
-function element(
-  f: Fmt,
-  pad: string,
-  name: string,
-  attrPairs: [string, AttrValue][],
-  text?: string,
-): string {
-  const open = `${pad}<${name}${attrs(attrPairs)}`;
+/** One element, its attributes already written; self-closing when `text` is undefined. */
+function element(f: Fmt, pad: string, name: string, attributes: string, text?: string): string {
+  const open = `${pad}<${name}${attributes}`;
   return text === undefined
     ? `${open}/>${f.nl}`
     : `${open}>${escapeXmlText(text)}</${name}>${f.nl}`;
 }
 
-/** Every attribute of an extension element, which is kept whole or not at all. */
-function pairsOf(attributes: Record<string, string> | undefined): [string, AttrValue][] {
-  return attributes ? Object.entries(attributes) : [];
-}
-
 /**
- * The extension attributes of `on` that this document keeps.
- *
- * One of the two places extensions leave through, and so one of the two the
- * policy is applied in — `true` hands back what it was given, and `false`
- * allocates nothing at all.
+ * Every attribute of a record — an extension element's own, which is kept whole
+ * or not at all, and a shaped element's extension attributes, which shaping has
+ * already chosen.
  */
-function extraAttrPairs(
-  f: Fmt,
-  on: string,
-  extraAttributes: Record<string, string> | undefined,
-): [string, AttrValue][] {
-  const { keep } = f;
-
-  if (keep === false || extraAttributes === undefined) {
-    return [];
+function attrsOf(attributes: Record<string, string> | undefined): string {
+  if (!attributes) {
+    return '';
   }
 
-  const pairs = pairsOf(extraAttributes);
-
-  return keep === true ? pairs : pairs.filter(([name]) => keep({ kind: 'attribute', name, on }));
-}
-
-function textAttrPairs(f: Fmt, on: string, value: XmltvTextValue): [string, AttrValue][] {
-  return [['lang', value.lang], ...extraAttrPairs(f, on, value.extraAttributes)];
-}
-
-/**
- * `path` is given only for elements a profile may shape. `title` and
- * `display-name` are required by the DTD, so they are called without one and
- * cannot be touched. It is passed as a literal rather than built from `name`,
- * so nothing is concatenated per element written.
- */
-function langElements(
-  f: Fmt,
-  pad: string,
-  name: string,
-  values: XmltvTextValue[] | undefined,
-  path?: DropRef,
-): string {
   let out = '';
 
-  for (const value of path === undefined ? (values ?? []) : chosen(f, path, values)) {
-    out += element(f, pad, name, textAttrPairs(f, name, value), value.value);
+  // Its own keys, in the order `Object.entries` has them — not `for…in`, which
+  // would write what a record inherits too.
+  for (const name of Object.keys(attributes)) {
+    out += attr(name, attributes[name]);
   }
 
   return out;
 }
 
 /**
- * The `<episode-num>` entries to write: the profile's policy first — which
- * filters, orders, derives and normalises — then the count, so `keep` applies
- * to what survived rather than to what a source happened to send.
+ * The extension attributes of the `<tv>` element this document keeps — the one
+ * element no shaping reaches, since it is the document's own rather than a
+ * channel's or a programme's.
  */
-function episodeNumElements(
-  f: Fmt,
-  entries: XmltvEpisodeNum[] | undefined,
-): readonly XmltvEpisodeNum[] {
-  if (entries === undefined || !kept(f, 'programme/episode-num')) {
-    return NONE;
-  }
+function rootAttrs(f: Fmt, extraAttributes: Record<string, string> | undefined): string {
+  const { keep } = f;
 
-  const policy = f.profile?.episodeNum;
-  const shaped = policy === undefined ? entries : policy(entries);
-  const rule = f.profile?.keep?.get('programme/episode-num');
-
-  return rule === undefined ? shaped : pick(rule, shaped);
-}
-
-/**
- * `<category>`, which is the one text element a profile rewrites rather than
- * only selecting from — so it does not go through {@link langElements}.
- *
- * The rewrite runs first and the count after it, so `keep` counts distinct
- * genres rather than the source's spellings of them.
- */
-function categoryElements(f: Fmt, pad: string, values: XmltvTextValue[] | undefined): string {
-  if (values === undefined || !kept(f, 'programme/category')) {
+  if (keep === false || !extraAttributes) {
     return '';
   }
 
-  const rewrite = f.profile?.categories;
-  const rewritten = rewrite === undefined ? values : rewrite(values);
-  const rule = f.profile?.keep?.get('programme/category');
+  if (keep === true) {
+    return attrsOf(extraAttributes);
+  }
+
   let out = '';
 
-  for (const value of rule === undefined ? rewritten : pick(rule, rewritten)) {
-    out += element(f, pad, 'category', textAttrPairs(f, 'category', value), value.value);
+  for (const name of Object.keys(extraAttributes)) {
+    if (keep({ kind: 'attribute', name, on: 'tv' })) {
+      out += attr(name, extraAttributes[name]);
+    }
+  }
+
+  return out;
+}
+
+function textAttrs(value: XmltvTextValue): string {
+  return attr('lang', value.lang) + attrsOf(value.extraAttributes);
+}
+
+function langElements(
+  f: Fmt,
+  pad: string,
+  name: string,
+  values: readonly XmltvTextValue[] | undefined,
+): string {
+  let out = '';
+
+  for (const value of values ?? NONE) {
+    out += element(f, pad, name, textAttrs(value), value.value);
   }
 
   return out;
@@ -534,93 +337,71 @@ function categoryElements(f: Fmt, pad: string, values: XmltvTextValue[] | undefi
  * business — the choice being made is which extensions the document has.
  */
 function extraMarkup(extra: XmltvExtraElement): string {
-  const attrString = attrs(pairsOf(extra.attributes));
+  const attrString = attrsOf(extra.attributes);
   const inner =
-    (extra.value !== undefined ? escapeXmlText(extra.value) : '') +
-    (extra.children ?? []).map(extraMarkup).join('');
+    (extra.value !== undefined ? escapeXmlText(extra.value) : '') + extraInline(extra.children);
 
   return inner
     ? `<${extra.name}${attrString}>${inner}</${extra.name}>`
     : `<${extra.name}${attrString}/>`;
 }
 
-/** Whether one extension element of `on` is written. */
-function keepsElement(f: Fmt, on: string, extra: XmltvExtraElement): boolean {
-  const { keep } = f;
-
-  return keep === true || (keep !== false && keep({ kind: 'element', name: extra.name, on }));
-}
-
-/** The kept extension elements of `on`, inline — for a mixed-content parent. */
-function extraInline(f: Fmt, on: string, extras: XmltvExtraElement[] | undefined): string {
+/** Extension elements inline — for a mixed-content parent. */
+function extraInline(extras: readonly XmltvExtraElement[] | undefined): string {
   let out = '';
 
-  for (const extra of extras ?? []) {
-    if (keepsElement(f, on, extra)) {
-      out += extraMarkup(extra);
-    }
+  for (const extra of extras ?? NONE) {
+    out += extraMarkup(extra);
   }
 
   return out;
 }
 
-/** The other place extensions leave through: one per line, under `pad`. */
+/** Extension elements one per line, under `pad`. */
 function extraElements(
   f: Fmt,
-  on: string,
   pad: string,
-  extras: XmltvExtraElement[] | undefined,
+  extras: readonly XmltvExtraElement[] | undefined,
 ): string {
   let out = '';
 
-  for (const extra of extras ?? []) {
-    if (keepsElement(f, on, extra)) {
-      out += `${pad}${extraMarkup(extra)}${f.nl}`;
-    }
+  for (const extra of extras ?? NONE) {
+    out += `${pad}${extraMarkup(extra)}${f.nl}`;
   }
 
   return out;
 }
 
-/**
- * `path` is where these sit in the document, which a profile needs in order to
- * tell them apart: `<icon>` occurs under four different elements, and dropping
- * a programme's stills is not the same as dropping a channel's logo. The
- * extension `on` stays the bare element name, which is a different vocabulary
- * on purpose — an extension hangs off an element, wherever that element is.
- */
-function iconElements(f: Fmt, pad: string, path: DropRef, icons: XmltvIcon[] | undefined): string {
+function iconElements(f: Fmt, pad: string, icons: readonly XmltvIcon[] | undefined): string {
   let out = '';
 
-  for (const icon of chosen(f, path, icons)) {
-    out += element(f, pad, 'icon', [
-      ['src', absolute(f, icon.src)],
-      ['width', icon.width],
-      ['height', icon.height],
-      ...extraAttrPairs(f, 'icon', icon.extraAttributes),
-    ]);
+  for (const icon of icons ?? NONE) {
+    out += element(
+      f,
+      pad,
+      'icon',
+      attr('src', absolute(f, icon.src)) +
+        attr('width', icon.width) +
+        attr('height', icon.height) +
+        attrsOf(icon.extraAttributes),
+    );
   }
 
   return out;
 }
 
-function urlElements(
-  f: Fmt,
-  pad: string,
-  path: DropRef,
-  urls: XmltvUrlValue[] | undefined,
-): string {
+function urlElements(f: Fmt, pad: string, urls: readonly XmltvUrlValue[] | undefined): string {
   let out = '';
 
-  for (const url of chosen(f, path, urls)) {
+  for (const url of urls ?? NONE) {
     out +=
       typeof url === 'string'
-        ? element(f, pad, 'url', [], absolute(f, url))
+        ? element(f, pad, 'url', '', absolute(f, url))
         : element(
             f,
             pad,
             'url',
-            [['system', url.system], ...extraAttrPairs(f, 'url', url.extraAttributes)],
+            attr('system', url.system) + attrsOf(url.extraAttributes),
             absolute(f, url.value),
           );
   }
@@ -630,19 +411,23 @@ function urlElements(
 
 /** Inline (mixed-content) `<image>`/`<url>` markup, no indentation/newlines. */
 function inlineImage(f: Fmt, image: XmltvImage): string {
-  return `<image${attrs([
-    ['type', image.type],
-    ['size', image.size],
-    ['orient', image.orient],
-    ['system', image.system],
-    ...extraAttrPairs(f, 'image', image.extraAttributes),
-  ])}>${escapeXmlText(absolute(f, image.value))}</image>`;
+  return `<image${imageAttrs(image)}>${escapeXmlText(absolute(f, image.value))}</image>`;
 }
 
 function inlineUrl(f: Fmt, url: XmltvUrlValue): string {
   return typeof url === 'string'
     ? `<url>${escapeXmlText(absolute(f, url))}</url>`
-    : `<url${attrs([['system', url.system], ...extraAttrPairs(f, 'url', url.extraAttributes)])}>${escapeXmlText(absolute(f, url.value))}</url>`;
+    : `<url${attr('system', url.system)}${attrsOf(url.extraAttributes)}>${escapeXmlText(absolute(f, url.value))}</url>`;
+}
+
+function imageAttrs(image: XmltvImage): string {
+  return (
+    attr('type', image.type) +
+    attr('size', image.size) +
+    attr('orient', image.orient) +
+    attr('system', image.system) +
+    attrsOf(image.extraAttributes)
+  );
 }
 
 const CREDIT_ORDER = [
@@ -661,24 +446,6 @@ const CREDIT_ORDER = [
 type CreditRole = (typeof CREDIT_ORDER)[number];
 
 /**
- * The three paths each credit role owns, built once at module load.
- *
- * A guide has as many credits blocks as it has programmes, so concatenating
- * ten of these per programme would be thirty string builds per element for
- * something that never changes.
- */
-const CREDIT_PATHS = Object.fromEntries(
-  CREDIT_ORDER.map((role) => [
-    role,
-    {
-      role: `programme/credits/${role}`,
-      image: `programme/credits/${role}/image`,
-      url: `programme/credits/${role}/url`,
-    },
-  ]),
-) as Record<CreditRole, { role: DropRef; image: DropRef; url: DropRef }>;
-
-/**
  * One credits person element. The DTD content model is
  * `(#PCDATA | image | url)*`, so image/url children are emitted inline
  * after the name text.
@@ -689,43 +456,44 @@ function personElement(
   role: CreditRole,
   person: XmltvPersonValue | XmltvActor,
 ): string {
-  const attrPairs: [string, AttrValue][] = [];
-
-  if (role === 'actor' && typeof person !== 'string') {
-    const actor = person as XmltvActor;
-    attrPairs.push(['role', actor.role], ['guest', actor.guest ? 'yes' : undefined]);
-  }
-
-  if (typeof person !== 'string') {
-    attrPairs.push(...extraAttrPairs(f, role, person.extraAttributes));
-  }
-
   if (typeof person === 'string') {
-    return element(f, pad, role, attrPairs, person);
+    return element(f, pad, role, '', person);
   }
 
-  const paths = CREDIT_PATHS[role];
-  const children =
-    chosen(f, paths.image, person.image)
-      .map((image) => inlineImage(f, image))
-      .join('') +
-    chosen(f, paths.url, person.url)
-      .map((url) => inlineUrl(f, url))
-      .join('') +
-    extraInline(f, role, person.extra);
+  let attributes = '';
+
+  if (role === 'actor') {
+    const actor = person as XmltvActor;
+    // A `false` the source said, written back as it said it — as a video's
+    // `<colour>no</colour>` is — rather than left to read as not said at all.
+    attributes =
+      attr('role', actor.role) +
+      attr('guest', actor.guest == null ? undefined : actor.guest ? 'yes' : 'no');
+  }
+
+  attributes += attrsOf(person.extraAttributes);
+
+  let children = '';
+
+  for (const image of person.image ?? NONE) {
+    children += inlineImage(f, image);
+  }
+
+  for (const url of person.url ?? NONE) {
+    children += inlineUrl(f, url);
+  }
+
+  children += extraInline(person.extra);
 
   if (!children) {
-    return element(f, pad, role, attrPairs, person.value);
+    return element(f, pad, role, attributes, person.value);
   }
 
-  return `${pad}<${role}${attrs(attrPairs)}>${escapeXmlText(person.value)}${children}</${role}>${f.nl}`;
+  return `${pad}<${role}${attributes}>${escapeXmlText(person.value)}${children}</${role}>${f.nl}`;
 }
 
 function creditsElement(f: Fmt, pad: string, credits: XmltvCredits | undefined): string {
-  // The container short-circuits: dropping `programme/credits` generates none
-  // of the markup, where dropping all ten roles builds each and lets the empty
-  // parent collapse below. Same bytes out, one guard instead of eleven.
-  if (!credits || !kept(f, 'programme/credits')) {
+  if (!credits) {
     return '';
   }
 
@@ -733,12 +501,12 @@ function creditsElement(f: Fmt, pad: string, credits: XmltvCredits | undefined):
   let inner = '';
 
   for (const role of CREDIT_ORDER) {
-    for (const person of chosen(f, CREDIT_PATHS[role].role, credits[role])) {
+    for (const person of credits[role] ?? NONE) {
       inner += personElement(f, childPad, role, person);
     }
   }
 
-  inner += extraElements(f, 'credits', childPad, credits.extra);
+  inner += extraElements(f, childPad, credits.extra);
 
   return inner ? `${pad}<credits>${f.nl}${inner}${pad}</credits>${f.nl}` : '';
 }
@@ -748,48 +516,36 @@ function yesNo(value: boolean): string {
 }
 
 function videoElement(f: Fmt, pad: string, video: XmltvVideo | undefined): string {
-  if (!video || !kept(f, 'programme/video')) {
+  if (!video) {
     return '';
   }
 
   const childPad = pad + f.unit;
-  // Dropping every detail leaves `<video/>`, which the DTD allows — the
+  // A video with no details left is `<video/>`, which the DTD allows — the
   // collapse below decides on `inner` after the children are generated.
   const inner =
-    (video.present !== undefined && kept(f, 'programme/video/present')
-      ? element(f, childPad, 'present', [], yesNo(video.present))
-      : '') +
-    (video.colour !== undefined && kept(f, 'programme/video/colour')
-      ? element(f, childPad, 'colour', [], yesNo(video.colour))
-      : '') +
-    (video.aspect !== undefined && kept(f, 'programme/video/aspect')
-      ? element(f, childPad, 'aspect', [], video.aspect)
-      : '') +
-    (video.quality !== undefined && kept(f, 'programme/video/quality')
-      ? element(f, childPad, 'quality', [], video.quality)
-      : '') +
-    extraElements(f, 'video', childPad, video.extra);
+    (video.present !== undefined ? element(f, childPad, 'present', '', yesNo(video.present)) : '') +
+    (video.colour !== undefined ? element(f, childPad, 'colour', '', yesNo(video.colour)) : '') +
+    (video.aspect !== undefined ? element(f, childPad, 'aspect', '', video.aspect) : '') +
+    (video.quality !== undefined ? element(f, childPad, 'quality', '', video.quality) : '') +
+    extraElements(f, childPad, video.extra);
 
-  const open = `<video${attrs(extraAttrPairs(f, 'video', video.extraAttributes))}`;
+  const open = `<video${attrsOf(video.extraAttributes)}`;
   return inner ? `${pad}${open}>${f.nl}${inner}${pad}</video>${f.nl}` : `${pad}${open}/>${f.nl}`;
 }
 
 function audioElement(f: Fmt, pad: string, audio: XmltvAudio | undefined): string {
-  if (!audio || !kept(f, 'programme/audio')) {
+  if (!audio) {
     return '';
   }
 
   const childPad = pad + f.unit;
   const inner =
-    (audio.present !== undefined && kept(f, 'programme/audio/present')
-      ? element(f, childPad, 'present', [], yesNo(audio.present))
-      : '') +
-    (audio.stereo !== undefined && kept(f, 'programme/audio/stereo')
-      ? element(f, childPad, 'stereo', [], audio.stereo)
-      : '') +
-    extraElements(f, 'audio', childPad, audio.extra);
+    (audio.present !== undefined ? element(f, childPad, 'present', '', yesNo(audio.present)) : '') +
+    (audio.stereo !== undefined ? element(f, childPad, 'stereo', '', audio.stereo) : '') +
+    extraElements(f, childPad, audio.extra);
 
-  const open = `<audio${attrs(extraAttrPairs(f, 'audio', audio.extraAttributes))}`;
+  const open = `<audio${attrsOf(audio.extraAttributes)}`;
   return inner ? `${pad}${open}>${f.nl}${inner}${pad}</audio>${f.nl}` : `${pad}${open}/>${f.nl}`;
 }
 
@@ -799,7 +555,7 @@ function flagElement(
   name: 'premiere' | 'last-chance',
   value: XmltvTextValue | true | undefined,
 ): string {
-  if (value === undefined || !kept(f, `programme/${name}`)) {
+  if (value === undefined) {
     return '';
   }
 
@@ -807,27 +563,24 @@ function flagElement(
     return `${pad}<${name}/>${f.nl}`;
   }
 
-  return element(f, pad, name, textAttrPairs(f, name, value), value.value);
+  return element(f, pad, name, textAttrs(value), value.value);
 }
 
 function ratingElements(
   f: Fmt,
   pad: string,
   name: 'rating' | 'star-rating',
-  ratings: (XmltvRating | XmltvStarRating)[] | undefined,
+  ratings: readonly (XmltvRating | XmltvStarRating)[] | undefined,
 ): string {
   const childPad = pad + f.unit;
-  // Built once rather than per rating: the two paths are fixed by `name`.
-  const path = `programme/${name}` as const;
-  const iconPath = `${path}/icon` as const;
   let out = '';
 
-  for (const rating of chosen(f, path, ratings)) {
-    out += `${pad}<${name}${attrs([['system', rating.system], ...extraAttrPairs(f, name, rating.extraAttributes)])}>${f.nl}`;
+  for (const rating of ratings ?? NONE) {
+    out += `${pad}<${name}${attr('system', rating.system)}${attrsOf(rating.extraAttributes)}>${f.nl}`;
     // `<value>` is required by the DTD, so no profile can take it away.
     out += `${childPad}<value>${escapeXmlText(rating.value)}</value>${f.nl}`;
-    out += iconElements(f, childPad, iconPath, rating.icon);
-    out += extraElements(f, name, childPad, rating.extra);
+    out += iconElements(f, childPad, rating.icon);
+    out += extraElements(f, childPad, rating.extra);
     out += `${pad}</${name}>${f.nl}`;
   }
 
@@ -836,180 +589,163 @@ function ratingElements(
 
 /** Serialize one `<channel>` element (newline-terminated when indenting). */
 export function serializeChannel(channel: XmltvChannel, options?: SerializeOptions): string {
-  const f = makeFmt(options);
+  return channelXml(makeFmt(options), channel);
+}
+
+/**
+ * One `<channel>`, as `f` settles it — settled once for a whole document by
+ * the writers that write one, rather than once an element.
+ */
+function channelXml(f: Fmt, channel: XmltvChannel): string {
+  // As the consumer is to have it — see `shape.ts` — and written as it comes.
+  const shaped = f.shaping === undefined ? channel : shapeChannel(channel, f.shaping);
   const pad = f.unit;
   const childPad = pad + f.unit;
 
-  let out = `${pad}<channel${attrs([['id', channel.id], ...extraAttrPairs(f, 'channel', channel.extraAttributes)])}>${f.nl}`;
-  // `display-name+` is required, so it is not a path a profile can name.
-  out += langElements(f, childPad, 'display-name', channel.displayName);
-  out += iconElements(f, childPad, 'channel/icon', channel.icon);
-  out += urlElements(f, childPad, 'channel/url', channel.url);
-  out += extraElements(f, 'channel', childPad, channel.extra);
+  let out = `${pad}<channel${attr('id', shaped.id)}${attrsOf(shaped.extraAttributes)}>${f.nl}`;
+  out += langElements(f, childPad, 'display-name', shaped.displayName);
+  out += iconElements(f, childPad, shaped.icon);
+  out += urlElements(f, childPad, shaped.url);
+  out += extraElements(f, childPad, shaped.extra);
   return `${out}${pad}</channel>${f.nl}`;
 }
 
 /** Serialize one `<programme>` element, children in DTD order. */
 export function serializeProgramme(programme: XmltvProgramme, options?: SerializeOptions): string {
-  const f = makeFmt(options);
+  return programmeXml(makeFmt(options), programme);
+}
+
+/** One `<programme>`, as `f` settles it — see {@link channelXml}. */
+function programmeXml(f: Fmt, programme: XmltvProgramme): string {
+  // As the consumer is to have it — see `shape.ts` — and written as it comes.
+  const shaped = f.shaping === undefined ? programme : shapeProgramme(programme, f.shaping);
   const pad = f.unit;
   const I = pad + f.unit;
 
-  let out = `${pad}<programme${attrs([
-    ['start', formatXmltvDate(programme.start)],
-    ['stop', programme.stop ? formatXmltvDate(programme.stop) : undefined],
-    ['pdc-start', programme.pdcStart ? formatXmltvDate(programme.pdcStart) : undefined],
-    ['vps-start', programme.vpsStart ? formatXmltvDate(programme.vpsStart) : undefined],
-    ['showview', programme.showview],
-    ['videoplus', programme.videoplus],
-    ['channel', programme.channel],
-    ['clumpidx', programme.clumpidx],
-    ...extraAttrPairs(f, 'programme', programme.extraAttributes),
-  ])}>${f.nl}`;
+  let out = `${pad}<programme${
+    attr('start', XmltvDate.format(shaped.start)) +
+    attr('stop', shaped.stop ? XmltvDate.format(shaped.stop) : undefined) +
+    attr('pdc-start', shaped.pdcStart ? XmltvDate.format(shaped.pdcStart) : undefined) +
+    attr('vps-start', shaped.vpsStart ? XmltvDate.format(shaped.vpsStart) : undefined) +
+    attr('showview', shaped.showview) +
+    attr('videoplus', shaped.videoplus) +
+    attr('channel', shaped.channel) +
+    attr('clumpidx', shaped.clumpidx) +
+    attrsOf(shaped.extraAttributes)
+  }>${f.nl}`;
 
-  out += langElements(f, I, 'title', programme.title);
-  out += langElements(f, I, 'sub-title', programme.subTitle, 'programme/sub-title');
-  out += langElements(f, I, 'desc', programme.desc, 'programme/desc');
-  out += creditsElement(f, I, programme.credits);
+  out += langElements(f, I, 'title', shaped.title);
+  out += langElements(f, I, 'sub-title', shaped.subTitle);
+  out += langElements(f, I, 'desc', shaped.desc);
+  out += creditsElement(f, I, shaped.credits);
 
-  if (programme.date !== undefined && kept(f, 'programme/date')) {
-    out += element(f, I, 'date', [], formatXmltvDate(programme.date, { offset: false }));
+  if (shaped.date !== undefined) {
+    out += element(f, I, 'date', '', XmltvDate.format(shaped.date, { offset: false }));
   }
 
-  out += categoryElements(f, I, programme.category);
-  out += langElements(f, I, 'keyword', programme.keyword, 'programme/keyword');
+  out += langElements(f, I, 'category', shaped.category);
+  out += langElements(f, I, 'keyword', shaped.keyword);
 
-  if (programme.language && kept(f, 'programme/language')) {
-    out += element(
-      f,
-      I,
-      'language',
-      textAttrPairs(f, 'language', programme.language),
-      programme.language.value,
-    );
+  if (shaped.language) {
+    out += element(f, I, 'language', textAttrs(shaped.language), shaped.language.value);
   }
 
-  if (programme.origLanguage && kept(f, 'programme/orig-language')) {
+  if (shaped.origLanguage) {
     out += element(
       f,
       I,
       'orig-language',
-      textAttrPairs(f, 'orig-language', programme.origLanguage),
-      programme.origLanguage.value,
+      textAttrs(shaped.origLanguage),
+      shaped.origLanguage.value,
     );
   }
 
-  if (programme.length && kept(f, 'programme/length')) {
+  if (shaped.length) {
     out += element(
       f,
       I,
       'length',
-      [
-        ['units', programme.length.units],
-        ...extraAttrPairs(f, 'length', programme.length.extraAttributes),
-      ],
-      String(programme.length.value),
+      attr('units', shaped.length.units) + attrsOf(shaped.length.extraAttributes),
+      String(shaped.length.value),
     );
   }
 
-  out += iconElements(f, I, 'programme/icon', programme.icon);
-  out += urlElements(f, I, 'programme/url', programme.url);
-  out += langElements(f, I, 'country', programme.country, 'programme/country');
+  out += iconElements(f, I, shaped.icon);
+  out += urlElements(f, I, shaped.url);
+  out += langElements(f, I, 'country', shaped.country);
 
-  for (const episode of episodeNumElements(f, programme.episodeNum)) {
+  for (const episode of shaped.episodeNum ?? NONE) {
     out += element(
       f,
       I,
       'episode-num',
-      [['system', episode.system], ...extraAttrPairs(f, 'episode-num', episode.extraAttributes)],
+      attr('system', episode.system) + attrsOf(episode.extraAttributes),
       episode.value,
     );
   }
 
-  out += videoElement(f, I, programme.video);
-  out += audioElement(f, I, programme.audio);
+  out += videoElement(f, I, shaped.video);
+  out += audioElement(f, I, shaped.audio);
 
-  if (programme.previouslyShown && kept(f, 'programme/previously-shown')) {
-    out += element(f, I, 'previously-shown', [
-      [
+  if (shaped.previouslyShown) {
+    out += element(
+      f,
+      I,
+      'previously-shown',
+      attr(
         'start',
-        programme.previouslyShown.start
-          ? formatXmltvDate(programme.previouslyShown.start)
-          : undefined,
-      ],
-      ['channel', programme.previouslyShown.channel],
-      ...extraAttrPairs(f, 'previously-shown', programme.previouslyShown.extraAttributes),
-    ]);
+        shaped.previouslyShown.start ? XmltvDate.format(shaped.previouslyShown.start) : undefined,
+      ) +
+        attr('channel', shaped.previouslyShown.channel) +
+        attrsOf(shaped.previouslyShown.extraAttributes),
+    );
   }
 
-  out += flagElement(f, I, 'premiere', programme.premiere);
-  out += flagElement(f, I, 'last-chance', programme.lastChance);
+  out += flagElement(f, I, 'premiere', shaped.premiere);
+  out += flagElement(f, I, 'last-chance', shaped.lastChance);
 
-  if (programme.new && kept(f, 'programme/new')) {
+  if (shaped.new) {
     out += `${I}<new/>${f.nl}`;
   }
 
-  for (const subtitles of chosen(f, 'programme/subtitles', programme.subtitles)) {
-    const subtitlesAttrs: [string, AttrValue][] = [
-      ['type', subtitles.type],
-      ...extraAttrPairs(f, 'subtitles', subtitles.extraAttributes),
-    ];
+  for (const subtitles of shaped.subtitles ?? NONE) {
+    const subtitlesAttrs = attr('type', subtitles.type) + attrsOf(subtitles.extraAttributes);
 
     const childPad = I + f.unit;
     const inner =
-      (subtitles.language && kept(f, 'programme/subtitles/language')
-        ? element(
-            f,
-            childPad,
-            'language',
-            textAttrPairs(f, 'language', subtitles.language),
-            subtitles.language.value,
-          )
-        : '') + extraElements(f, 'subtitles', childPad, subtitles.extra);
+      (subtitles.language
+        ? element(f, childPad, 'language', textAttrs(subtitles.language), subtitles.language.value)
+        : '') + extraElements(f, childPad, subtitles.extra);
 
     if (inner) {
-      out += `${I}<subtitles${attrs(subtitlesAttrs)}>${f.nl}${inner}${I}</subtitles>${f.nl}`;
+      out += `${I}<subtitles${subtitlesAttrs}>${f.nl}${inner}${I}</subtitles>${f.nl}`;
     } else {
       out += element(f, I, 'subtitles', subtitlesAttrs);
     }
   }
 
-  out += ratingElements(f, I, 'rating', programme.rating);
-  out += ratingElements(f, I, 'star-rating', programme.starRating);
+  out += ratingElements(f, I, 'rating', shaped.rating);
+  out += ratingElements(f, I, 'star-rating', shaped.starRating);
 
-  for (const review of chosen(f, 'programme/review', programme.review)) {
+  for (const review of shaped.review ?? NONE) {
     out += element(
       f,
       I,
       'review',
-      [
-        ['type', review.type],
-        ['source', review.source],
-        ['reviewer', review.reviewer],
-        ['lang', review.lang],
-        ...extraAttrPairs(f, 'review', review.extraAttributes),
-      ],
+      attr('type', review.type) +
+        attr('source', review.source) +
+        attr('reviewer', review.reviewer) +
+        attr('lang', review.lang) +
+        attrsOf(review.extraAttributes),
       review.value,
     );
   }
 
-  for (const image of chosen(f, 'programme/image', programme.image)) {
-    out += element(
-      f,
-      I,
-      'image',
-      [
-        ['type', image.type],
-        ['size', image.size],
-        ['orient', image.orient],
-        ['system', image.system],
-        ...extraAttrPairs(f, 'image', image.extraAttributes),
-      ],
-      absolute(f, image.value),
-    );
+  for (const image of shaped.image ?? NONE) {
+    out += element(f, I, 'image', imageAttrs(image), absolute(f, image.value));
   }
 
-  out += extraElements(f, 'programme', I, programme.extra);
+  out += extraElements(f, I, shaped.extra);
 
   return `${out}${pad}</programme>${f.nl}`;
 }
@@ -1080,15 +816,15 @@ export function serializeDocumentHeader(
     `<?xml version="1.0" encoding="UTF-8"?>${f.nl}` +
     `<!DOCTYPE tv SYSTEM "xmltv.dtd">${f.nl}` +
     instructionsAt(options?.processingInstructions, 'prolog', options) +
-    `<tv${attrs([
-      ['date', meta?.date ? formatXmltvDate(meta.date) : undefined],
-      ['source-info-name', meta?.sourceInfoName],
-      ['source-info-url', meta?.sourceInfoUrl],
-      ['source-data-url', meta?.sourceDataUrl],
-      ['generator-info-name', meta?.generatorInfoName],
-      ['generator-info-url', meta?.generatorInfoUrl],
-      ...extraAttrPairs(f, 'tv', meta?.extraAttributes),
-    ])}>${f.nl}` +
+    `<tv${
+      attr('date', meta?.date ? XmltvDate.format(meta.date) : undefined) +
+      attr('source-info-name', meta?.sourceInfoName) +
+      attr('source-info-url', meta?.sourceInfoUrl) +
+      attr('source-data-url', meta?.sourceDataUrl) +
+      attr('generator-info-name', meta?.generatorInfoName) +
+      attr('generator-info-url', meta?.generatorInfoUrl) +
+      rootAttrs(f, meta?.extraAttributes)
+    }>${f.nl}` +
     instructionsAt(options?.processingInstructions, 'root', options)
   );
 }
@@ -1174,6 +910,39 @@ export async function* writeXmltvStream(
   input: XmltvStreamInput,
   options?: WriteOptions,
 ): AsyncGenerator<string> {
+  yield* writeDocument({ ...input, batched: false }, options);
+}
+
+/**
+ * {@link writeXmltvStream} for programmes handed over an array at a time — as a
+ * merge finishes them, a channel-day at once — each array written as one part.
+ *
+ * Which is the point of it: a reader pays an async step for each thing it is
+ * handed, and a guide of two hundred thousand programmes handed over one by one
+ * pays two hundred thousand of them where a few thousand would do.
+ */
+export async function* writeXmltvBatches(
+  input: Omit<XmltvStreamInput, 'programmes'> & {
+    programmes: AnyIterable<readonly XmltvProgramme[]>;
+  },
+  options?: WriteOptions,
+): AsyncGenerator<string> {
+  yield* writeDocument({ ...input, batched: true }, options);
+}
+
+/**
+ * A whole document, its programmes one at a time or an array at a time — both
+ * loops here rather than one handed in, so the one at a time costs no step more
+ * than it always did.
+ */
+async function* writeDocument(
+  input: Omit<XmltvStreamInput, 'programmes'> &
+    (
+      | { batched: false; programmes: AnyIterable<XmltvProgramme> }
+      | { batched: true; programmes: AnyIterable<readonly XmltvProgramme[]> }
+    ),
+  options: WriteOptions | undefined,
+): AsyncGenerator<string> {
   const highWaterMark = options?.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
 
   // Read once and kept: the prolog ones are needed before the header goes out
@@ -1186,9 +955,25 @@ export async function* writeXmltvStream(
     : options;
 
   async function* parts(): AsyncGenerator<string> {
+    // Settled once for the document: what the options say does not change
+    // from one element to the next.
+    const f = makeFmt(options);
+
     yield serializeDocumentHeader(input.meta, boundary);
-    for await (const channel of input.channels) yield serializeChannel(channel, options);
-    for await (const programme of input.programmes) yield serializeProgramme(programme, options);
+    for await (const channel of input.channels) yield channelXml(f, channel);
+
+    if (input.batched) {
+      for await (const batch of input.programmes) {
+        let part = '';
+
+        for (const programme of batch) part += programmeXml(f, programme);
+
+        yield part;
+      }
+    } else {
+      for await (const programme of input.programmes) yield programmeXml(f, programme);
+    }
+
     yield serializeDocumentFooter(boundary);
   }
 
@@ -1288,6 +1073,7 @@ export interface XmltvSerializeStream {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class XmltvSerializeStream extends Transform {
   readonly #options: SerializeStreamOptions | undefined;
   /** Base root attributes accumulated from `meta` events (constructor wins). */
@@ -1305,6 +1091,12 @@ export class XmltvSerializeStream extends Transform {
    */
   readonly #afterFooter: XmltvProcessingInstruction[] = [];
   #started = false;
+  /**
+   * The options as the elements are written by, settled at the first of them
+   * rather than in the constructor: a bad one is the stream's error, emitted
+   * where the writing is, as it always was.
+   */
+  #fmt: Fmt | undefined;
 
   constructor(options?: SerializeStreamOptions) {
     // The signal goes to the stream itself: aborting destroys it with an
@@ -1377,9 +1169,15 @@ export class XmltvSerializeStream extends Transform {
           return callback(null, serializeProcessingInstruction(event.value, this.#options));
         }
         case 'channel':
-          return callback(null, this.#prelude() + serializeChannel(event.value, this.#options));
+          return callback(
+            null,
+            this.#prelude() + channelXml((this.#fmt ??= makeFmt(this.#options)), event.value),
+          );
         case 'programme':
-          return callback(null, this.#prelude() + serializeProgramme(event.value, this.#options));
+          return callback(
+            null,
+            this.#prelude() + programmeXml((this.#fmt ??= makeFmt(this.#options)), event.value),
+          );
         case 'warning':
           this.emit('warning', event.value);
           return callback();

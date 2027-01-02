@@ -22,21 +22,25 @@ import { Readable, pipeline as pipe } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import PQueue from 'p-queue';
 import { resolveConfigSource, type ConfigSource, type EpgConfig } from '../config.js';
-import { createCacheStore } from '../build.js';
+import { createCacheStore, runGrab } from '../build.js';
 import type { CacheEntryMeta, CacheStore, ChannelDayKey } from '../cache/types.js';
 import { dayRange, dayIn, addDays, resolveTimeZone } from '../core/days.js';
 import { errorMessage } from '../core/error.js';
 import { emitter, reportingTo, type Reporter, type Says } from '../core/events.js';
 import { compressor, type CompressionFormat } from '../core/output.js';
-import { covered, resolveSites } from '../grabber/channels.js';
+import { channelElement, covered, resolveSites } from '../grabber/channels.js';
 import { siteWindow } from '../grabber/site.js';
 import { threadCount } from '../grabber/thread.js';
 import type { AnySiteConfig, GrabberChannel } from '../grabber/types.js';
-import { generateGuide } from '../merge/guide.js';
+import { generateGuide, prepareGuide } from '../merge/guide.js';
 import { channelSelection, configured } from '../merge/select.js';
 import type { BuildGuideOptions, DerivedChannel, GuideContext } from '../merge/types.js';
 import type { XmltvDocumentMeta } from '../xmltv/types.js';
 import { outputOptions } from '../xmltv/serialize.js';
+import { byChannel, channelsIn, shaped, through, within } from '../merge/stages.js';
+import { shapingOf } from '../xmltv/shape.js';
+import { resolvedBase } from '../xmltv/url.js';
+import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { GuideOutputOptions } from '../xmltv/serialize.js';
 import type { GuideCached, NextGrab } from './schedule.js';
 
@@ -61,8 +65,8 @@ export const DEFAULT_REVALIDATE_MS = 1000;
  * cache's metadata is cheap and happens per second; resolving the *sites* can
  * mean a request per site, so a poll must never drive one. Between the two, a
  * changed fingerprint still re-resolves immediately — this is only the floor
- * under the case the fingerprint cannot see, a grab that adds a channel and
- * touches nothing already in the grid.
+ * under what the fingerprint cannot see: a channel renamed in its list, or a
+ * grab that adds one and touches nothing already in the grid.
  *
  * It is a ceiling on *guide* requests only. A health check never resolves,
  * whatever this says: see {@link GuideHandler.answer}'s health route.
@@ -83,17 +87,28 @@ const DEFAULT_CONCURRENCY = 2;
 /**
  * The shortest gap allowed *between* two scheduled grabs.
  *
- * A schedule is asked again only once a grab has finished, so a working one
- * paces itself and never reaches this. It is here for the one that does not — a
- * function that always answers with a time already past — which without a floor
- * would grab back to back for as long as the server ran.
+ * A grab is planned only once the one before it has finished, so a working
+ * schedule paces itself and never reaches this. It is here for the one that
+ * does not — a function that always answers with a time already past — which
+ * without a floor would grab back to back for as long as the server ran.
  *
  * A second rather than a few milliseconds because a grab already costs tens of
  * them, and a floor under that throttles nothing. It is not charged to the
- * first call: a schedule asking to run at startup is asking for something it
+ * first grab: a schedule asking to run at startup is asking for something it
  * cannot repeat, since there is no run behind it to loop with.
  */
 const MIN_GRAB_GAP_MS = 1000;
+
+/**
+ * How long after a schedule failed it is asked again.
+ *
+ * Soon enough for a server that started before its cache was up, and seldom
+ * enough not to fill the log over a schedule that never works.
+ */
+const ASK_AGAIN_MS = 60_000;
+
+/** The longest a timer waits: set for longer, it fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * What answering a request for the guide takes, wherever the request came from.
@@ -220,9 +235,12 @@ export type NodeResponse = ServerResponse | Http2ServerResponse;
  * stop.
  */
 export interface GuideHealth {
-  /** Whether anything at all is cached to serve. */
+  /** Whether anything of the window is cached. */
   ok: boolean;
-  /** The newest `grabbedAt` in the window, or `null` with nothing cached. */
+  /**
+   * The newest `grabbedAt` in the window or the day before it, which the guide
+   * reads too, or `null` with nothing of the window cached.
+   */
   grabbedAt: string | null;
   /** How old that is, in seconds — `null` for the same reason. */
   ageSeconds: number | null;
@@ -240,6 +258,28 @@ export interface GuideHealth {
  * carried to {@link GuideHandler.answer} and read back out in `GuideRequest`.
  */
 export type GuideRoute = 'guide' | 'health';
+
+/** Which channels' programmes to hand over, and over what stretch of time — see {@link GuideHandler.programmes}. */
+export interface GuideProgrammesQuery {
+  /**
+   * The channels, by the ids the guide writes — derived channels included. One
+   * the guide does not have yields nothing, and an empty list reads nothing at
+   * all.
+   */
+  channels: readonly string[];
+  /** Only what is still on at this instant or later: a programme whose stop — or start, with none — is after it. */
+  from?: Date;
+  /** Only what starts before this instant. */
+  to?: Date;
+  /** Stops the merge, which also stops when the reading stops. */
+  signal?: AbortSignal;
+}
+
+/** One channel as the served guide has it, and its programmes in the stretch asked about. */
+export interface GuideChannelProgrammes {
+  channel: XmltvChannel;
+  programmes: XmltvProgramme[];
+}
 
 /**
  * One request, in the terms answering it actually needs.
@@ -435,6 +475,43 @@ export interface GuideHandler {
    * says so, so set `serve.compress: false` if the app compresses for itself.
    */
   fastify(route?: GuideRoute): (request: ReplyingRequest, reply: Replying) => Promise<unknown>;
+  /**
+   * The programmes of a few channels, as data: what the served guide has for
+   * them — the same snapshot of the cache, merge, transforms, window and output
+   * profile — over the stretch asked about, a channel at a time in the guide's
+   * order, with its `<channel>` element.
+   *
+   * For an app answering one channel at a time what the guide answers in bulk —
+   * a player asking what is on now and next, or for a channel's week — without
+   * writing the whole guide out to read it back in. Only the channels asked
+   * about are read, and only the days that what is on in the stretch can come
+   * from, so what comes back is what the guide says of them and not an
+   * approximation of it:
+   *
+   * ```ts
+   * for await (const { channel, programmes } of handler.programmes({
+   *   channels: ['jednotka.sk'],
+   *   from: new Date(),
+   *   to: new Date(Date.now() + 3 * 3_600_000),
+   * })) {
+   *   // channel.id, programmes[0].title …
+   * }
+   * ```
+   *
+   * A picture's relative url is resolved against the guide's fixed base —
+   * `serve.baseUrl` where it is a url, `baseUrl` otherwise — and not against a
+   * host's, there being no request to read one off. A list the profile leaves
+   * nothing of is left out, as the document leaves out the element. A channel
+   * the guide has with nothing on in the stretch comes back with no
+   * programmes. Each channel comes as the
+   * guide writes it: once, and under `channelStrategy: 'keep-all'` once for each
+   * site carrying it. Not counted against
+   * `concurrency`, and says nothing a merge for the guide would: a player
+   * polling one channel is not a guide served, and should not wait behind one.
+   * Unlike `answer`, it rejects on a failure, or on a `from` or `to` that is an
+   * invalid date — it is a call for data rather than a request to reply to.
+   */
+  programmes(query: GuideProgrammesQuery): AsyncIterable<GuideChannelProgrammes>;
   /** Where the guide answers when it routes for itself — `serve.path`. */
   readonly guidePath: string;
   /** Where the health check answers, or `false` — `serve.health`. */
@@ -460,7 +537,7 @@ export interface GuideHandler {
 /** What the cache says the guide would be, without generating it. */
 interface Fingerprint {
   etag: string;
-  /** The newest `grabbedAt` in the window, to the second. */
+  /** The newest `grabbedAt` in the window or the day before it, to the second. */
   lastModified: Date;
   /**
    * How many of the window's channel-days the cache actually holds, against how
@@ -474,6 +551,12 @@ interface Fingerprint {
   expected: number;
 }
 
+/** The channel-days a guide reads: its window's and, for each channel, the one `before` them. */
+interface GuideKeys {
+  window: ChannelDayKey[];
+  before: ChannelDayKey[];
+}
+
 /**
  * The channel-days a guide is made of — the same grid the merge will read.
  *
@@ -485,8 +568,8 @@ function keysFor(
   sites: AnySiteConfig[],
   window: { startDay: string; days: string[] },
   timeZone: string,
-): ChannelDayKey[] {
-  const keys: ChannelDayKey[] = [];
+): GuideKeys {
+  const keys: GuideKeys = { window: [], before: [] };
 
   for (const site of sites) {
     // The guide's window for every site, whatever its own `days`, since that is
@@ -494,11 +577,14 @@ function keysFor(
     // its leading day included: one already cached is read whether or not a
     // grab would still ask for it.
     const own = siteWindow(site, window.startDay, window.days.length, timeZone);
+    const eve = addDays(siteWindow(site, window.startDay, 1, timeZone)[0]!, -1);
 
     for (const channel of site.channels as GrabberChannel[]) {
       for (const day of own) {
-        keys.push({ site: site.site, channelId: channel.xmltvId, day });
+        keys.window.push({ site: site.site, channelId: channel.xmltvId, day });
       }
+
+      keys.before.push({ site: site.site, channelId: channel.xmltvId, day: eve });
     }
   }
 
@@ -568,7 +654,9 @@ async function metasOf(
  *
  * A function becomes its source, which is stable for a given build and changes
  * exactly when the behaviour does. Array order is kept, because for
- * `episodeNum.systems` the order *is* the meaning.
+ * `episodeNum.systems` the order *is* the meaning. A property holding
+ * `undefined` is as good as left out, which is what JSON makes of it: a channel
+ * list is the same fetched as read back from the cache.
  */
 function canonical(value: unknown): string {
   if (typeof value === 'function') {
@@ -580,13 +668,21 @@ function canonical(value: unknown): string {
   }
 
   if (typeof value === 'object' && value !== null) {
-    return `{${Object.keys(value)
+    const object = value as Record<string, unknown>;
+
+    return `{${Object.keys(object)
+      .filter((key) => object[key] !== undefined)
       .sort()
-      .map((key) => `${key}:${canonical((value as Record<string, unknown>)[key])}`)
+      .map((key) => `${key}:${canonical(object[key])}`)
       .join(',')}}`;
   }
 
   return String(value);
+}
+
+/** A value as a digest of itself, short enough to be a part of a tag. */
+function digestOf(value: unknown): string {
+  return createHash('sha1').update(canonical(value)).digest('base64url').slice(0, 10);
 }
 
 /**
@@ -607,20 +703,41 @@ export function outputFingerprint(options: GuideOutputOptions): string {
     ? [...options.extensions].sort()
     : options.extensions;
 
-  return createHash('sha1')
-    .update(
-      canonical({
-        indent: options.indent,
-        extensions,
-        profile: options.profile,
-        // A guide whose urls point somewhere else is a different guide, and a
-        // base changed in the config between two runs of the server would
-        // otherwise leave every poller on a validator that still matches.
-        baseUrl: options.baseUrl === undefined ? undefined : String(options.baseUrl),
+  return digestOf({
+    indent: options.indent,
+    extensions,
+    profile: options.profile,
+    // A guide whose urls point somewhere else is a different guide, and a
+    // base changed in the config between two runs of the server would
+    // otherwise leave every poller on a validator that still matches.
+    baseUrl: options.baseUrl === undefined ? undefined : String(options.baseUrl),
+  });
+}
+
+/**
+ * What a guide says of its channels, for the validators: the element of each,
+ * with the name, the logo and whatever else its site gives it, and the ones
+ * derived from them. No cache entry knows about either.
+ *
+ * The elements rather than the lists as they came, which may hold more than the
+ * guide says: a playlist that signs its urls has new ones each time it is
+ * fetched, and that is no new guide.
+ */
+function lineupOf(sites: AnySiteConfig[], derived: DerivedChannel[] | undefined): string {
+  return digestOf({
+    channels: sites.map((site) =>
+      (site.channels as GrabberChannel[]).map((channel) => {
+        try {
+          return channelElement(site, channel);
+        } catch (error) {
+          // The guide's to fail on, if it has the channel: a health check and a
+          // scheduled grab come this way too, and have nothing to do with it.
+          return errorMessage(error);
+        }
       }),
-    )
-    .digest('base64url')
-    .slice(0, 10);
+    ),
+    derived,
+  });
 }
 
 /**
@@ -639,14 +756,19 @@ const END_OF_ENTRY = '|';
  * Metadata only — no payloads, no parsing, no serializing. How much that saves
  * depends on the driver, and by more than one might guess: see
  * {@link SWEEP_KEYS_PER_ASK}.
+ *
+ * The day before the window is read by the guide for what is on as it begins, so
+ * a change there is the guide's too. No grab is asked for it, though, so it is
+ * none of the share that is present.
  */
 async function fingerprintOf(
   cache: CacheStore,
-  keys: ChannelDayKey[],
+  keys: GuideKeys,
   window: string,
+  lineup: string,
   shape: string,
 ): Promise<Fingerprint> {
-  const metas = await metasOf(cache, keys);
+  const metas = await metasOf(cache, [...keys.window, ...keys.before]);
   /**
    * Every entry's own state, rather than the newest of them.
    *
@@ -666,7 +788,7 @@ async function fingerprintOf(
   let newest = 0;
   let present = 0;
 
-  for (const meta of metas) {
+  for (const [index, meta] of metas.entries()) {
     if (meta === undefined) {
       // An empty field, so the gap keeps its place — which is what carries how
       // many entries there are and which ones they were. One appearing as
@@ -676,7 +798,10 @@ async function fingerprintOf(
     }
 
     content.update(`${meta.grabbedAt}:${meta.programmeCount}${END_OF_ENTRY}`);
-    present++;
+
+    if (index < keys.window.length) {
+      present++;
+    }
 
     const at = Date.parse(meta.grabbedAt);
 
@@ -698,10 +823,10 @@ async function fingerprintOf(
   // Weak, because two responses that mean the same guide are not required to be
   // byte-identical — a different `Accept-Encoding` alone changes the bytes.
   return {
-    etag: `W/"${content.digest('base64url').slice(0, 16)}-${window}-${shape}"`,
+    etag: `W/"${content.digest('base64url').slice(0, 16)}-${window}-${lineup}-${shape}"`,
     lastModified,
     present,
-    expected: metas.length,
+    expected: keys.window.length,
   };
 }
 
@@ -936,7 +1061,8 @@ export async function createGuideHandler(
   const compress = options.compress ?? config.serve?.compress ?? 'gzip';
   const revalidateMs = options.revalidateMs ?? DEFAULT_REVALIDATE_MS;
   const cors = options.cors ?? config.serve?.cors ?? false;
-  const sitesMaxAgeMs = options.sitesMaxAgeMs ?? DEFAULT_SITES_MAX_AGE_MS;
+  // Read with the cache, so never more often than that is.
+  const sitesMaxAgeMs = Math.max(options.sitesMaxAgeMs ?? DEFAULT_SITES_MAX_AGE_MS, revalidateMs);
   // The caller's, checked here, or the config's, checked as it was loaded.
   const timeZone =
     options.timeZone === undefined ? config.timeZone : resolveTimeZone(options.timeZone);
@@ -995,37 +1121,39 @@ export async function createGuideHandler(
   /**
    * What the served document's shape amounts to, in the validators.
    *
-   * Once, here — a config cannot change under a running server, and this is
-   * the only thing the fingerprint cannot read off the cache.
+   * Once, here: a config cannot change under a running server. Its channel
+   * lists can, and are a part of the tag of their own — see {@link lineupOf}.
    *
-   * `meta` and `derived` are in it as they were *written*, not as they answer:
-   * `canonical` hashes a function by its source, so changing what either one
-   * says moves every validator, while a function that answers differently for
-   * reasons of its own — a `date` of the moment, most obviously — does not,
-   * and a poll stays the cheap thing this server exists for. A document that
-   * really did change because the lineup did is caught by the fingerprint
-   * instead, new channels being new keys.
+   * `meta` is in it as it was *written*, not as it answers: `canonical` hashes a
+   * function by its source, so changing what it says moves every validator,
+   * while a function that answers differently for reasons of its own — a `date`
+   * of the moment, most obviously — does not, and a poll stays the cheap thing
+   * this server exists for. A document that really did change because the lineup
+   * did is caught by the lineup's own part.
    *
-   * They have to be here because nothing else covers them. A changed
-   * `source-info-name` is a changed document that no cache entry knows about,
-   * and a derived channel has no entry of its own at all — it is written out of
-   * its source's. `channels` needs no entry here: narrowing the sites changes
-   * which keys are swept, which the fingerprint reads directly.
+   * It has to be here because nothing else covers it: a changed
+   * `source-info-name` is a changed document that no cache entry knows about.
+   * `channels` needs no entry here, nor does `derived`: narrowing the sites
+   * changes which keys are swept, which the fingerprint reads directly, and what
+   * it leaves of the derived channels is in the lineup's part.
    */
-  const shape = createHash('sha1')
-    .update(
-      canonical({
-        output: outputFingerprint(outputOptions(config)),
-        meta: config.meta,
-        derived: config.derived,
-        // Every merge option, `cover` above all: which sites a channel is
-        // taken from is as much what the document says as how they are
-        // combined, and neither is anything a cache key knows.
-        merge: config.merge,
-      }),
-    )
-    .digest('base64url')
-    .slice(0, 10);
+  const shape = digestOf({
+    output: outputFingerprint(outputOptions(config)),
+    meta: config.meta,
+    // Every merge option, `cover` above all: which sites a channel is
+    // taken from is as much what the document says as how they are
+    // combined, and neither is anything a cache key knows.
+    merge: config.merge,
+    // And what the package makes of those it leaves out: a default that
+    // changes on an upgrade — `merge.union.country`'s did — changes the
+    // document as surely as the config would.
+    version: __PKG_VERSION__,
+    // What the merge goes by of each site, and their order. A `transform` runs
+    // as the cache is read, so an entry is the same whatever it does.
+    sites: config.sites.map(({ site, dayZone, transform }) => ({ site, dayZone, transform })),
+    // Where the guide's days begin.
+    timeZone,
+  });
 
   /**
    * What the cache amounted to when it was last looked at, and the channel
@@ -1039,7 +1167,19 @@ export async function createGuideHandler(
    */
   interface Snapshot {
     print: Fingerprint;
+    /**
+     * The lists as `cover` left them: what `derived` and `meta` are asked about,
+     * and asked about again where the snapshot is retaken over lists in hand.
+     */
+    resolved: AnySiteConfig[];
+    /** What the selection left of those, which is what the guide is made of. */
     sites: AnySiteConfig[];
+    /**
+     * What {@link lineupOf} makes of those and of `derived`, worked out as the
+     * lists are read and kept with them: a function that says something new each
+     * time it is asked would otherwise have every poll read them again.
+     */
+    lineup: string;
     /**
      * What `derived` declared about *these* lists.
      *
@@ -1060,12 +1200,15 @@ export async function createGuideHandler(
      * fingerprint.
      */
     meta: XmltvDocumentMeta | undefined;
+    /** When the cache is to be looked at again, `0` being at once. */
+    lookAgainAt: number;
+    /** The same for the lists, which a health check leaves to a guide request. */
+    resolveAgainAt: number;
   }
 
   let snapshot: Snapshot | undefined;
-  let checkedAt = 0;
-  let resolvedAt = 0;
-  let inFlight: Promise<Snapshot> | undefined;
+  let looking: Promise<Snapshot> | undefined;
+  let resolving: Promise<Snapshot> | undefined;
 
   /**
    * What each site's list resolved to last, and when — before `cover` or a
@@ -1079,12 +1222,15 @@ export async function createGuideHandler(
    */
   const lastResolved = new Map<string, { site: AnySiteConfig; at: Date }>();
 
+  /** Ends a reading of the lists that `close` finds under way. */
+  const reading = new AbortController();
+
   /** Every site's list, the one each had last standing in for one that failed. */
   const lists = async (now: Date): Promise<AnySiteConfig[]> => {
     const sites = await resolveSites(config.sites, {
       emit,
       ...(config.siteConcurrency !== undefined ? { concurrency: config.siteConcurrency } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
+      signal: AbortSignal.any([reading.signal, ...(options.signal ? [options.signal] : [])]),
       store: cache,
       now,
       timeZone,
@@ -1125,11 +1271,14 @@ export async function createGuideHandler(
     return { days, startDay, id: `${startDay}+${days.length}` };
   };
 
-  /** One reading of the cache: the sites it is keyed by, and what it amounts to. */
-  const take = async (now: Date, known?: AnySiteConfig[]): Promise<Snapshot> => {
+  /**
+   * One reading of the cache: the sites it is keyed by, and what it amounts to.
+   * Held from then on.
+   */
+  const take = async (now: Date, held?: Snapshot): Promise<Snapshot> => {
     const window = windowOf(now);
     const resolved =
-      known ??
+      held?.resolved ??
       // `cover` before anything is counted: a channel this run leaves to
       // another site has no entry of its own, and sweeping for one would have
       // the grid expecting what nobody was asked to grab.
@@ -1144,12 +1293,13 @@ export async function createGuideHandler(
       timeZone,
       ...mergeSays,
     };
-    const derived = await configured(config.derived, guideContext);
+    const declared = await configured(config.derived, guideContext);
     const meta = await configured(config.meta, guideContext);
     const selection = channelSelection({
       ...(config.channels ? { channels: config.channels } : {}),
-      ...(derived ? { derived } : {}),
+      ...(declared ? { derived: declared } : {}),
     });
+    const derived = selection?.derived ?? declared;
     const sites =
       selection === undefined
         ? resolved
@@ -1160,69 +1310,88 @@ export async function createGuideHandler(
             ),
           }));
 
-    return {
-      print: await fingerprintOf(cache, keysFor(sites, window, timeZone), window.id, shape),
+    const lineup = held?.lineup ?? lineupOf(sites, derived);
+    const keys = keysFor(sites, window, timeZone);
+    const print = await fingerprintOf(cache, keys, window.id, lineup, shape);
+    // Another tag says a grab has been, and a list may have changed with it.
+    const moved = held !== undefined && held.print.etag !== print.etag;
+    const next = {
+      print,
+      resolved,
       sites,
-      derived: selection?.derived ?? derived,
+      lineup,
+      derived,
       meta,
+      lookAgainAt: Date.now() + revalidateMs,
+      resolveAgainAt: moved ? 0 : (held?.resolveAgainAt ?? Date.now() + sitesMaxAgeMs),
     };
+
+    // Unless what it was taken over is held no more: lists read again meanwhile
+    // are newer, and a reload or the end of a grab asks for another.
+    if (held === undefined || held === snapshot) {
+      snapshot = next;
+    }
+
+    return next;
+  };
+
+  /** The lists read again, and the cache over them: once for however many wait. */
+  const resolve = async (now: Date): Promise<Snapshot> => {
+    resolving ??= take(now).finally(() => {
+      resolving = undefined;
+    });
+
+    return resolving;
   };
 
   /**
-   * What the cache amounts to now — read at most once per `revalidateMs`, and
-   * by one caller at a time.
+   * What the cache amounts to now, over the lists in hand — read at most once
+   * per `revalidateMs`, and by one caller at a time.
    *
-   * The `inFlight` promise is the part that matters under load: without it, ten
+   * The `looking` promise is the part that matters under load: without it, ten
    * polls arriving together would each sweep the same thousands of keys, which
    * is the storm this whole design exists to avoid.
    */
-  const current = async (now: Date, { resolving = true } = {}): Promise<Snapshot> => {
-    if (snapshot !== undefined && Date.now() - checkedAt < revalidateMs) {
+  const look = async (now: Date): Promise<Snapshot> => {
+    // Without a list there is no grid to look over.
+    if (snapshot === undefined) {
+      return resolve(now);
+    }
+
+    if (Date.now() < snapshot.lookAgainAt) {
       return snapshot;
     }
 
-    inFlight ??= (async () => {
-      // Over the grid already in hand: a channel list mostly changes when a
-      // grab has been, and a grab is what the fingerprint detects.
-      //
-      // Mostly, not always — which is the second condition. A grab that adds a
-      // channel and refreshes nothing else touches no key the held grid names,
-      // so the fingerprint over that grid is identical and the new channel
-      // would stay invisible until the day window rolled at midnight. Ageing
-      // the grid out puts a ceiling on that, without letting a poll drive a
-      // request the way resolving on every revalidation would.
-      const held = snapshot;
-      // `resolving: false` is the health check, which must not make a request
-      // to a source: what it reports is what this server could serve, and a
-      // source that is down is not a reason to fail a probe. It still has to
-      // resolve when there is nothing held at all — without a grid there is
-      // nothing to count — and it leaves `resolvedAt` where it was, so the
-      // next request that does want fresh lists still gets them.
-      const stale = held === undefined || (resolving && Date.now() - resolvedAt >= sitesMaxAgeMs);
-      const next = !stale && held !== undefined ? await take(now, held.sites) : await take(now);
-
-      // And if a grab has been, the list may have changed with it — so the
-      // sites are resolved again *now*, and the fingerprint taken over what
-      // results, rather than leaving this request with a grid that is out of
-      // date.
-      const fresh =
-        resolving && !stale && held !== undefined && next.print.etag !== held.print.etag
-          ? await take(now)
-          : next;
-
-      snapshot = fresh;
-      checkedAt = Date.now();
-
-      if (fresh !== next || stale) {
-        resolvedAt = checkedAt;
-      }
-
-      return fresh;
-    })().finally(() => {
-      inFlight = undefined;
+    looking ??= take(now, snapshot).finally(() => {
+      looking = undefined;
     });
 
-    return inFlight;
+    return looking;
+  };
+
+  /** The same for a guide, with the lists read again where they may have changed. */
+  const current = async (now: Date): Promise<Snapshot> => {
+    // Over the grid already in hand: a channel list mostly changes when a grab
+    // has been, and a grab is what the fingerprint detects.
+    //
+    // Mostly, not always — which is why the lists have a time of their own. A
+    // grab that adds a channel and refreshes nothing else touches no key the
+    // held grid names, so the fingerprint over that grid is identical and the
+    // new channel would stay invisible until the day window rolled at midnight.
+    // Ageing the grid out puts a ceiling on that, without letting a poll drive a
+    // request the way resolving on every revalidation would.
+    if (snapshot !== undefined && Date.now() < snapshot.resolveAgainAt) {
+      const held = await look(now);
+
+      if (Date.now() < held.resolveAgainAt) {
+        return held;
+      }
+    }
+
+    // And if a grab has been, the list may have changed with it — so the sites
+    // are resolved again *now*, and the fingerprint taken over what results,
+    // rather than leaving this request with a grid that is out of date.
+    return resolve(now);
   };
 
   /** Taken rather than ignored, which is what tells the bin not to fall back. */
@@ -1233,13 +1402,12 @@ export async function createGuideHandler(
 
   /** See {@link GuideServer.reload}. */
   const reload = (): void => {
-    // Both clocks, and nothing else. What is held stays the answer until the
-    // next poll asks for one, and if resolving then finds the same channels the
-    // fingerprint is the same and a poller still gets its 304 — a reload asks a
-    // question rather than asserting that anything changed. Dropping the
-    // snapshot instead would turn every stray signal into a full re-send.
-    resolvedAt = 0;
-    checkedAt = 0;
+    // The lists' time, and nothing else. What is held stays the answer until
+    // the next poll asks for one, and if resolving then finds the same channels
+    // the fingerprint is the same and a poller still gets its 304 — a reload
+    // asks a question rather than asserting that anything changed. Dropping the
+    // snapshot instead would have a health check wait for the sources.
+    snapshot &&= { ...snapshot, resolveAgainAt: 0 };
     // Said as well as done: an app that shares this server's `SIGHUP` reloads
     // what it keeps beside the guide when it hears this, rather than adding a
     // second handler for the same signal.
@@ -1274,7 +1442,9 @@ export async function createGuideHandler(
       ...(config.days !== undefined ? { days: config.days } : {}),
       ...(config.siteConcurrency !== undefined ? { siteConcurrency: config.siteConcurrency } : {}),
       ...(config.localConcurrency !== undefined ? { readAhead: config.localConcurrency } : {}),
-      ...(config.merge ? { merge: config.merge } : {}),
+      // `cover` has chosen, in the snapshot: a merge asking it once more would be
+      // asking about its own answer.
+      ...(config.merge ? { merge: { ...config.merge, cover: 'all' } } : {}),
       ...(derived ? { derived } : {}),
       ...(config.channels ? { channels: config.channels } : {}),
       ...(meta ? { meta } : {}),
@@ -1457,21 +1627,19 @@ export async function createGuideHandler(
   /**
    * Whether this server can do its job, and how well.
    *
-   * `current` rather than a stored snapshot: a server whose only traffic is its
-   * own health check would otherwise never take one, and would report unhealthy
-   * for as long as it ran. It is throttled and single-flighted, and reads
-   * metadata only — so a container healthcheck costs what a poll's `304` costs.
+   * `look` rather than `current`: a probe reports what this server could serve,
+   * and must not be the thing that goes and asks a source for its channel list,
+   * nor wait for a request that does. It still has to resolve when there is
+   * nothing held at all — without a grid there is nothing to count. The look
+   * itself is throttled, single-flighted and metadata only — so a container
+   * healthcheck costs what a poll's `304` costs.
    */
   async function healthOf(now: Date): Promise<GuideHealth> {
-    // Never resolving: a probe reports what this server holds, and must not be
-    // the thing that goes and asks a source for its channel list — see
-    // `current`. The sweep itself is metadata, which is what makes a health
-    // check cost what a `304` costs.
-    const { print } = await current(now, { resolving: false });
+    const { print } = await look(now);
     const window = windowOf(now);
-    // The one unambiguous "cannot do its job": nothing at all is cached, so
-    // there is no guide to serve. How stale is too stale is the operator's
-    // judgement and not this server's, so age is reported and not ruled on.
+    // The one unambiguous "cannot do its job": nothing of the window is cached.
+    // How stale is too stale is the operator's judgement and not this server's,
+    // so age is reported and not ruled on.
     const ok = print.present > 0;
 
     return {
@@ -1632,24 +1800,11 @@ export async function createGuideHandler(
    * serving what it already has.
    */
   const grabNow = async (): Promise<void> => {
-    // Before the import, not after it: `close` aborts whatever `grabbing`
-    // holds, and on the first run that import is a real module load. A
-    // controller published only afterwards leaves a window in which stopping
-    // the server aborts nothing and then waits out the whole grab.
     const stops = new AbortController();
 
     grabbing = stops;
 
-    const { runGrab } = await import('../build.js');
-
     try {
-      // `close` may have happened while that import was resolving, and an
-      // aborted signal is not enough on its own: `runGrab` opens the cache and
-      // resolves the config before it looks at one.
-      if (stopped) {
-        return;
-      }
-
       await runGrab(config, {
         // This server's own store rather than one of its own: `RunOptions.cache`
         // is the caller's and is left open. A second store would be wasteful for
@@ -1669,20 +1824,44 @@ export async function createGuideHandler(
       runs++;
       // The held snapshot predates everything this wrote, so the next poll has
       // to sweep rather than trust it.
-      checkedAt = 0;
+      snapshot &&= { ...snapshot, lookAgainAt: 0 };
     }
+  };
+
+  /**
+   * Grab once `delay` is over, and plan the one after.
+   *
+   * Not `unref`'d: a server whose only remaining work is the next grab is
+   * still a server that should be running.
+   */
+  const grabIn = (delay: number): void => {
+    if (delay > MAX_TIMEOUT_MS) {
+      timer = setTimeout(() => grabIn(delay - MAX_TIMEOUT_MS), MAX_TIMEOUT_MS);
+
+      return;
+    }
+
+    timer = setTimeout(() => {
+      running = grabNow().finally(() => {
+        running = undefined;
+        planNext();
+      });
+    }, delay);
   };
 
   /**
    * Ask the schedule when to run, and set the timer it asks for.
    *
-   * Only ever called once nothing is running — at startup, and from the
-   * `finally` of the grab before — so two can never overlap and there is no
-   * overlap to detect. A grab that overruns its own interval simply pushes the
-   * next question later, and the schedule answers from the finish time.
+   * Only ever called once nothing is running — at startup, from the `finally`
+   * of the grab before, and a minute after a schedule failed — so two can never
+   * overlap and there is no overlap to detect. A grab that overruns its own
+   * interval simply pushes the next question later, and the schedule answers
+   * from the finish time.
    */
-  const planNext = (from: Date): void => {
-    if (schedule === undefined || stopped) {
+  const planNext = (from = Date.now()): void => {
+    // No schedule, which a config in plain JavaScript may say with `false` or
+    // `null`.
+    if (!schedule || stopped) {
       return;
     }
 
@@ -1690,44 +1869,49 @@ export async function createGuideHandler(
     // before deciding, and that is a sweep. Nothing waits on this: the server
     // is already answering requests, and all that is pending is a timer.
     void (async () => {
-      let next: Date | number | undefined;
-
       try {
-        next = await schedule({
-          from,
+        const next = await schedule({
+          from: new Date(from),
           runs,
-          cached: () => cachedFor(from),
+          cached: () => cachedFor(new Date(from)),
           timeZone,
         });
-      } catch (error) {
-        // A schedule that threw has said nothing about when to run again, and
-        // guessing on its behalf would be the wrong hour forever. Reported
-        // rather than thrown: the process must not end over it, and a server
-        // that cannot plan is still a server that can serve.
-        if (!stopped) {
-          emit({ type: 'serve:grabFailed', error });
+
+        // `close` may have happened while it was deciding, and a timer set
+        // after that is one nobody will clear. And `null` is how some cron
+        // libraries say there is no next time.
+        if (next == null || stopped) {
+          return;
         }
 
-        return;
+        // `?.`, because a schedule in plain JavaScript can answer with anything.
+        const at = typeof next === 'number' ? next : next.getTime?.();
+
+        if (!Number.isFinite(at)) {
+          throw new TypeError(
+            `Invalid grab answer: ${String(next)} (expected a Date, a number of epoch milliseconds, or undefined to stop)`,
+          );
+        }
+
+        grabIn(Math.max(runs === 0 ? 0 : MIN_GRAB_GAP_MS, at - from));
+      } catch (error) {
+        // A schedule that failed has said nothing about when to run, and
+        // guessing on its behalf would be the wrong hour forever, so it is
+        // asked again. Reported rather than thrown: the process must not end
+        // over it, and a server that cannot plan is still a server that can
+        // serve.
+        if (!stopped) {
+          // Before the report, as whoever is told may close the server.
+          timer = setTimeout(planNext, ASK_AGAIN_MS);
+          emit({
+            type: 'serve:grabFailed',
+            error: new Error(
+              'the schedule did not say when the next grab is, and is asked again in a minute',
+              { cause: error },
+            ),
+          });
+        }
       }
-
-      // `close` may have happened while it was deciding, and a timer set after
-      // that is one nobody will clear.
-      if (next === undefined || stopped) {
-        return;
-      }
-
-      const at = typeof next === 'number' ? next : next.getTime();
-      const delay = Math.max(runs === 0 ? 0 : MIN_GRAB_GAP_MS, at - from.getTime());
-
-      // Not `unref`'d: a server whose only remaining work is the next grab is
-      // still a server that should be running.
-      timer = setTimeout(() => {
-        running = grabNow().finally(() => {
-          running = undefined;
-          planNext(new Date());
-        });
-      }, delay);
     })();
   };
 
@@ -1745,12 +1929,13 @@ export async function createGuideHandler(
       present: print.present,
       expected: print.expected,
       // Not the epoch: with nothing cached the newest `grabbedAt` is zero, and
-      // a date from 1970 reads like a fact rather than like an absence.
-      ...(print.present > 0 ? { grabbedAt: print.lastModified } : {}),
+      // a date from 1970 reads like a fact rather than like an absence. And a
+      // copy, as a schedule may set it to count on from there.
+      ...(print.present > 0 ? { grabbedAt: new Date(print.lastModified) } : {}),
     };
   };
 
-  planNext(options.now ?? new Date());
+  planNext(options.now?.getTime());
 
   let closing: Promise<void> | undefined;
 
@@ -1787,6 +1972,10 @@ export async function createGuideHandler(
       // connections it still holds — after the grab has been called off, and
       // before the cache those requests are reading is taken away.
       await options.shutdown?.();
+      // Not before it: a server that answers what it has begun may be waiting
+      // for these. After it nobody is, and what a source says now would be
+      // reported, or stored, by a handler that has stopped.
+      reading.abort(new Error('the handler was closed'));
 
       // Aborted above, awaited here: a grab still unwinding would otherwise be
       // reading a store that `cache.close()` is about to take away.
@@ -1987,7 +2176,63 @@ export async function createGuideHandler(
     options.signal?.addEventListener('abort', () => void close(), { once: true });
   }
 
+  /** See {@link GuideHandler.programmes}. */
+  async function* programmes(query: GuideProgrammesQuery): AsyncGenerator<GuideChannelProgrammes> {
+    for (const name of ['from', 'to'] as const) {
+      // Refused, since nothing is before or after one: every channel would come
+      // with nothing on.
+      if (Number.isNaN(query[name]?.getTime())) {
+        throw new TypeError(`programmes() was given an invalid date for ${name}`);
+      }
+    }
+
+    if (query.channels.length === 0) {
+      return;
+    }
+
+    query.signal?.throwIfAborted();
+
+    const now = options.now ?? new Date();
+    const asked = new Set(query.channels);
+    const { sites, derived, meta } = await current(now);
+    const guide = await prepareGuide(
+      {
+        ...guideOptions(now, sites, derived, meta),
+        // The ones asked about, out of lists the snapshot has narrowed to the
+        // config's own selection already — the source a derived channel there
+        // keeps included, so one is in this answer exactly when it is in the
+        // guide. A derived channel's source is read as the selection adds it,
+        // and handed over only if it was asked about itself.
+        channels: [...asked],
+        ...(query.signal ? { signal: query.signal } : {}),
+      },
+      // Only up to the day after the stretch: a now-and-next over the week to
+      // come reads two of its days, or three late in the evening, not seven.
+      query.to,
+    );
+
+    // The base the guide has when no request says otherwise: `serve.baseUrl`
+    // where it is fixed, or the config's own. One read off a request — `true`,
+    // or a function of one — has no request here to be read off.
+    const declared = config.serve?.baseUrl;
+    const base = resolvedBase(
+      typeof declared === 'string' || declared instanceof URL ? declared : config.baseUrl,
+    );
+
+    // Stage by stage, a channel-day at a time: the channels asked about, what
+    // is on in the stretch, shaped as the guide is — its profile, extensions
+    // and base — and gathered into a channel each.
+    yield* through(
+      guide.batches(),
+      channelsIn(asked),
+      within(query.from, query.to),
+      shaped(shapingOf(outputOptions(config), base)),
+      byChannel(),
+    );
+  }
+
   return {
+    programmes,
     // Cast because the overload is a promise TypeScript cannot check from one
     // implementation: that the body is the health state exactly when the route
     // asked for was `health`. The branch that makes it true is twenty lines up

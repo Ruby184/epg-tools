@@ -1,8 +1,9 @@
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import { resolveConfigSource, type EpgConfig } from '../config.js';
-import { guideStream, runGrab } from '../build.js';
+import { buildWith, guideStream } from '../build.js';
 import { fellShort } from '../grabber/main.js';
+import { writeGuide } from '../merge/guide.js';
 import { OptionError } from '../core/options.js';
 import { OutputError, writeOutput } from '../core/output.js';
 import { drain, queueLine, writeFlushed, writeLines } from '../core/streams.js';
@@ -300,18 +301,33 @@ async function execute(
     ...(options.signal ? { signal: options.signal } : {}),
   };
 
+  const output = values.output ?? stdout;
   let short = false;
 
-  if (options.grab !== false) {
+  if (options.grab === false) {
+    // Not begun by a run that is off already, as a build begins none: its merge
+    // first asks as it comes to the programmes, with the channels out by then.
+    if (options.signal?.aborted !== true) {
+      await writeOutput(output, guideStream(selected, runOptions), {
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    }
+  } else {
+    // What `epg build` runs, its guide written here instead. One cache is open
+    // for both halves, so one kept in memory still has what was just grabbed.
+    //
     // The summary line and the failures under it are the reporter's, which is
     // what stops this grabber saying both in a format of its own — and is why
     // it now mentions what a source said was unchanged, which its own line
     // silently dropped.
-    //
+    const summary = await buildWith(selected, runOptions, (guide) =>
+      writeGuide({ ...guide, output }),
+    );
+
     // Whether what is missing is too much is the config's to say, through the
     // same rule the `epg` CLI applies — a grabber run nightly by tv_grab has
     // the same reason to tolerate one flaky channel out of two thousand.
-    short = fellShort(await runGrab(selected, runOptions), selected.allowMissing);
+    short = fellShort(summary, selected.allowMissing);
   }
 
   // A cancelled run writes nothing: the reference grabbers are read by a
@@ -322,10 +338,6 @@ async function execute(
 
     return EXIT_CANCELLED;
   }
-
-  await writeOutput(values.output ?? stdout, guideStream(selected, runOptions), {
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
 
   // Partial data is reported as a failure, as the reference grabbers do, and
   // outranks any advisory code a capability asked for.

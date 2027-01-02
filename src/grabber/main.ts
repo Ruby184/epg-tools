@@ -22,6 +22,8 @@ export type {
   M3uSkipReason,
 } from './channels.js';
 export type { SiteConnection } from './connection.js';
+export { defineGridSite } from './grid-source.js';
+export type { GridContext, GridSiteOptions, GridSlot } from './grid-source.js';
 export { defineM3uSite, guideUrlsFromM3u } from './m3u-source.js';
 export type { M3uSiteOptions } from './m3u-source.js';
 export { retryAfterMs, sitePacing } from './pacing.js';

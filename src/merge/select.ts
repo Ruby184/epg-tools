@@ -55,9 +55,10 @@ export interface ChannelSelection {
  * it; and a selection that keeps `X` alone must not leave `X+1` behind, which a
  * filter on the sites cannot do anything about.
  *
- * An unselected declaration in the middle of a chain is flattened rather than
- * kept: `X+2` shifting a dropped `X+1` becomes `X+2` shifting `X` by both
- * offsets, since a shift of a shift is one shift.
+ * A chain is flattened, whether or not its middle is selected: `X+2` shifting
+ * `X+1` becomes `X+2` shifting `X` by both offsets, since a shift of a shift is
+ * one shift. Flattened part of the way, to a middle that is selected, the
+ * offsets added up could come to a day or more, which the whole chain's do not.
  *
  * Idempotent, which is what lets every caller ask rather than pass the answer
  * around: run against a config whose `channels` already carries the sources this
@@ -78,13 +79,12 @@ export function channelSelection(config: Selectable): ChannelSelection | undefin
 
   const byId = new Map(declarations.map((declaration) => [declaration.xmltvId, declaration]));
   const kept = declarations.filter((declaration) => selected.has(declaration.xmltvId));
-  const keptIds = new Set(kept.map((declaration) => declaration.xmltvId));
 
   const derived = kept.map((declaration) => {
     const seen = new Set([declaration.xmltvId]);
     let { from, offset } = declaration;
 
-    while (byId.has(from) && !keptIds.has(from) && !seen.has(from)) {
+    while (byId.has(from) && !seen.has(from)) {
       const step = byId.get(from)!;
 
       seen.add(from);
@@ -92,8 +92,7 @@ export function channelSelection(config: Selectable): ChannelSelection | undefin
       from = step.from;
     }
 
-    // Whatever the chain ends at has to survive the filter. A kept derivation is
-    // already selected; a real channel may not be, and is added.
+    // What the chain ends at has to survive the filter, selected or not.
     wanted.add(from);
 
     return { ...declaration, from, offset };

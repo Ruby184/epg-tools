@@ -23,8 +23,6 @@ const EXTINF = 'EXTINF';
 
 const EXTM3U = 'EXTM3U';
 
-const QUOT = '"'.charCodeAt(0);
-const COMMA = ','.charCodeAt(0);
 const SPACE = ' '.charCodeAt(0);
 const TAB = '\t'.charCodeAt(0);
 const MINUS = '-'.charCodeAt(0);
@@ -195,7 +193,7 @@ export class M3uIptvReader implements M3uTokens<M3uParseEvent> {
 
     this.#pendingAt = this.#line;
 
-    const comma = this.#nameStart(text, 0);
+    const comma = this.#nameStart(text);
     const headEnd = comma === -1 ? text.length : comma;
     const name = comma === -1 ? '' : text.slice(comma + 1);
 
@@ -313,24 +311,31 @@ export class M3uIptvReader implements M3uTokens<M3uParseEvent> {
   /**
    * Where the name begins: the first comma not inside a quoted value, or `-1`.
    *
-   * Counting quotes is enough to know which side of one a comma falls on,
-   * because a quoted string cannot contain a double quote — there is no escape
-   * to unpick and no lookahead needed.
+   * Stepping from quote to quote is enough to know which side of one a comma
+   * falls on, because a quoted string cannot contain a double quote — there is
+   * no escape to unpick and no lookahead needed.
    */
-  #nameStart(text: string, from: number): number {
-    let quoted = false;
+  #nameStart(text: string): number {
+    let comma = text.indexOf(',');
+    let open = text.indexOf('"');
 
-    for (let at = from; at < text.length; at++) {
-      const code = text.charCodeAt(at);
+    while (open !== -1 && open < comma) {
+      const close = text.indexOf('"', open + 1);
 
-      if (code === QUOT) {
-        quoted = !quoted;
-      } else if (code === COMMA && !quoted) {
-        return at;
+      if (close === -1) {
+        return -1;
       }
+
+      // Only when it was inside: looked for again at every quote, a line of
+      // nothing but quotes would take time that grows with its square.
+      if (comma < close) {
+        comma = text.indexOf(',', close);
+      }
+
+      open = text.indexOf('"', close + 1);
     }
 
-    return -1;
+    return comma;
   }
 
   /**

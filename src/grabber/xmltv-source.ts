@@ -32,6 +32,7 @@ import {
   xmltvChannelInfo,
   type XmltvDayZone,
 } from './xmltv-document.js';
+import { unrevalidated } from './revalidate.js';
 import type {
   ChannelsSource,
   GrabberChannel,
@@ -46,8 +47,8 @@ import type {
  * The second form is for a source that has to be read to find out — an M3U
  * playlist naming its guide in `x-tvg-url`, which is what
  * {@link defineM3uSite} is built on. It is handed the site's own HTTP client so
- * that lookup goes out with the site's headers, proxy and retry, and it is
- * called **once**, its answer shared by the channel pass and the grab.
+ * that lookup goes out with the site's headers, proxy and retry, and its answer
+ * is kept for ten minutes, which the channel pass and the grab share.
  */
 export type XmltvUrlSource =
   | string
@@ -104,6 +105,36 @@ export interface XmltvSiteOptions<TData = XmltvChannel> extends Omit<
 }
 
 /**
+ * `look`, with what it found kept for ten minutes.
+ *
+ * A run asks twice, for its channels and for its guide, and a `tv_grab_*`
+ * program looks for new channels before that: one reading of a playlist does
+ * for them all, even where another site holds the guide up for a while. No
+ * longer than that, since a server does every grab in one process, and the next
+ * one is to look again. A failure is *not* kept, so a lookup that fell over on
+ * a dropped connection is tried again by the next pass.
+ */
+export function keptBriefly<TContext, T>(
+  look: (ctx: TContext) => Promise<T>,
+): (ctx: TContext) => Promise<T> {
+  let found: Promise<T> | undefined;
+  let askedAt = 0;
+
+  return (ctx) => {
+    if (found === undefined || Date.now() - askedAt >= 10 * 60_000) {
+      askedAt = Date.now();
+      found = look(ctx).catch((error: unknown) => {
+        found = undefined;
+
+        throw error;
+      });
+    }
+
+    return found;
+  };
+}
+
+/**
  * A published XMLTV guide as a site.
  *
  * ```ts
@@ -127,33 +158,23 @@ export function defineXmltvSite<TData = XmltvChannel>(
   } = options;
 
   /**
-   * Where the document is, worked out at most once.
+   * Where the document is.
    *
-   * Memoized because both passes ask and a lookup can be a whole request of its
-   * own — reading an M3U playlist to find its `x-tvg-url`, say. A failure is
-   * *not* kept: a lookup that fell over on a dropped connection should be tried
-   * again by the next pass rather than poisoning the site for the process.
+   * Kept because both passes ask, and a lookup can be a whole request of its
+   * own — reading an M3U playlist to find its `x-tvg-url`, say. Asked outright,
+   * whatever the guide itself is asked with: a 304 to it would be taken for the
+   * guide's, and says nothing of that.
    */
-  let located: Promise<string> | undefined;
-
-  const locate = (http: StreamContext['http'], signal?: AbortSignal): Promise<string> => {
-    located ??= Promise.resolve(
-      typeof url === 'function' ? url({ http, ...(signal ? { signal } : {}) }) : url,
-    ).catch((error: unknown) => {
-      located = undefined;
-
-      throw error;
-    });
-
-    return located;
-  };
+  const locate = keptBriefly((ctx: { http: StreamContext['http']; signal?: AbortSignal }) =>
+    unrevalidated(async () => (typeof url === 'function' ? url(ctx) : url)),
+  );
 
   /** One request for the document, the same way for both passes. */
   const fetchDocument = async (
     http: StreamContext['http'],
     signal?: AbortSignal,
   ): Promise<{ response: Response; at: string }> => {
-    const at = await locate(http, signal);
+    const at = await locate({ http, ...(signal ? { signal } : {}) });
 
     return {
       response: await http.get(at, {

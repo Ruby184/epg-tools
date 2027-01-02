@@ -1,4 +1,4 @@
-import { parseXmltvDate, writeXmltvStream } from '../src/xmltv/main.js';
+import { writeXmltvStream, XmltvDate } from '../src/xmltv/main.js';
 import type {
   XmltvChannel,
   XmltvProcessingInstruction,
@@ -50,8 +50,8 @@ export function makeGuide(channelCount: number, days: number, programmesPerDay: 
 
         const programme: XmltvProgramme = {
           channel: id,
-          start: new Date(start),
-          stop: new Date(start + duration),
+          start: XmltvDate.from(new Date(start)),
+          stop: XmltvDate.from(new Date(start + duration)),
           title: [
             { value: `Programme ${tag}`, lang: 'en' },
             { value: `Relácia ${tag}`, lang: 'sk' },
@@ -63,7 +63,7 @@ export function makeGuide(channelCount: number, days: number, programmesPerDay: 
               lang: 'en',
             },
           ],
-          date: parseXmltvDate('2026'),
+          date: XmltvDate.parse('2026'),
           category: [
             { value: 'News', lang: 'en' },
             { value: 'Správy', lang: 'sk' },
@@ -110,7 +110,10 @@ export function makeGuide(channelCount: number, days: number, programmesPerDay: 
         };
 
         if (p % 4 === 0) {
-          programme.previouslyShown = { start: new Date(start - 7 * DAY_MS), channel: id };
+          programme.previouslyShown = {
+            start: XmltvDate.from(new Date(start - 7 * DAY_MS)),
+            channel: id,
+          };
         }
 
         if (p % 6 === 0) {

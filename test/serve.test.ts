@@ -4,14 +4,19 @@ import { get } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
+import { guideStream, runGrab } from '../src/build.js';
 import type { EpgConfig } from '../src/config.js';
 import type { EpgEventMap } from '../src/core/events.js';
+import type { SiteConfig } from '../src/grabber/types.js';
 import { outputFingerprint, serveGuide, type GuideServer } from '../src/serve/main.js';
-import type { GuideCached, NextGrab } from '../src/serve/schedule.js';
+import { grabEvery, type GuideCached, type NextGrab } from '../src/serve/schedule.js';
+import { parseXmltvString } from '../src/xmltv/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 import { toDayString } from '../src/core/days.js';
 import { collect } from './reporting.js';
@@ -22,7 +27,7 @@ const DAY = '2026-09-03';
 function programme(channel: string, hour: number, title = 'Show'): XmltvProgramme {
   return {
     channel,
-    start: new Date(`${DAY}T0${hour}:00:00.000Z`),
+    start: XmltvDate.from(new Date(`${DAY}T0${hour}:00:00.000Z`)),
     title: [{ value: title }],
   };
 }
@@ -47,6 +52,7 @@ let servers: GuideServer[] = [];
 let dirs: string[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(servers.map((server) => server.close()));
   await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
   servers = [];
@@ -241,6 +247,69 @@ describe('serveGuide', () => {
     const server2 = await serve(config, cache, { revalidateMs: 0, sitesMaxAgeMs: 0 });
 
     expect(await (await fetch(server2.url)).text()).toContain('source-info-name="2 channels"');
+  });
+
+  it('asks the config’s functions what a merge asks them, and serves its guide', async () => {
+    const asked: string[] = [];
+    const site = (name: string, hour: string, ids: string[]): SiteConfig<unknown> => ({
+      site: name,
+      channels: ids.map((id) => ({ xmltvId: id, siteId: id, name: id })),
+      request: async () => ({}),
+      parseDay: ({ at, programme: airing }) => [airing(at(hour), name)],
+    });
+    const config: EpgConfig = {
+      ...configFor([]),
+      timeZone: 'UTC',
+      sites: [
+        site('a.example', '06:00', ['one', 'two']),
+        site('b.example', '09:00', ['one']),
+        site('c.example', '12:00', ['one']),
+      ],
+      channels: ['one', 'one.plus1'],
+      merge: {
+        // Two of them, which asked about in turn would come out as one.
+        cover: ({ offers }) => {
+          asked.push(`cover of ${String(offers.length)}`);
+
+          return offers.slice(0, -1);
+        },
+      },
+      // By a channel that is not selected, which is one of those there are.
+      derived: ({ channels }) => {
+        asked.push(`derived of ${String(channels.length)}`);
+
+        return channels.some(({ xmltvId }) => xmltvId === 'two')
+          ? [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }]
+          : [];
+      },
+      meta: ({ channels }) => {
+        asked.push(`meta of ${String(channels.length)}`);
+
+        return { sourceInfoName: `${String(channels.length)} channels` };
+      },
+    };
+    const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+
+    await runGrab(config, { now: NOW, cache });
+
+    const merged = await text(guideStream(config, { now: NOW, cache }));
+    const { programmes, meta } = parseXmltvString(merged);
+
+    expect(meta?.sourceInfoName).toBe('3 channels');
+    expect(
+      programmes.map(({ channel, start }) => `${channel} ${start.toISOString().slice(11, 16)}`),
+    ).toEqual(['one 06:00', 'one 09:00', 'one.plus1 07:00', 'one.plus1 10:00']);
+
+    asked.length = 0;
+
+    const server = await serve(config, cache, { revalidateMs: 0 });
+
+    expect(await (await fetch(server.url)).text()).toBe(merged);
+    expect(asked).toEqual(['cover of 3', 'derived of 3', 'meta of 3']);
+
+    // Taken again over the lists in hand, with nothing left to choose.
+    expect(await (await fetch(server.url)).text()).toBe(merged);
+    expect(asked.slice(3)).toEqual(['derived of 3', 'meta of 3']);
   });
 
   it('writes urls for the host that asked, when told to', async () => {
@@ -558,13 +627,14 @@ describe('serveGuide', () => {
 
     await (await fetch(server.url)).text();
 
-    // 200 keys over one day, so several questions rather than one of 200.
+    // 200 keys over one day, and as many of the day before for what is on as it
+    // begins, so several questions rather than one of 400.
     expect(asked.length).toBeGreaterThan(1);
     expect(Math.max(...asked)).toBeLessThanOrEqual(64);
     // And bounded: not every batch started at once.
     expect(mostOpenAtOnce).toBeLessThanOrEqual(8);
     // Every key still answered for, in order — the fingerprint depends on it.
-    expect(asked.reduce((sum, n) => sum + n, 0)).toBe(ids.length);
+    expect(asked.reduce((sum, n) => sum + n, 0)).toBe(2 * ids.length);
   });
 
   it('does not settle the validator until the whole window has', async () => {
@@ -651,7 +721,9 @@ describe('serveGuide', () => {
           id,
           Array.from({ length: 20 }, (_, h) => ({
             channel: id,
-            start: new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            start: XmltvDate.from(
+              new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            ),
             title: [{ value: `Show ${h} ${'x'.repeat(200)}` }],
           })),
         ]),
@@ -822,7 +894,9 @@ describe('serveGuide', () => {
           id,
           Array.from({ length: 20 }, (_, h) => ({
             channel: id,
-            start: new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            start: XmltvDate.from(
+              new Date(new Date(`${DAY}T00:00:00.000Z`).getTime() + h * 3600000),
+            ),
             title: [{ value: `Show ${h} ${'x'.repeat(200)}` }],
           })),
         ]),
@@ -1517,7 +1591,7 @@ describe('serveGuide grabbing on a schedule', () => {
           parseDay: ({ day }) => [
             {
               channel: 'one',
-              start: new Date(`${day}T06:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
               title: [{ value: 'Grabbed' }],
             },
           ],
@@ -1544,6 +1618,10 @@ describe('serveGuide grabbing on a schedule', () => {
   ): Promise<GuideServer> {
     return serve(config, cache, { ...options, now: new Date() });
   }
+
+  /** A clock the test moves. */
+  const byHand = () =>
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: NOW });
 
   it('grabs at startup when the schedule asks for now, into the served cache', async () => {
     const cache = cacheWith({});
@@ -1600,6 +1678,24 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(seen[1]!.grabbedAt).toBeInstanceOf(Date);
   });
 
+  it('serves the date of the last grab though a schedule counted on from it', async () => {
+    const cache = cacheWith({ one: [programme('one', 6)] });
+    await cache.seed('2026-09-03T04:00:00.000Z');
+
+    const grab = vi.fn<NextGrab>(async ({ cached }) => {
+      const { grabbedAt } = await cached();
+
+      return grabbedAt!.setHours(28);
+    });
+    const server = await serve(configFor(['one']), cache, { grab });
+
+    await grab.mock.results[0]!.value;
+
+    const { headers } = await fetch(server.url);
+
+    expect(headers.get('last-modified')).toBe('Thu, 03 Sep 2026 04:00:00 GMT');
+  });
+
   it('asks again after each run, with the count of those already finished', async () => {
     const cache = cacheWith({});
     const log = collect();
@@ -1619,15 +1715,30 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(seen).toEqual([0, 1, 2, 3]);
   });
 
-  it('stops scheduling when the schedule answers with nothing', async () => {
-    const cache = cacheWith({});
+  // `null` is what croner's `nextRun` says when there is no next time. Types
+  // would refuse it.
+  it.each([undefined, null])('stops scheduling when the schedule answers %s', async (nothing) => {
+    byHand();
+
     const log = collect();
+    const grab = (() => nothing) as NextGrab;
 
-    await serveNow(grabbable(), cache, { grab: () => undefined, reporter: log.reporter });
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
+  });
 
-    expect(log.of('grab:done')).toHaveLength(0);
+  it.each([false, null])('has no schedule in a config that says %s', async (off) => {
+    byHand();
+
+    const log = collect();
+    const config = { ...grabbable(), serve: { grab: off as unknown as NextGrab } };
+
+    await serveNow(config, cacheWith({}), { reporter: log.reporter });
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
   });
 
   it('keeps serving when a grab throws, and reports it', async () => {
@@ -1654,24 +1765,66 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(await response.text()).toContain('<channel id="one">');
   });
 
-  it('does not grab again after it has been closed', async () => {
-    const cache = cacheWith({});
+  it.each<[string, NextGrab]>([
+    ['whose next is tomorrow', ({ from }) => from.getTime() + 86_400_000],
+    ['whose next is far away', ({ from }) => from.getTime() + 60 * 86_400_000],
+    [
+      'that failed',
+      () => {
+        throw new Error('no answer');
+      },
+    ],
+  ])('leaves no timer once closed, after a schedule %s', async (_what, grab) => {
+    byHand();
+
+    const server = await serveNow(grabbable(), cacheWith({}), { grab });
+
+    expect(vi.getTimerCount()).toBe(1);
+    await server.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['answers', 'fails'])('plans nothing once closed, when its schedule %s', async (then) => {
+    byHand();
+
     const log = collect();
-    const server = await serveNow(grabbable(), cache, {
-      grab: ({ from }) => from.getTime() + 5,
+    const { promise, resolve, reject } = Promise.withResolvers<Date>();
+    const server = await serveNow(grabbable(), cacheWith({}), {
+      grab: () => promise,
       reporter: log.reporter,
     });
 
-    await vi.waitFor(() => expect(log.of('grab:done').length).toBeGreaterThan(0));
     await server.close();
 
-    const after = log.of('grab:done').length;
+    if (then === 'answers') {
+      resolve(new Date(NOW.getTime() + 60_000));
+    } else {
+      reject(new Error('the cache is closed'));
+    }
 
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(0);
 
-    // A timer left running is exactly what this catches: the schedule above
-    // would have fired several more times in that window.
-    expect(log.of('grab:done')).toHaveLength(after);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
+  });
+
+  it('plans nothing when it is closed by whoever is told that its schedule failed', async () => {
+    byHand();
+
+    const { promise, reject } = Promise.withResolvers<Date>();
+    const server = await serveNow(grabbable(), cacheWith({}), {
+      grab: () => promise,
+      reporter: ({ type }) => {
+        if (type === 'serve:grabFailed') {
+          void server.close();
+        }
+      },
+    });
+
+    reject(new Error('no answer'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('stops a grab in flight rather than waiting it out', async () => {
@@ -1743,5 +1896,76 @@ describe('serveGuide grabbing on a schedule', () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     expect(log.of('grab:done')).toHaveLength(1);
+  });
+
+  it.each<[string, () => unknown, string]>([
+    [
+      'throws',
+      () => {
+        throw new Error('no answer');
+      },
+      'no answer',
+    ],
+    ['answers with an invalid date', () => new Date('soon'), 'Invalid grab answer: Invalid Date'],
+    ['answers with Infinity', () => Infinity, 'Invalid grab answer: Infinity'],
+    ['answers with false', () => false, 'Invalid grab answer: false'],
+  ])('asks again, a minute later, a schedule that %s', async (_what, fails, said) => {
+    byHand();
+
+    const log = collect();
+    const grab = vi.fn<NextGrab>().mockImplementationOnce(fails as NextGrab);
+
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
+    expect(log.messages.join('\n')).toContain(`asked again in a minute: ${said}`);
+
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(grab).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    // From the moment it is asked again, and with no grab counted.
+    expect(grab).toHaveBeenCalledTimes(2);
+    expect(grab.mock.lastCall![0]).toMatchObject({ from: new Date(), runs: 0 });
+  });
+
+  it('fills an empty cache though it could not be read as the server started', async () => {
+    byHand();
+
+    const cache = cacheWith({});
+    const log = collect();
+
+    vi.spyOn(cache, 'getMetas').mockRejectedValueOnce(new Error('database is locked'));
+    await serveNow(grabbable(), cache, {
+      grab: grabEvery('1d', { at: '04:00', timeZone: 'UTC' }),
+      reporter: log.reporter,
+    });
+    expect(log.of('serve:grabFailed')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(log.of('grab:done')).toHaveLength(1));
+  });
+
+  it.each<[string, number, (from: Date, wait: number) => number]>([
+    ['further off than one timer can', 60 * 86_400_000, (from, wait) => from.getTime() + wait],
+    // Which moves the date it was given as well.
+    [
+      'set on the date it was given',
+      3_600_000,
+      (from, wait) => from.setTime(from.getTime() + wait),
+    ],
+  ])('waits for a time %s', async (_what, wait, next) => {
+    byHand();
+
+    const log = collect();
+    const grab = vi.fn<NextGrab>(({ from, runs }) => (runs === 0 ? next(from, wait) : undefined));
+
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
+    await vi.advanceTimersByTimeAsync(wait - 1);
+    expect(log.of('grab:done')).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(grab).toHaveBeenCalledTimes(2));
+    expect(log.of('grab:done')).toHaveLength(1);
+    // And the one after is asked for from there.
+    expect(grab.mock.lastCall![0].from.getTime()).toBeGreaterThanOrEqual(NOW.getTime() + wait);
   });
 });

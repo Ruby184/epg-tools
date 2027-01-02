@@ -55,7 +55,11 @@ export interface EpgCacheConfig {
    */
   driver?: CacheDriverName | CacheDriverFactory;
   staleness?: Partial<StalenessPolicy>;
-  /** Remove cached days older than today after a successful grab. Defaults to true. */
+  /**
+   * Remove cached days older than yesterday after a grab. Defaults to true.
+   *
+   * Yesterday stays, for what is still on as today begins.
+   */
   prune?: boolean;
   /**
    * One more reason a cached entry is void, beyond the ones every cache has.
@@ -137,9 +141,10 @@ export interface EpgConfig {
    * a shift of it instead.
    *
    * A **function** is asked once per run, with the channels the sites resolved
-   * to — for a lineup that is not written down here. A list cannot follow one
-   * that changes: `epg serve` reads this configuration once and goes on serving
-   * under it, so a channel added between grabs would never get its `+1`.
+   * to, as `merge.cover` leaves them — for a lineup that is not written down
+   * here. A list cannot follow one that changes: `epg serve` reads this
+   * configuration once and goes on serving under it, so a channel added between
+   * grabs would never get its `+1`.
    */
   derived?: DerivedChannels;
   /**

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip as gunzipCallback } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { build, createCacheStore, guideStream, runGrab, runMerge } from '../src/build.js';
 import { planRun } from '../src/cli/plan.js';
 import { CacheManager, FsNdjsonCacheDriver, NoCacheDriver } from '../src/cache/main.js';
@@ -20,6 +21,7 @@ import { defineConfig, type EpgConfig } from '../src/config.js';
 import { emitterReporter } from '../src/core/reporters.js';
 import { parseXmltvString } from '../src/xmltv/main.js';
 import { defineSiteConfig, type SiteConfig } from '../src/grabber/types.js';
+import type { ChannelCoverage } from '../src/merge/types.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 
 /**
@@ -56,7 +58,7 @@ function site(fetchedDays: string[]): SiteConfig<unknown> {
       return [
         {
           channel: 'one.example',
-          start: new Date(`${day}T06:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
           title: [{ value: `p-${day}` }],
         },
       ];
@@ -71,6 +73,18 @@ function config(dir: string, overrides: Partial<EpgConfig> = {}): EpgConfig {
     output: join(dir, 'guide.xml'),
     cache: { dir: join(dir, 'cache') },
     ...overrides,
+  };
+}
+
+/** A source answering at once, from no network: a site's call is made, and paced. */
+function answering(sent: () => void = () => undefined): NonNullable<SiteConfig<unknown>['ky']> {
+  return {
+    retry: 0,
+    fetch: async () => {
+      sent();
+
+      return new Response('{}', { headers: { 'content-type': 'application/json' } });
+    },
   };
 }
 
@@ -193,13 +207,15 @@ describe('a channel list fetched before the grab', () => {
     const paced: SiteConfig<unknown> = {
       ...site([]),
       rateLimit: { requests: 1, perMs: 80 },
+      // The day's time taken as it is sent, the list's as its turn begins.
+      ky: answering(() => at.push(Date.now())),
       channels: async () => {
         at.push(Date.now());
 
         return [{ xmltvId: 'one.example', siteId: '1', name: 'One' }];
       },
-      async request({ day }) {
-        at.push(Date.now());
+      async request({ day, http }) {
+        await http.get('http://source.invalid/epg');
 
         return { day };
       },
@@ -219,13 +235,16 @@ describe('a channel list fetched before the grab', () => {
     const counted: number[] = [];
     const learning: SiteConfig<unknown> = {
       ...site([]),
-      channels: async ({ state }) => {
+      ky: answering(),
+      channels: async ({ state, http }) => {
+        await http.get('http://source.invalid/channels');
         state.set('token', 'from the list');
 
         return [{ xmltvId: 'one.example', siteId: '1', name: 'One' }];
       },
-      async request({ day, state }) {
+      async request({ day, state, http }) {
         seen.push(state.get('token'));
+        await http.get('http://source.invalid/epg');
 
         return { day };
       },
@@ -445,7 +464,7 @@ describe('a site whose channel list fails', () => {
       parseDay: ({ day }) => [
         {
           channel: 'unread.one',
-          start: new Date(`${day}T06:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
           title: [{ value: 'Kept' }],
         },
       ],
@@ -521,6 +540,116 @@ describe('a site whose channel list fails', () => {
   });
 });
 
+describe('a site whose fetched channel list cannot be saved', () => {
+  /** A site keeping the list it fetches, of a channel no other site has. */
+  function keeping(): SiteConfig<unknown> {
+    return {
+      ...site([]),
+      site: 'keeping.example',
+      cacheChannels: true,
+      channels: async () => [{ xmltvId: 'two.example', siteId: '2', name: 'Two' }],
+    };
+  }
+
+  /** The run's own store, refusing whatever `keeping.example` would remember. */
+  async function refusingStore(dir: string): Promise<CacheManager> {
+    const store = new CacheManager({
+      driver: new FsNdjsonCacheDriver({ dir: join(dir, 'cache') }),
+    });
+    const setState = store.setState.bind(store);
+
+    vi.spyOn(store, 'setState').mockImplementation(async (name, ...rest) => {
+      if (name === 'keeping.example') {
+        throw new Error('EACCES: permission denied');
+      }
+
+      return setState(name, ...rest);
+    });
+
+    return store;
+  }
+
+  it('costs a build that site’s success, and the guide none of its channels', async () => {
+    const dir = await tempDir();
+    const failed: string[] = [];
+
+    const summary = await build(config(dir, { sites: [keeping(), site([])] }), {
+      now: NOW,
+      cache: await refusingStore(dir),
+      reporter: (event) => {
+        if (event.type === 'site:failed') {
+          failed.push(event.site);
+        }
+      },
+    });
+
+    // As a grab counts it: once, as the site's turn ends.
+    expect(summary).toMatchObject({ fetched: 2, sitesFailed: 1 });
+    expect(failed).toEqual(['keeping.example']);
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.channels.map((channel) => channel.id)).toEqual(['two.example', 'one.example']);
+    expect(guide.programmes).toHaveLength(2);
+  });
+
+  it('writes the guide before it says that old days could not be removed', async () => {
+    const dir = await tempDir();
+    const store = await refusingStore(dir);
+
+    // As a site's folder that may not be written to refuses this as well.
+    vi.spyOn(store, 'prune').mockRejectedValue(new Error('EACCES: permission denied, unlink'));
+
+    await expect(
+      build(config(dir, { sites: [keeping(), site([])] }), { now: NOW, cache: store }),
+    ).rejects.toThrow('EACCES: permission denied, unlink');
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.programmes).toHaveLength(2);
+  });
+
+  it('removes old days though the guide cannot be written', async () => {
+    const dir = await tempDir();
+    const epgConfig = config(dir, { days: 1, output: dir });
+
+    await runGrab(epgConfig, { now: new Date('2026-07-10T12:00:00.000Z') });
+    // The folder itself, which no guide can replace.
+    await expect(build(epgConfig, { now: NOW })).rejects.toThrow();
+
+    const xml = await collect(guideStream({ ...epgConfig, days: 30 }, { now: NOW, offset: -10 }));
+
+    expect(xml).toContain('start="20260717');
+    expect(xml).not.toContain('start="20260710');
+  });
+
+  it('leaves a merge that may only read the cache its whole guide, and says so', async () => {
+    const dir = await tempDir();
+    const warnings: string[] = [];
+
+    await runGrab(config(dir, { sites: [keeping(), site([])] }), { now: NOW });
+    // Two days on, when the list is one to fetch again.
+    await runMerge(config(dir, { sites: [keeping(), site([])], days: 3 }), {
+      now: new Date(NOW.getTime() + 2 * 86_400_000),
+      offset: -2,
+      cache: await refusingStore(dir),
+      reporter: (event) => {
+        if (event.type === 'site:warning') {
+          warnings.push(`${event.site} ${event.message}`);
+        }
+      },
+    });
+
+    const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+    expect(guide.channels.map((channel) => channel.id)).toEqual(['two.example', 'one.example']);
+    expect(guide.programmes).toHaveLength(2);
+    expect(warnings).toEqual([
+      'keeping.example what it remembered could not be saved: EACCES: permission denied',
+    ]);
+  });
+});
+
 describe('offset', () => {
   it('moves the grab window without moving "now"', async () => {
     const dir = await tempDir();
@@ -545,21 +674,24 @@ describe('offset', () => {
     const fetchedDays: string[] = [];
     const epgConfig = config(dir, { sites: [site(fetchedDays)], days: 2 });
 
-    await runGrab(epgConfig, { now: NOW, offset: -1 });
+    await runGrab(epgConfig, { now: NOW, offset: -2 });
 
-    expect(fetchedDays).toEqual([YESTERDAY, TODAY]);
+    expect(fetchedDays).toEqual(['2026-07-15', YESTERDAY]);
 
-    // Yesterday is inside the window, so the post-grab prune must spare it —
+    // The 15th is inside the window, so the post-grab prune must spare it —
     // and it must still be readable back out of the cache.
-    const xml = await collect(guideStream(epgConfig, { now: NOW, offset: -1 }));
+    const xml = await collect(guideStream(epgConfig, { now: NOW, offset: -2 }));
 
+    expect(xml).toContain(`start="20260715060000`);
     expect(xml).toContain(`start="20260716060000`);
-    expect(xml).toContain(`start="20260717060000`);
   });
 
-  it('still prunes days before the window', async () => {
+  it.each([
+    ['still prunes days before the window', true],
+    ['keeps them where cache.prune is false', false],
+  ])('%s', async (_what, prune) => {
     const dir = await tempDir();
-    const epgConfig = config(dir, { days: 1 });
+    const epgConfig = config(dir, { days: 1, cache: { dir: join(dir, 'cache'), prune } });
 
     // Seed a stale day well behind the window, then grab.
     await runGrab(config(dir, { sites: [site([])], days: 1 }), {
@@ -569,7 +701,43 @@ describe('offset', () => {
 
     const xml = await collect(guideStream(config(dir, { days: 30 }), { now: NOW, offset: -10 }));
 
-    expect(xml).not.toContain('start="20260710');
+    expect(xml.includes('start="20260710')).toBe(!prune);
+  });
+
+  it.each([
+    ['runGrab', runGrab],
+    ['build', build],
+  ])('prunes by the window, its zone and every site’s calendar, in %s', async (_name, run) => {
+    const dir = await tempDir();
+    const epgConfig = config(dir, {
+      // Which has a grab settle the lists before it begins, as a build does.
+      channels: ['one.example'],
+      sites: [
+        site([]),
+        {
+          ...site([]),
+          site: 'far.example',
+          dayZone: 'Pacific/Pago_Pago',
+          // Whose days are kept however its list fares.
+          channels: () => {
+            throw new Error('its source is down');
+          },
+        },
+      ],
+    });
+    const cache = await createCacheStore(epgConfig);
+    const pruned = vi.spyOn(cache, 'prune');
+
+    // Still the 16th in New York. A guide from its 15th reads the 14th as well,
+    // for what is on as it begins, and that begins on the 13th in Pago Pago.
+    await run(epgConfig, {
+      now: new Date('2026-07-17T02:00:00.000Z'),
+      offset: -1,
+      timeZone: 'America/New_York',
+      cache,
+    });
+
+    expect(pruned.mock.calls).toEqual([[{ before: '2026-07-13' }]]);
   });
 
   it('applies the same window to the grab and the merge', async () => {
@@ -587,6 +755,62 @@ describe('offset', () => {
   });
 });
 
+describe('what is on as the window begins', () => {
+  /** A day at six and a film across midnight, each filed under the day it starts. */
+  function films(fetchedDays: string[] = []): SiteConfig<unknown> {
+    return {
+      ...site(fetchedDays),
+      parseDay({ day, at, programme }) {
+        return [
+          programme(at('06:00'), `day ${day}`).stop(at('23:00')),
+          programme(at('23:00'), `film ${day}`).stop(at('25:30')),
+        ];
+      },
+    };
+  }
+
+  const titles = async (dir: string): Promise<(string | undefined)[]> =>
+    parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8')).programmes.map(
+      (programme) => programme.title[0]?.value,
+    );
+
+  it.each([
+    ['build', build],
+    [
+      'runGrab and runMerge',
+      async (epgConfig: EpgConfig, options: { now: Date }) => {
+        await runGrab(epgConfig, options);
+        await runMerge(epgConfig, options);
+      },
+    ],
+  ])('is in the guide of every run once an earlier one cached it, in %s', async (_name, run) => {
+    const dir = await tempDir();
+    const fetchedDays: string[] = [];
+    const epgConfig = config(dir, { sites: [films(fetchedDays)] });
+
+    // The first run ever has nothing of the day before, and asks for nothing of it.
+    await run(epgConfig, { now: new Date(`${YESTERDAY}T12:00:00.000Z`) });
+    expect(await titles(dir)).toEqual([`day ${YESTERDAY}`, `film ${YESTERDAY}`]);
+
+    // The next day's does, and so does the one after it that day: the prune
+    // between them leaves yesterday.
+    for (let time = 1; time <= 2; time++) {
+      await run(epgConfig, { now: NOW });
+      expect(await titles(dir)).toEqual([`film ${YESTERDAY}`, `day ${TODAY}`, `film ${TODAY}`]);
+    }
+
+    expect(new Set(fetchedDays)).toEqual(new Set([YESTERDAY, TODAY]));
+
+    // And the day after that, yesterday goes.
+    await run(epgConfig, { now: new Date(`${TOMORROW}T12:00:00.000Z`) });
+    expect(await titles(dir)).toEqual([`film ${TODAY}`, `day ${TOMORROW}`, `film ${TOMORROW}`]);
+    expect(await readdir(join(dir, 'cache', 'example.com', 'one.example'))).toEqual([
+      `${TODAY}.ndjson`,
+      `${TOMORROW}.ndjson`,
+    ]);
+  });
+});
+
 describe('a run with a time zone', () => {
   // Half past midnight on the 17th in Bratislava, which is still the 16th in UTC.
   const LATE = new Date('2026-07-16T22:30:00.000Z');
@@ -598,7 +822,7 @@ describe('a run with a time zone', () => {
       parseDay({ day }): XmltvProgramme[] {
         // 00:15 and 20:00 on the day, on Bratislava's summer clock (UTC+2).
         const at = (time: string) =>
-          new Date(new Date(`${day}T${time}:00.000Z`).getTime() - 2 * 3_600_000);
+          XmltvDate.from(new Date(new Date(`${day}T${time}:00.000Z`).getTime() - 2 * 3_600_000));
 
         return [
           { channel: 'one.example', start: at('00:15'), title: [{ value: 'small hours' }] },
@@ -711,6 +935,150 @@ describe('a run with a time zone', () => {
     expect(xml).toContain('start="202607172000 +0200"');
   });
 
+  it('writes a plain Date a site without types hands back in the run’s offset', async () => {
+    const dir = await tempDir();
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      // The run's offset, whatever calendar the site's own days are on.
+      dayZone: 'utc',
+      parseDay() {
+        // What the types no longer allow and a site in JavaScript can still
+        // hand over — as 0.9's own examples did. Frozen, as nothing is written
+        // into what a site may hold on to.
+        return [
+          {
+            channel: 'one.example',
+            start: new Date('2026-07-17T05:00:00.000Z'),
+            stop: new Date('2026-07-17T06:00:00.000Z'),
+            pdcStart: new Date('2026-07-17T05:01:00.000Z'),
+            vpsStart: new Date('2026-07-17T05:02:00.000Z'),
+            date: new Date('2019-05-01T00:00:00.000Z'),
+            previouslyShown: { start: new Date('2026-07-10T05:00:00.000Z') },
+            title: [{ value: 'Morning' }],
+          },
+          // A date that says its offset is left saying it.
+          {
+            channel: 'one.example',
+            start: XmltvDate.parse('20260717060000 +0000'),
+            title: [{ value: 'Said' }],
+          },
+        ].map((entry) => Object.freeze(entry)) as unknown as XmltvProgramme[];
+      },
+    };
+
+    await build(config(dir, { sites: [loose], timeZone: 'Europe/Bratislava' }), { now: LATE });
+
+    const xml = await readFile(join(dir, 'guide.xml'), 'utf8');
+
+    expect(xml).toContain('start="20260717070000 +0200" stop="20260717080000 +0200"');
+    expect(xml).toContain('pdc-start="20260717070100 +0200" vps-start="20260717070200 +0200"');
+    // A production date is written with no offset, and so in no zone.
+    expect(xml).toContain('<date>20190501000000</date>');
+    expect(xml).toContain('<previously-shown start="20260710070000 +0200"');
+    expect(xml).toContain('start="20260717060000 +0000"');
+  });
+
+  const plain = new Date('2026-07-17T05:00:00.000Z');
+
+  it.each([
+    ['start', { start: plain }, '<programme start="20260717070000 +0200"'],
+    ['stop', { stop: plain }, ' stop="20260717070000 +0200"'],
+    ['pdc-start', { pdcStart: plain }, ' pdc-start="20260717070000 +0200"'],
+    ['vps-start', { vpsStart: plain }, ' vps-start="20260717070000 +0200"'],
+    ['date', { date: plain }, '<date>20260717050000</date>'],
+    [
+      'previously-shown',
+      { previouslyShown: { start: plain } },
+      '<previously-shown start="20260717070000 +0200"',
+    ],
+  ])('and does with its %s where that is the only one', async (_field, fields, written) => {
+    const dir = await tempDir();
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      parseDay: () => [
+        {
+          channel: 'one.example',
+          start: XmltvDate.parse('20260717060000 +0200'),
+          title: [{ value: 'Morning' }],
+          ...fields,
+        } as unknown as XmltvProgramme,
+      ],
+    };
+
+    await build(config(dir, { sites: [loose], timeZone: 'Europe/Bratislava' }), { now: LATE });
+
+    expect(await readFile(join(dir, 'guide.xml'), 'utf8')).toContain(written);
+  });
+
+  it('leaves out a date a site without types hands back that is none, and keeps its programme', async () => {
+    const dir = await tempDir();
+    const at = (hour: number) => XmltvDate.from(new Date(Date.UTC(2026, 6, 17, hour)));
+    const given = (hour: number, fields: Record<string, unknown>) =>
+      ({
+        channel: 'one.example',
+        start: at(hour),
+        title: [{ value: `At ${hour}` }],
+        ...fields,
+      }) as unknown as XmltvProgramme;
+    const loose: SiteConfig<unknown> = {
+      ...site([]),
+      parseDay: () => [
+        // How JSON says there is none, which is no mistake.
+        given(6, { stop: null, date: null, previouslyShown: { start: null, channel: 'two' } }),
+        given(7, { stop: '2026-07-17T08:00:00Z', pdcStart: 1_784_271_600 }),
+        given(8, { stop: new Date(Number.NaN), date: new Date('0001-01-01T00:00:00Z') }),
+        given(9, { start: new Date('0001-01-01T00:00:00Z') }),
+        given(10, { start: null }),
+        given(11, { stop: 'late', date: new Date('0001-01-01T00:00:00Z') }),
+        // Milliseconds taken for seconds, each of which is another date.
+        given(12, { stop: new Date(1_784_293_200_000 * 1000) }),
+        given(13, { stop: new Date(1_784_296_800_000 * 1000) }),
+        // Items its `map` stepped over.
+        ...([null, undefined] as unknown as XmltvProgramme[]),
+      ],
+    };
+    const warned: string[] = [];
+
+    await build(
+      config(dir, {
+        sites: [loose],
+        timeZone: 'Europe/Bratislava',
+        merge: { fillStop: false },
+      }),
+      {
+        now: LATE,
+        reporter: (event) => {
+          if (event.type === 'site:warning') {
+            warned.push(event.message);
+          }
+        },
+      },
+    );
+
+    const xml = await readFile(join(dir, 'guide.xml'), 'utf8');
+
+    // Kept in the cache as programmes, and read back out of it for the guide.
+    expect(xml.match(/<title>[^<]*/g)).toEqual([
+      '<title>At 6',
+      '<title>At 7',
+      '<title>At 8',
+      '<title>At 11',
+      '<title>At 12',
+      '<title>At 13',
+    ]);
+    expect(xml).not.toMatch(/ stop=|pdc-start=|<date>/);
+    expect(xml).toContain('<previously-shown channel="two"/>');
+    // Said once, however many programmes it was wrong of.
+    expect(warned).toEqual([
+      'one.example 2026-07-17: stop: expected an XmltvDate (got a string) — left out of 2 programmes',
+      'one.example 2026-07-17: pdc-start: expected an XmltvDate (got a number) — left out of 1 programme',
+      'one.example 2026-07-17: stop: Invalid date value: received an Invalid Date — left out of 1 programme',
+      'one.example 2026-07-17: date: Invalid date value: 0001-01-01T00:00:00.000Z is outside the years 0100–9999 — left out of 2 programmes',
+      'one.example 2026-07-17: stop: Invalid date value: +058512-01-01T16:00:00.000Z is outside the years 0100–9999 — it and others like it left out of 2 programmes',
+      'one.example 2026-07-17: 4 programmes without a valid start left out',
+    ]);
+  });
+
   describe('and a channel list that has to be fetched', () => {
     /** A site whose list is fetched, saying which zones it was told. */
     function listing(seen: string[][]): SiteConfig<unknown> {
@@ -767,7 +1135,7 @@ describe('a run with a time zone', () => {
               );
 
               try {
-                (at as (time: string) => Date)('20:00');
+                (at as (time: string) => unknown)('20:00');
               } catch (error) {
                 seen.push((error as Error).message);
               }
@@ -860,7 +1228,25 @@ describe('a run with a time zone', () => {
       ]);
     });
 
-    it('reads only the days the window covers, each once', async () => {
+    it('has what the day before the window ran on into, once a run cached it', async () => {
+      const dir = await tempDir();
+      const epgConfig = config(dir, { sites: [lateNights], timeZone: 'UTC' });
+
+      await build(epgConfig, { now: new Date(`${YESTERDAY}T12:00:00.000Z`) });
+      // Twice, since the first of them prunes.
+      await build(epgConfig, { now: NOW });
+      await build(epgConfig, { now: NOW });
+
+      const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
+
+      // Five in the morning on the 17th there, filed under the 16th.
+      expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'late 2026-07-16',
+        'evening 2026-07-17',
+      ]);
+    });
+
+    it('reads the days the window covers and the one before them, each once', async () => {
       const dir = await tempDir();
       const epgConfig = config(dir, { sites: [lateNights], days: 2, timeZone: 'UTC' });
       const store = await createCacheStore(epgConfig);
@@ -883,8 +1269,9 @@ describe('a run with a time zone', () => {
 
       await build(epgConfig, { now: NOW, cache: watched });
 
-      // What the grab fetched, and not the day either side of it.
-      expect(read.toSorted()).toEqual(['2026-07-17', '2026-07-18', '2026-07-19']);
+      // What the grab fetched, with the day before it for what is on as the
+      // window begins, and not the day after.
+      expect(read.toSorted()).toEqual(['2026-07-16', '2026-07-17', '2026-07-18', '2026-07-19']);
     });
   });
 
@@ -898,12 +1285,12 @@ describe('a run with a time zone', () => {
           return [
             {
               channel: 'one.example',
-              start: new Date(`${day}T20:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T20:00:00.000Z`)),
               title: [{ value: `evening ${day}` }],
             },
             {
               channel: 'one.example',
-              start: new Date(`${day}T22:15:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T22:15:00.000Z`)),
               title: [{ value: `small hours after ${day}` }],
             },
           ];
@@ -924,9 +1311,11 @@ describe('a run with a time zone', () => {
 
       const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
 
-      // The small hours of the 17th come from the UTC 16th; the 17th's own
-      // late programme is the 18th there, and outside the window.
+      // The small hours of the 17th come from the UTC 16th, and with them its
+      // evening, on until they begin; the 17th's own late programme is the 18th
+      // there, and outside the window.
       expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'evening 2026-07-16',
         'small hours after 2026-07-16',
         'evening 2026-07-17',
       ]);
@@ -1020,6 +1409,7 @@ describe('a run with a time zone', () => {
       const guide = parseXmltvString(await readFile(join(dir, 'guide.xml'), 'utf8'));
 
       expect(guide.programmes.map((programme) => programme.title[0]?.value)).toEqual([
+        'evening 2026-07-16',
         'small hours after 2026-07-16',
         'evening 2026-07-17',
       ]);
@@ -1066,8 +1456,8 @@ describe('a run with a time zone', () => {
           return [
             {
               channel: 'one.example',
-              start: new Date(`${day}T21:30:00.000Z`),
-              stop: new Date(`${day}T23:00:00.000Z`),
+              start: XmltvDate.from(new Date(`${day}T21:30:00.000Z`)),
+              stop: XmltvDate.from(new Date(`${day}T23:00:00.000Z`)),
               title: [{ value: `film ${day}` }],
             },
           ];
@@ -1208,12 +1598,12 @@ describe('cancellation', () => {
     const cache = new CacheManager({
       driver: new FsNdjsonCacheDriver({ dir: join(dir, 'cache') }),
     });
-    const stale = { site: 'example.com', channelId: 'one.example', day: YESTERDAY };
+    const stale = { site: 'example.com', channelId: 'one.example', day: '2026-07-10' };
 
     await cache.write(stale, [
       {
         channel: 'one.example',
-        start: new Date(`${YESTERDAY}T06:00:00.000Z`),
+        start: XmltvDate.from(new Date(`${stale.day}T06:00:00.000Z`)),
         title: [{ value: 'old' }],
       },
     ]);
@@ -1441,7 +1831,7 @@ describe("cover: 'first'", () => {
         return [
           {
             channel: channel.xmltvId,
-            start: new Date(`${day}T06:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
             title: [{ value: `${name}-${channel.xmltvId}` }],
           },
         ];
@@ -1473,6 +1863,32 @@ describe("cover: 'first'", () => {
 
     expect(guide).toContain('<title>a.example-two</title>');
     expect(guide).not.toContain('b.example-two');
+  });
+
+  it.each<[string, string[] | undefined, number]>([
+    ['channels', undefined, 2],
+    ['selected channels', ['two'], 1],
+  ])('says how many %s a site left to another', async (_what, channels, left) => {
+    const dir = await tempDir();
+    const said: string[] = [];
+    const epg = config(dir, {
+      sites: [covering('a.example', ['one', 'two'], []), covering('b.example', ['one', 'two'], [])],
+      ...(channels ? { channels } : {}),
+      merge: { cover: 'first' },
+    });
+
+    await runGrab(epg, {
+      now: NOW,
+      reporter: (event) => {
+        if (event.type === 'site:note') {
+          said.push(`${event.site}: ${event.message}`);
+        }
+      },
+    });
+
+    expect(said).toEqual([
+      `b.example: ${String(left)} channel(s) left to another site by \`cover\``,
+    ]);
   });
 
   it('applies to a grab on its own, which is where the requests are', async () => {
@@ -1576,6 +1992,92 @@ describe("cover: 'first'", () => {
     // everybody, so it is said rather than left to look deliberate.
     expect(said.join('\n')).toContain('c.example');
     expect(asked).toEqual([]);
+  });
+});
+
+describe('a build, beside a grab with a merge after it', () => {
+  /** What the functions below were asked, in the order they were. */
+  const asked: string[] = [];
+  const plusOne: EpgConfig['derived'] = ({ channels }) => {
+    asked.push('derived');
+
+    return channels
+      .filter((channel) => (channel.data as { timeshift: boolean }).timeshift)
+      .map(({ xmltvId }) => ({ xmltvId: `${xmltvId}.plus1`, from: xmltvId, offset: 60 }));
+  };
+  const counted: EpgConfig['meta'] = ({ channels }) => {
+    asked.push('meta');
+
+    return { sourceInfoName: `${String(channels.length)} channels` };
+  };
+  const allButTheLast: ChannelCoverage = ({ xmltvId, offers }) => {
+    asked.push(`cover ${xmltvId}`);
+
+    return offers.slice(0, -1);
+  };
+
+  /** A site with one programme a day on each of its channels, `one` alone with a `+1`. */
+  const source = (name: string, hour: string, ids: string[]): SiteConfig<unknown> => ({
+    site: name,
+    channels: ids.map((id) => ({ xmltvId: id, siteId: id, data: { timeshift: id === 'one' } })),
+    request: async ({ day }) => ({ day }),
+    parseDay: ({ at, programme }) => [programme(at(hour), name)],
+  });
+  const sites = [
+    source('a.example', '06:00', ['one', 'two']),
+    source('b.example', '09:00', ['one', 'three']),
+    source('c.example', '12:00', ['one']),
+  ];
+
+  it.each<[string, Partial<EpgConfig>, string[], string[]]>([
+    [
+      'a `derived` function about what `cover` left',
+      { merge: { cover: 'first' }, derived: plusOne },
+      ['derived'],
+      ['one 06:00', 'two 06:00', 'three 09:00', 'one.plus1 07:00'],
+    ],
+    [
+      'a `cover` that keeps several sites about every offer, and not about its answer',
+      { merge: { cover: allButTheLast } },
+      ['cover one'],
+      ['one 06:00', 'one 09:00', 'two 06:00', 'three 09:00'],
+    ],
+    [
+      'a `meta` function about the channels not selected as well',
+      { channels: ['two'], meta: counted },
+      ['meta'],
+      ['two 06:00', '5 channels'],
+    ],
+    [
+      'all three at once',
+      {
+        channels: ['one.plus1', 'two'],
+        merge: { cover: allButTheLast, channelStrategy: 'first-wins' },
+        derived: () => [{ xmltvId: 'one.plus1', from: 'one', offset: 60 }],
+        meta: counted,
+      },
+      ['cover one', 'meta'],
+      ['one 06:00', 'two 06:00', 'one.plus1 07:00', '4 channels'],
+    ],
+  ])('asks %s, once, and writes the same guide', async (_what, asking, asks, holds) => {
+    const [built, merged] = [await tempDir(), await tempDir()];
+    const shared = { sites, timeZone: 'UTC', ...asking };
+
+    asked.length = 0;
+    await build(config(built, shared), { now: NOW });
+    expect(asked).toEqual(asks);
+
+    await runGrab(config(merged, shared), { now: NOW });
+    await runMerge(config(merged, shared), { now: NOW });
+
+    const guide = await readFile(join(built, 'guide.xml'), 'utf8');
+    const { programmes, meta } = parseXmltvString(guide);
+
+    expect([
+      ...programmes.map(({ channel, start }) => `${channel} ${start.toISOString().slice(11, 16)}`),
+      ...(meta?.sourceInfoName === undefined ? [] : [meta.sourceInfoName]),
+    ]).toEqual(holds);
+    expect(guide).toBe(await readFile(join(merged, 'guide.xml'), 'utf8'));
   });
 });
 
@@ -1958,7 +2460,7 @@ describe('an output profile', () => {
         return [
           {
             channel: 'one.example',
-            start: new Date(`${day}T06:00:00.000Z`),
+            start: XmltvDate.from(new Date(`${day}T06:00:00.000Z`)),
             title: [{ value: `p-${day}` }],
             category: [{ value: 'Movie', lang: 'en' }],
             review: [{ type: 'text', value: 'Good' }],
@@ -2047,7 +2549,7 @@ describe('a cache that cannot be read or made', () => {
     expect(warnings).toEqual([
       expect.stringMatching(
         new RegExp(
-          `^example\\.com: one\\.example ${TODAY}: removed from the cache, its programmes unreadable \\(.+\\) — the day is grabbed again by the next run$`,
+          `^example\\.com: one\\.example ${TODAY}: removed from the cache, its programmes unreadable \\(.+\\) — the day is grabbed again by the next run that covers it$`,
         ),
       ),
     ]);

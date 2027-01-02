@@ -185,7 +185,7 @@ function unmatched(): Explanation {
       if (matching !== undefined) {
         yield (
           `Near misses are looked for only under channelStrategy 'merge-programmes' and ` +
-            `programmeStrategy 'merge', and this merge is under ${matching}.`
+          `programmeStrategy 'merge', and this merge is under ${matching}.`
         );
 
         return;
@@ -579,7 +579,7 @@ function empty(): Explanation {
 
           yield (
             `  ${site}: every channel-day it was asked about came back empty — ${count(list.length, 'channel-day')} on ${count(named.size, 'channel')}: ` +
-              `its parseDay may no longer read what the source sends, or the source has nothing`
+            `its parseDay may no longer read what the source sends, or the source has nothing`
           );
           continue;
         }
@@ -591,7 +591,7 @@ function empty(): Explanation {
 
           yield (
             `  ${site}: nothing after ${last} on any channel — it has not published that far yet: ` +
-              `${spans([...new Set(after.map((one) => one.day))].sort())}, on ${count(named.size, 'channel')}`
+            `${spans([...new Set(after.map((one) => one.day))].sort())}, on ${count(named.size, 'channel')}`
           );
         }
 
@@ -824,9 +824,9 @@ function* spentBy(
 
   yield (
     `  ${done.site} took ${took(done.ms)}` +
-      (parts.length === 0
-        ? '.'
-        : `: ${parts.map(([part, ms]) => `${took(ms)} ${SPENT_ON[part]}`).join(', ')}.`)
+    (parts.length === 0
+      ? '.'
+      : `: ${parts.map(([part, ms]) => `${took(ms)} ${SPENT_ON[part]}`).join(', ')}.`)
   );
 
   const [most] = parts;
@@ -1104,15 +1104,15 @@ function* heldBy(
 
   yield (
     `  ${name}: held ${often(holds)}` +
-      (lengthened > 0
-        ? `, made longer ${often(lengthened)} while it held — for up to ${took(longestMs)} each time it was told`
-        : holds === 1
-          ? `, for ${took(longestMs)}`
-          : `, for up to ${took(longestMs)} at a time`) +
-      (lowest === undefined
-        ? ''
-        : `; concurrency down to ${lowest}` +
-          (last !== undefined && last > lowest ? `, back up to ${last}` : ''))
+    (lengthened > 0
+      ? `, made longer ${often(lengthened)} while it held — for up to ${took(longestMs)} each time it was told`
+      : holds === 1
+        ? `, for ${took(longestMs)}`
+        : `, for up to ${took(longestMs)} at a time`) +
+    (lowest === undefined
+      ? ''
+      : `; concurrency down to ${lowest}` +
+        (last !== undefined && last > lowest ? `, back up to ${last}` : ''))
   );
 
   for (const [status, n] of Object.entries(statuses)) {
@@ -1128,7 +1128,7 @@ function* heldBy(
   if (capped > 0) {
     yield (
       `    Cut short by backoff.maxMs ${often(capped)}, where the source asked for up to ` +
-        `${took(askedMs)}: let go sooner than it wanted, the site is likely to be held again.`
+      `${took(askedMs)}: let go sooner than it wanted, the site is likely to be held again.`
     );
   }
 
@@ -1144,9 +1144,9 @@ function* heldBy(
 
     yield (
       `    It sent ${count(done.requests, 'request')}, ${rate} a second over the ${took(done.outMs)} it had any out unheld, ` +
-        (site?.rateLimit === undefined
-          ? 'with no rateLimit: a rateLimit below that pace would keep it from being held, at the cost of the time that takes.'
-          : `under a rateLimit of ${site.rateLimit.requests} per ${site.rateLimit.perMs}ms: the source allows less than that.`)
+      (site?.rateLimit === undefined
+        ? 'with no rateLimit: a rateLimit below that pace would keep it from being held, at the cost of the time that takes.'
+        : `under a rateLimit of ${site.rateLimit.requests} per ${site.rateLimit.perMs}ms: the source allows less than that.`)
     );
   }
 }

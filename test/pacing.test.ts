@@ -311,6 +311,24 @@ describe('sitePacing', () => {
     }
   });
 
+  it('counts a call made outside any context as the site’s own requests', async () => {
+    const session = openSession(
+      site({
+        requestLabel: 'listings',
+        ky: { retry: 0, fetch: async () => new Response('{}') },
+      }),
+      new CacheManager({ driver: new MemoryCacheDriver() }),
+    );
+
+    try {
+      await session.http.get('http://example.invalid/epg');
+
+      expect(Object.keys(session.requestsBy)).toEqual(['listings']);
+    } finally {
+      session.pacing.dispose();
+    }
+  });
+
   it('tells the clock how long a request waited behind a hold, and no longer', async () => {
     const server = await scripted([{ status: 429 }, { status: 200 }]);
     const session = openSession(
@@ -348,9 +366,11 @@ describe('sitePacing', () => {
       // Local work waiting for a slot, which the cancel drops.
       session.clock.queued();
       run.abort();
+      const { queued } = session.clock.spent();
+
       await new Promise((resolve) => setTimeout(resolve, 30));
 
-      expect(session.clock.spent().queued).toBeLessThan(5);
+      expect(session.clock.spent().queued).toBe(queued);
     } finally {
       session.pacing.dispose();
     }
@@ -408,7 +428,7 @@ describe('sitePacing', () => {
 
   it('tells the clock how long its own rate limit held a request back', async () => {
     const session = openSession(
-      site({ rateLimit: { requests: 1, perMs: 60 } }),
+      site({ rateLimit: { requests: 1, perMs: 250 } }),
       new CacheManager({ driver: new MemoryCacheDriver() }),
     );
 

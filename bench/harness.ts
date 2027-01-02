@@ -9,6 +9,17 @@ import type { Bench, BenchFn, BenchRegistration, BenchResult } from 'vitest';
  */
 export const TIMEOUT = 300_000;
 
+/** A document put together from its parts, as a caller that wants the text does. */
+export async function written(chunks: AsyncIterable<string>): Promise<string> {
+  let out = '';
+
+  for await (const chunk of chunks) {
+    out += chunk;
+  }
+
+  return out;
+}
+
 /**
  * Where a tracked arm leaves its result for the next run to read. Gitignored:
  * a benchmark number is only comparable against one taken on the same machine,

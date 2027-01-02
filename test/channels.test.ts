@@ -222,6 +222,51 @@ describe('matchChannels', () => {
     expect(match?.kind).toBe('name');
   });
 
+  // Without its letters a name is only its number, which another channel may
+  // have as well. It takes the marks too: the two in Hindi differ by a vowel,
+  // the two in Thai by a tone.
+  it.each([
+    ['Cyrillic', 'РОССИЯ 24 HD', 'Россия 24', 'Мир 24'],
+    ['Greek', 'ΣΚΑΪ 1', 'Σκάι 1', 'Αντέννα 1'],
+    // One of them is written without its hamza.
+    ['Arabic', 'إم بي سي 4', 'ام بي سي 4', 'العربية 4'],
+    ['Hindi', 'जी टीवी', 'जी टीवी', 'जो टीवी'],
+    ['Thai', 'ข่าว 1', 'ข่าว 1', 'ข้าว 1'],
+    ['Japanese', 'テレビ東京', 'テレビ東京', 'テレビ朝日'],
+    ['Japanese numbers', 'テレ朝チャンネル１', 'テレ朝チャンネル１', 'テレ朝チャンネル２'],
+  ])('goes by the letters of a name in %s', (_script, wanted, name, other) => {
+    const [match, shifted] = matchChannels(
+      [wanted, `${wanted} +1`].map((asked) => ({ name: asked, value: asked })),
+      [of('other', other), of('other.plus1', `${other} +1`), of('this', name)],
+    );
+
+    expect(match?.matched).toBe(name);
+    // The other's `+1` is not this one's.
+    expect(shifted?.matched).toBeUndefined();
+    expect(shifted?.timeshiftOf).toEqual({ channel: name, offset: 60 });
+  });
+
+  it.each(['BBC One ᴴᴰ', 'BBC One ⁴ᴷ', 'BBC One HD ³', '⚽️ BBC One'])(
+    'leaves out what is only beside the name in %s',
+    (name) => {
+      const [match] = matchChannels([{ name, value: 'want' }], [of('bbcone.uk', 'BBC One')]);
+
+      expect(match?.kind).toBe('name');
+    },
+  );
+
+  it.each(['La 1ª', 'La 1º'])('reads the letter raised in %s as beside the name', (name) => {
+    const [match] = matchChannels([{ name, value: 'want' }], [of('la1.es', 'La 1')]);
+
+    expect(match?.kind).toBe('name');
+  });
+
+  it('keeps a plus, which `Canal+` is not `Canal` without', () => {
+    const [match] = matchChannels([{ name: 'Canal+', value: 'want' }], [of('canal', 'Canal')]);
+
+    expect(match?.kind).toBe('none');
+  });
+
   // The one the backlog got wrong, and the reason to be careful: `+1` is a
   // *different channel*, so folding it into its base would assign a schedule an
   // hour out — confidently, and invisibly.
@@ -234,18 +279,80 @@ describe('matchChannels', () => {
     expect(match?.timeshiftOf).toEqual({ channel: 'Sky One', offset: 60 });
   });
 
-  it.each([
-    ['Sky One +1', 60],
-    ['Sky One +24', 1440],
-    ['Sky One -1', -60],
-    ['Sky One +1h', 60],
-  ])('reads the offset in %s', (name, offset) => {
-    expect(timeshiftOf(name)?.offset).toBe(offset);
+  const spelled = [
+    ...['E4 +1', 'E4+1', 'E4 (+1)', 'E4 + 1', 'E4 +1h', 'E4 HD +1'],
+    ...['E4+1 HD', 'E4+1(HD)', 'E4 (+1)HD', 'E4+1|HD', '[E4+1]', 'E4 [+1]'],
+  ];
+
+  it.each(spelled)('matches a shift however it is spelled, asked for %s', (name) => {
+    for (const other of spelled) {
+      const rivals = [of('e4.uk', 'E4'), of('e4.plus1.uk', other), of('e4.plus2.uk', 'E4+2')];
+      const [match] = matchChannels([{ name, value: 'want' }], rivals);
+
+      expect(match).toMatchObject({ kind: 'name', matched: other });
+    }
   });
 
-  it('leaves a name with no offset alone', () => {
-    expect(timeshiftOf('Channel 4')).toBeUndefined();
-    expect(timeshiftOf('BBC One')).toBeUndefined();
+  // Its sign is punctuation in any other name, and so is dropped there.
+  it('does not take an hour earlier for a number', () => {
+    const [match] = matchChannels([{ name: 'Sky -1', value: 'want' }], [of('sky1.uk', 'Sky 1')]);
+
+    expect(match?.kind).toBe('none');
+  });
+
+  it.each([
+    ['Sky One +1', 60, 'Sky One'],
+    ['Sky One +24 HD', 1440, 'Sky One HD'],
+    ['Sky One -1', -60, 'Sky One'],
+    ['Sky One +1h', 60, 'Sky One'],
+    ['Azteca Uno -2 Horas', -120, 'Azteca Uno'],
+    ['E4+1', 60, 'E4'],
+    ['Channel 4+1 HD', 60, 'Channel 4 HD'],
+    ['ITV1+1', 60, 'ITV1'],
+    ['ТВ1+1', 60, 'ТВ1'],
+    ['Sport 1+2', 120, 'Sport 1'],
+    ['TV 1+1 +2', 120, 'TV 1+1'],
+    ['TV2 + 1', 60, 'TV2'],
+    ['НТВ (+3)', 180, 'НТВ'],
+    ['НТВ+3', 180, 'НТВ'],
+    ['E4 (+1)HD', 60, 'E4 HD'],
+    ['E4 [-1]', -60, 'E4'],
+    // As an XML file may have it.
+    ['Sky\nOne +1', 60, 'Sky\nOne'],
+    ['Россия 1 (-1)', -60, 'Россия 1'],
+  ])('reads the offset in %s', (name, offset, base) => {
+    expect(timeshiftOf(name)).toEqual({ offset, base });
+  });
+
+  it.each([
+    'Channel 4',
+    'BBC One',
+    // The plus is the name's, and so is the number.
+    'CANAL+ 1',
+    'CANAL+ 4K',
+    '1+1 International',
+    'TV 1+1',
+    'Телеканал 1+1 HD',
+    // A dash, and a hyphen.
+    'UK - 5 USA',
+    'Sansad TV - 1',
+    'CHCH-DT-1',
+    // An age, and a day and a week.
+    'Hustler TV (+18)',
+    'Hustler TV [+18]',
+    'Movies +24/7',
+  ])('leaves %s alone, which has no offset', (name) => {
+    expect(timeshiftOf(name)).toBeUndefined();
+  });
+
+  // Each would cost the pattern time growing with its square, or worse.
+  it('reads no shift in a name longer than any name is', { timeout: 1000 }, () => {
+    const long = ['E+1', '1+1', 'E+1x'].map((name) => name.padEnd(100_000, name.slice(1)));
+
+    for (const name of long) {
+      expect(timeshiftOf(name)).toBeUndefined();
+      expect(matchChannels([{ name, value: name }], [of('e4.uk', 'E4')])[0]?.kind).toBe('none');
+    }
   });
 
   it.each([
@@ -266,9 +373,16 @@ describe('matchChannels', () => {
     expect(timeshiftOf(name!)).toEqual({ offset, base: 'Sky One' });
   });
 
+  it.each(['E4+1', '1+1', 'TV 1+1', 'CANAL+', 'UK - 5 USA'])(
+    'round-trips a shift of %s',
+    (base) => {
+      expect(timeshiftOf(timeshiftName(base, 120)!)).toEqual({ offset: 120, base });
+    },
+  );
+
   it('declines an offset it cannot spell, rather than inventing one', () => {
-    // 90 minutes has no form `TIMESHIFT` would read back, and `Sky One +1.5`
-    // would read back as `+1` — an hour out, said confidently.
+    // 90 minutes has no form `TIMESHIFT` would read back: `Sky One +90` is
+    // ninety hours, and `Sky One +1.5` no shift at all.
     expect(timeshiftName('Sky One', 90)).toBeUndefined();
     expect(timeshiftName('Sky One', 0)).toBeUndefined();
     expect(timeshiftName('Sky One', 30.5)).toBeUndefined();
@@ -281,6 +395,31 @@ describe('matchChannels', () => {
 
     expect(match?.matched).toBeUndefined();
     expect(match?.ambiguous).toEqual(['Movies', 'MOVIES!']);
+  });
+
+  it('knows a channel two sites have for one, and what it is a shift of', () => {
+    const [match, shifted] = matchChannels(
+      ['E4', 'E4 +1'].map((name) => ({ name, value: name })),
+      [of('e4.uk', 'E4'), of('e4.uk', 'E4 HD')],
+    );
+
+    expect(match).toMatchObject({ kind: 'name', matched: 'E4' });
+    expect(shifted?.timeshiftOf).toEqual({ channel: 'E4', offset: 60 });
+  });
+
+  it('says of which channel a shift is only when there is one of that name', () => {
+    const rivals = [of('boomerang.uk', 'Boomerang'), of('boomerang.fr', 'Boomerang')];
+    const [match] = matchChannels([{ name: 'Boomerang +1', value: 'want' }], rivals);
+
+    expect(match).toEqual({ source: 'want', kind: 'none', confidence: 0 });
+  });
+
+  // Nothing says that the two are one channel.
+  it('takes channels without an id for as many as there are', () => {
+    const rivals = [of('', 'Movies'), of('', 'Movies HD')];
+    const [match] = matchChannels([{ name: 'Movies', value: 'want' }], rivals);
+
+    expect(match?.ambiguous).toEqual(['Movies', 'Movies HD']);
   });
 
   it('says nothing matched when nothing does', () => {
@@ -416,7 +555,9 @@ describe('derivedChannelList', () => {
   it('names a shift the way a playlist does', () => {
     expect(
       derivedChannelList([{ xmltvId: 'skyone.plus1.uk', from: 'skyone.uk', offset: 60 }], named),
-    ).toEqual([{ xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' }]);
+    ).toEqual([
+      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1', rootId: 'skyone.uk', offset: 60 },
+    ]);
   });
 
   it('names a chain from its root, not from what it happens to shift', () => {
@@ -429,8 +570,8 @@ describe('derivedChannelList', () => {
     );
 
     expect(list).toEqual([
-      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' },
-      { xmltvId: 'skyone.plus2.uk', name: 'Sky One +2' },
+      { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1', rootId: 'skyone.uk', offset: 60 },
+      { xmltvId: 'skyone.plus2.uk', name: 'Sky One +2', rootId: 'skyone.uk', offset: 120 },
     ]);
   });
 
@@ -442,9 +583,12 @@ describe('derivedChannelList', () => {
 
   // The whole reason the report has to know about these: the report is what
   // sends you to declare one, so it must stop asking once you have.
-  it('is what turns a timeshift hint into a match', () => {
-    const available = [{ xmltvId: 'skyone.uk', siteId: '2', name: 'Sky One' }];
-    const wanted = [{ id: '', name: 'Sky One +1' }];
+  it.each(['Sky One', 'Sky 1'])('is what turns a timeshift hint into a match, for %s', (name) => {
+    const available = [
+      { xmltvId: 'skyone.uk', siteId: '2', name: 'Sky One' },
+      { xmltvId: 'skyone.uk', siteId: '1', name: 'Sky 1' },
+    ];
+    const wanted = [{ id: '', name: `${name} +1` }];
 
     expect(reportChannels(wanted, available).rows[0]?.timeshiftOf).toEqual({
       xmltvId: 'skyone.uk',
@@ -454,14 +598,72 @@ describe('derivedChannelList', () => {
     const derived = derivedChannelList(
       [{ xmltvId: 'skyone.plus1.uk', from: 'skyone.uk', offset: 60 }],
       new Map([['skyone.uk', 'Sky One']]),
-    ).map((channel) => ({ ...channel, siteId: '' }));
-    const after = reportChannels(wanted, [...available, ...derived]);
+    );
 
-    expect(after.rows[0]).toMatchObject({
-      kind: 'name',
-      matched: { xmltvId: 'skyone.plus1.uk' },
-    });
-    expect(after.rows[0]?.timeshiftOf).toBeUndefined();
+    expect(reportChannels(wanted, available, derived).rows).toEqual([
+      {
+        wanted: wanted[0],
+        kind: 'name',
+        matched: { xmltvId: 'skyone.plus1.uk', name: 'Sky One +1' },
+      },
+    ]);
+  });
+
+  it('takes only the shift that was asked for, and of several says so', () => {
+    const available = [
+      { xmltvId: 'skyone.uk', siteId: '1', name: 'Sky One' },
+      { xmltvId: 'bbcone.uk', siteId: '2', name: 'BBC One' },
+      { xmltvId: 'bbcone.uk', siteId: '3', name: 'BBC 1 London' },
+    ];
+    const derived = derivedChannelList(
+      [
+        { xmltvId: 'bbcone.plus1.uk', from: 'bbcone.uk', offset: 60 },
+        { xmltvId: 'bbcone.west.uk', from: 'bbcone.uk', offset: 180, name: 'BBC One West' },
+        { xmltvId: 'bbcone.hd.uk', from: 'bbcone.uk', offset: 180, name: 'BBC One for all' },
+        // Four hours on from the channel a site has.
+        { xmltvId: 'bbcone.west.plus1.uk', from: 'bbcone.west.uk', offset: 60 },
+      ],
+      named,
+    );
+    const asked = (name: string) => {
+      const row = reportChannels([{ id: '', name }], available, derived).rows[0]!;
+
+      return row.matched?.xmltvId ?? row.timeshiftOf ?? row.ambiguous;
+    };
+
+    expect(asked('BBC 1 London +1')).toBe('bbcone.plus1.uk');
+    // Another channel's, one the other way, and one that nothing declares.
+    expect(asked('Sky One +1')).toEqual({ xmltvId: 'skyone.uk', offset: 60 });
+    expect(asked('BBC 1 London -1')).toEqual({ xmltvId: 'bbcone.uk', offset: -60 });
+    expect(asked('BBC 1 London +2')).toEqual({ xmltvId: 'bbcone.uk', offset: 120 });
+    expect(asked('BBC 1 London +3')).toEqual(['bbcone.west.uk', 'bbcone.hd.uk']);
+    // By the name of a channel that is itself derived, back to its source too.
+    expect(asked('BBC One West +1')).toBe('bbcone.west.plus1.uk');
+    expect(asked('BBC One West -3')).toBe('bbcone.uk');
+  });
+
+  it('counts a channel whose fields are getters of its class', () => {
+    class Channel {
+      readonly siteId = '1';
+
+      get xmltvId() {
+        return 'one.tv';
+      }
+
+      get name() {
+        return 'One';
+      }
+    }
+
+    const { rows } = reportChannels(
+      [
+        { id: 'one.tv', name: 'Mine' },
+        { id: '', name: 'One HD' },
+      ],
+      [new Channel()],
+    );
+
+    expect(rows.map(({ kind }) => kind)).toEqual(['id', 'name']);
   });
 });
 

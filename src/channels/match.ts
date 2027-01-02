@@ -9,8 +9,8 @@
  *
  * So the rules here are asymmetric on purpose. An id match is certain and
  * applied. A name match is reported with a confidence and never written back
- * without being asked. A name that matches more than one candidate is reported
- * as ambiguous and matched to none of them.
+ * without being asked. A name that matches more than one channel is reported as
+ * ambiguous and matched to none of them.
  */
 
 import type { ChannelMatch, ChannelMatchKind } from './types.js';
@@ -42,19 +42,40 @@ const QUALITY = /\b(?:UHDTV|FHDTV|HDTV|UHD|FHD|QHD|HEVC|H265|H\.265|4K|8K|HD|SD)
  * channels — so folding the two together would confidently assign a schedule
  * that is an hour out. Recognized instead, so a caller can be told that what it
  * wants is a *timeshift of* something available rather than missing entirely.
+ *
+ * The sign follows a space or a bracket: `Sky One -1`, `НТВ (+3)`. A `+` may
+ * follow the name itself, `E4+1`, when that has a letter in it, save in the
+ * word `1+1`, which is a channel: `TV 1+1`. A `-` there is a hyphen,
+ * `CHCH-DT-1`. A `+` may stand on its own, `TV2 + 1`, where a `-` is the dash in
+ * `UK - 5 USA`; in `CANAL+ 1` it is the name's. In brackets it is one digit,
+ * since `(+18)` is an age. Of two shifts the last counts, `E4+1 +2`: what is
+ * before it takes all it can.
  */
-const TIMESHIFT = /(?:^|\s)([+-])\s?(\d{1,2})\s*(?:h|hr|hrs|hour|hours)?(?=\s|$)/i;
+const TIMESHIFT =
+  /^(.*[^\s([])[\s([]*((?<=[\s([])[+-]|(?<!\s1(?=\+1\b))\+(?<=\p{L}.*)|(?<=\s)\+\s)((?<![([].)\d\d|\d)(?:\s*h(?:rs?|ours?|oras?)?)?(?![\p{L}\p{N}]|[.,:/]\d)[)\]]?\s*(.*)$/isu;
+
+/** The longest name a timeshift is read from — see {@link timeshiftOf}. */
+const LONGEST_NAME = 500;
 
 /** Everything a name can differ by without being a different channel. */
 function normalize(name: string): string {
+  const shift = timeshiftOf(name);
+
   return (
+    // However it is spelled: `E4+1` is `E4 +1`.
+    (shift && timeshiftName(normalize(shift.base), shift.offset)) ??
     name
       .normalize('NFD')
-      // Combining marks, so `Français` and `Francais` are one name.
-      .replace(/[̀-ͯ]/g, '')
+      // Combining marks, so `Français` and `Francais` are one name. The Arabic
+      // hamza is left out as often, and the last are what follows an emoji.
+      .replace(/[\u0300-\u036f\u0653-\u0655\ufe00-\ufe0f]/g, '')
       .toLowerCase()
       .replace(QUALITY, ' ')
-      .replace(/[^a-z0-9+]+/g, ' ')
+      // Letters of any script stay: without them `Россия 24` and `Мир 24` are
+      // both `24`. So do marks, which are the vowels of a Hindi or a Thai name.
+      // What is raised is beside the name, and goes: `BBC One ᴴᴰ`, `HBO HD ³`.
+      // `ª` and `º` are raised too, though Unicode has them as letters: `La 1ª`.
+      .replace(/(?:[^\p{Ll}\p{Lo}\p{Mn}\p{Mc}\p{Nd}+]|[ªº])+/gu, ' ')
       .trim()
       .replace(/\s+/g, ' ')
   );
@@ -62,21 +83,27 @@ function normalize(name: string): string {
 
 /** The timeshift a name declares, in minutes, or `undefined`. */
 export function timeshiftOf(name: string): { offset: number; base: string } | undefined {
+  // No channel's name is this long, and over a line that is, the pattern would
+  // take time that grows with the square of its length.
+  if (name.length > LONGEST_NAME) {
+    return undefined;
+  }
+
   const found = TIMESHIFT.exec(name);
 
   if (found === null) {
     return undefined;
   }
 
-  const hours = Number(found[2]);
+  const hours = Number(found[3]);
 
   if (!Number.isFinite(hours) || hours === 0) {
     return undefined;
   }
 
   return {
-    offset: (found[1] === '-' ? -hours : hours) * 60,
-    base: (name.slice(0, found.index) + name.slice(found.index + found[0].length)).trim(),
+    offset: (found[2] === '-' ? -hours : hours) * 60,
+    base: `${found[1]} ${found[4]}`.trim(),
   };
 }
 
@@ -143,7 +170,12 @@ export function matchChannels<TWanted, TAvailable>(
       const key = normalize(candidate.name);
 
       if (key !== '') {
-        (byName.get(key) ?? byName.set(key, []).get(key)!).push(candidate);
+        const rivals = byName.get(key) ?? byName.set(key, []).get(key)!;
+
+        // A channel two sites have is no rival of itself.
+        if (!candidate.id || rivals.every(({ id }) => id !== candidate.id)) {
+          rivals.push(candidate);
+        }
       }
     }
   }

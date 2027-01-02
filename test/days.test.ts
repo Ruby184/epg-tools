@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   dayIn,
   daysCovering,
@@ -7,8 +7,8 @@ import {
   wallClock,
   wallTimeIn,
 } from '../src/core/days.js';
-import { getXmltvOffset, getXmltvPrecision, XmltvDateError } from '../src/xmltv/main.js';
-import { siteDayZone, siteWindow } from '../src/grabber/site.js';
+import { XmltvDateError } from '../src/xmltv/main.js';
+import { earliestDay, siteDayZone, siteWindow } from '../src/grabber/site.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 
 const BRATISLAVA = 'Europe/Bratislava';
@@ -27,6 +27,17 @@ describe('which day it is', () => {
     // The suite runs in UTC; see `vitest.config.ts`.
     expect(localTimeZone()).toBe('UTC');
     expect(dayIn(halfPastMidnight)).toBe('2026-07-16');
+  });
+
+  it.each(['', 'Mars/Olympus'])('is UTC where TZ is %j, which names no zone', (zone) => {
+    vi.stubEnv('TZ', zone);
+
+    try {
+      expect(localTimeZone()).toBe('UTC');
+      expect(dayIn(halfPastMidnight)).toBe('2026-07-16');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -55,7 +66,7 @@ describe('a time of day on a day', () => {
   const read = (day: string, time: string, dayZone = BRATISLAVA, timeZone = BRATISLAVA) => {
     const date = wallClock(day, time, dayZone, timeZone);
 
-    return { at: date.toISOString(), offset: getXmltvOffset(date) };
+    return { at: date.toISOString(), offset: date.offset ?? 0 };
   };
 
   it('is that time on the day’s clock, written in its offset', () => {
@@ -64,8 +75,8 @@ describe('a time of day on a day', () => {
   });
 
   it('is precise to the second only where the time gives one', () => {
-    expect(getXmltvPrecision(wallClock('2026-07-17', '20:00', BRATISLAVA, BRATISLAVA))).toBe(12);
-    expect(getXmltvPrecision(wallClock('2026-07-17', '20:00:30', BRATISLAVA, BRATISLAVA))).toBe(14);
+    expect(wallClock('2026-07-17', '20:00', BRATISLAVA, BRATISLAVA).precision).toBe(12);
+    expect(wallClock('2026-07-17', '20:00:30', BRATISLAVA, BRATISLAVA).precision).toBe(14);
   });
 
   it('runs on into the next day past 23, and 24:00 is the next midnight', () => {
@@ -135,11 +146,11 @@ describe('the days of another calendar a run covers', () => {
   });
 });
 
-describe('the days a run asks a site for', () => {
-  /** Only what the window reads of a site: which calendar it keeps. */
-  const keeping = (dayZone: string): SiteConfig<unknown> =>
-    ({ site: 'example.com', dayZone }) as SiteConfig<unknown>;
+/** Only what the window reads of a site: which calendar it keeps. */
+const keeping = (dayZone: string): SiteConfig<unknown> =>
+  ({ site: 'example.com', dayZone }) as SiteConfig<unknown>;
 
+describe('the days a run asks a site for', () => {
   it('reaches back a day while that day is still the source’s today', () => {
     // Half past midnight in Bratislava, 22:30 on the 16th in UTC.
     const now = new Date('2026-07-16T22:30:00.000Z');
@@ -188,5 +199,18 @@ describe('the days a run asks a site for', () => {
     expect(siteWindow(keeping('Mars/Olympus'), '2026-07-17', 1, BRATISLAVA)).toEqual([
       '2026-07-17',
     ]);
+  });
+});
+
+describe('the first day a guide reads', () => {
+  it.each([
+    // The day after the clocks went forward: midnight in London is 23:00 on the
+    // 29th by UTC, so what is on then may be in the 28th's entry.
+    ['2026-03-30', '2026-03-28'],
+    ['2026-07-15', '2026-07-13'],
+    ['2026-10-26', '2026-10-25'],
+    ['2026-01-15', '2026-01-14'],
+  ])('is the one before those that cover %s', (day, first) => {
+    expect(earliestDay([keeping('utc')], day, 'Europe/London')).toBe(first);
   });
 });

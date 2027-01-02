@@ -12,7 +12,9 @@
 
 import type { Says } from '../core/events.js';
 import { unplain } from '../core/plain.js';
+import { unrevalidated } from './revalidate.js';
 import { StateKey, type SiteStateHandle, type TrackedMap } from './state.js';
+import { XmltvDate } from '../xmltv/date.js';
 
 /**
  * One remembered value, and the instant it is forgotten.
@@ -37,9 +39,12 @@ type Outcome = { value: unknown } | { error: unknown; refused?: true };
 /**
  * How a caller waits on an ask somebody else started without holding a slot
  * meanwhile — a parse's `localWork` slot, which the ask it is waiting on may
- * need back before it can finish.
+ * need before it can finish.
  */
 export type Away = <T>(wait: () => Promise<T>) => Promise<T>;
+
+/** How a caller that holds nothing waits: as it is. */
+export const holdingNothing: Away = (wait) => wait();
 
 /**
  * Whether a value kept in the `remembered` group is still remembered at `now`
@@ -60,6 +65,8 @@ export class Memory {
   readonly #now: number;
   readonly #refresh: boolean;
   readonly #warn: Says['warn'] | undefined;
+  readonly #holding: (() => boolean) | undefined;
+  readonly #ahead: (<T>(task: () => T) => T) | undefined;
   #kept: Promise<TrackedMap<Kept>> | undefined;
   /** Asks under way, so two of one key at once are one task. */
   readonly #asking = new Map<string, Promise<Outcome>>();
@@ -85,22 +92,33 @@ export class Memory {
     handle: SiteStateHandle,
     site: string,
     now: Date,
-    options: { refresh?: boolean; warn?: Says['warn'] } = {},
+    options: {
+      refresh?: boolean;
+      warn?: Says['warn'];
+      /** Whether the caller holds a turn of the site's queue, which no `away` lets go of. */
+      holding?: () => boolean;
+      /** Run an ask's task with its calls ahead of the planned requests': others may be waiting on it. */
+      ahead?: <T>(task: () => T) => T;
+    } = {},
   ) {
     this.#handle = handle;
     this.#site = site;
     this.#now = now.getTime();
     this.#refresh = options.refresh === true;
     this.#warn = options.warn;
+    this.#holding = options.holding;
+    this.#ahead = options.ahead;
   }
 
   /**
    * What the site kept under `key`, or the task's answer, kept until the
    * options' `until` — a context's `remember`.
    *
-   * `away` is how this caller waits on an ask another one started; a caller
-   * without one holds something it cannot let go of meanwhile — a request, its
-   * site's queue slot — and runs a task of its own instead of waiting.
+   * `away` is how this caller waits on an ask another one started, holding no
+   * slot meanwhile; a caller without one runs a task of its own instead of
+   * waiting — `epg try`, where nothing else is under way to wait on — and so
+   * does one inside a `paced` turn, whose slot of the site's queue the other's
+   * calls may be waiting for.
    */
   async remember(
     key: string,
@@ -122,7 +140,7 @@ export class Memory {
     const asking = this.#asking.get(key);
     let outcome: Outcome;
 
-    if (asking !== undefined && away !== undefined) {
+    if (asking !== undefined && away !== undefined && this.#holding?.() !== true) {
       outcome = await away(() => asking);
     } else {
       const own = this.#ask(kept, key, until, miss, task);
@@ -174,12 +192,16 @@ export class Memory {
       miss?: unknown;
     };
     const at =
-      typeof until === 'number' ? until : until instanceof Date ? until.getTime() : Number.NaN;
+      typeof until === 'number'
+        ? until
+        : until instanceof Date || until instanceof XmltvDate
+          ? until.getTime()
+          : Number.NaN;
 
     if (!Number.isFinite(at)) {
       throw new TypeError(
-        `Site "${this.#site}": remember(${JSON.stringify(key)}) needs an until, a Date or epoch ` +
-          `milliseconds (got ${until === undefined ? 'none' : JSON.stringify(until)})`,
+        `Site "${this.#site}": remember(${JSON.stringify(key)}) needs an until, an XmltvDate, a ` +
+          `Date or epoch milliseconds (got ${until === undefined ? 'none' : JSON.stringify(until)})`,
       );
     }
 
@@ -235,7 +257,10 @@ export class Memory {
     let value: unknown;
 
     try {
-      value = await task();
+      // Outside whatever request asked first: the answer is every asker's,
+      // so it may not be asked conditionally on behalf of one of them — and
+      // ahead of the planned requests, whoever asked, as it may be waited on.
+      value = await (this.#ahead ? this.#ahead(() => unrevalidated(task)) : unrevalidated(task));
     } catch (error) {
       // An answer that says "none" — a 404 for a programme with no details —
       // is as much worth keeping as one with something in it. Anything else

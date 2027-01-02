@@ -1,5 +1,7 @@
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { addDays, dayIn } from '../src/core/days.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/main.js';
 import { resolveChannels } from '../src/grabber/channels.js';
@@ -45,8 +47,8 @@ async function hold(cache: CacheStore, day: string): Promise<void> {
       [
         {
           channel: channelId,
-          start: new Date(`${day}T18:00:00.000Z`),
-          stop: new Date(`${day}T19:00:00.000Z`),
+          start: XmltvDate.from(new Date(`${day}T18:00:00.000Z`)),
+          stop: XmltvDate.from(new Date(`${day}T19:00:00.000Z`)),
           title: [{ value: 'Held' }],
         },
       ],
@@ -266,6 +268,36 @@ describe('defineTvGrabCommandSite', () => {
       '--days 1 --offset 2 --quiet',
     ]);
   });
+
+  it.each(['America/New_York', 'UTC', 'Pacific/Kiritimati'])(
+    'counts a stretch from the program’s own today, and not from the first of it, in %s',
+    async (zone) => {
+      const control = await startControl();
+
+      control.answer((invocation) =>
+        invocation.argv.includes('--capabilities')
+          ? capabilities(['baseline', 'apiconfig'])
+          : { write: documentFor(invocation) },
+      );
+      vi.stubEnv('TZ', zone);
+
+      try {
+        await grab([site({ env: { FAKE_CONTROL: control.path } })], {
+          cache: store(),
+          // Tomorrow, whichever day it is there as this runs.
+          startDay: addDays(dayIn(new Date()), 1),
+          days: 3,
+        });
+      } finally {
+        vi.unstubAllEnvs();
+        await control.close();
+      }
+
+      expect(control.said.filter((one) => one.includes('--days'))).toEqual([
+        '--days 3 --offset 1 --quiet',
+      ]);
+    },
+  );
 
   it('runs a grabber without baseline once, since there is no stretch to name', async () => {
     const cache = store();

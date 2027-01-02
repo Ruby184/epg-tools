@@ -71,7 +71,7 @@ for await (const event of parseM3uFile('index.m3u')) {
 ```
 
 `parseM3uString` is the call-it-and-get-a-result form, and is the *faster* of
-the two on a playlist that fits in memory — it does no chunk copying:
+the two on a playlist that fits in memory — it has nothing to wait for:
 
 ```ts
 const { header, entries, warnings } = parseM3uString(text);
@@ -566,22 +566,22 @@ for the guide.
 comparator takes the whole playlist as a string and returns the whole model, so
 the fair speed comparison is against `parseM3uString`.
 
-Over a 2.7 MB, 12,946-entry playlist, rounded because repeat runs on one machine
-move each figure by around ±10%:
+Over a 2.7 MB, 12,946-entry playlist on Node 24, rounded because repeat runs on
+one machine move each figure by around ±10%:
 
 | | parse | write |
 |---|---|---|
 | `epg-tools/m3u` | — | — |
-| [`m3u-parser-generator`][generator] | ~1.4× slower | ~1.15× slower |
+| [`m3u-parser-generator`][generator] | ~1.6× slower | ~1.5× slower |
 | [`@iptv/playlist`][iptv-playlist] | ~3× slower | — |
-| [`iptv-playlist-parser`][legacy] | ~4× slower | — |
+| [`iptv-playlist-parser`][legacy] | ~5× slower | — |
 
 Worth saying what the nearest one is doing differently rather than leaving a
 number to speak for itself: `m3u-parser-generator` drops every directive it was
 not configured to keep (**~6.6% fewer bytes** on the real playlist), mangles the
 name of the 628 comma-in-attribute entries, and validates nothing on the way
-out. The margin here is small and the work is not the same — this side validates
-every name, value, url and directive and emits a byte-identical playlist.
+out. The work is not the same — this side validates every name, value, url and
+directive and emits a byte-identical playlist.
 
 **Memory is where the difference is real**, because it is the one thing none of
 them do. Peak heap over a 20.6 MB, 100,000-entry playlist:

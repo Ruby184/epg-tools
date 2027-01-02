@@ -36,8 +36,9 @@ import { kyWith, resolveChannels, siteHttp } from '../grabber/channels.js';
 import { parseContext, requestContext, streamContext } from '../grabber/context.js';
 import { planRequests } from '../grabber/planner.js';
 import { LABELS } from '../grabber/labels.js';
-import { pacedLabels, resolveSite } from '../grabber/site.js';
+import { callLabel, pacedLabels, resolveSite } from '../grabber/site.js';
 import { Memory } from '../grabber/remember.js';
+import { keptProgrammes } from '../grabber/site-run.js';
 import { SiteStateHandle } from '../grabber/state.js';
 import type {
   AnySiteConfig,
@@ -45,9 +46,7 @@ import type {
   PacedOptions,
   ParsedProgramme,
 } from '../grabber/types.js';
-import { ProgrammeBuilder } from '../xmltv/builder.js';
 import { serializeProgramme } from '../xmltv/serialize.js';
-import type { XmltvProgramme } from '../xmltv/types.js';
 import { count } from '../core/count.js';
 
 /** How much of a payload is shown when nothing says otherwise. */
@@ -319,13 +318,6 @@ function indent(text: string, pad = '    '): string {
     .join('\n');
 }
 
-/** What a parse produced, as the guide would carry it. */
-function built(parsed: ParsedProgramme[]): XmltvProgramme[] {
-  return parsed
-    .map((entry) => (entry instanceof ProgrammeBuilder ? entry.build() : entry))
-    .sort((a, b) => a.start.getTime() - b.start.getTime());
-}
-
 /**
  * Put one channel-day of one site through the whole path, and say what happened
  * at every step.
@@ -353,23 +345,34 @@ export async function tryChannelDay(
   // The day a run would ask for first, on the site's own calendar.
   const day = options.day ?? resolved.window[0]!;
 
+  const lines: string[] = [];
+  const says = {
+    log: (message: string) => lines.push(`    [log]  ${message}`),
+    warn: (message: string) => lines.push(`    [warn] ${message}`),
+  };
+  const pacedLabel = pacedLabels(site.site, says.warn);
+
   const calls: Call[] = [];
   const http: KyInstance = siteHttp(
     {
       ...site,
       ky: kyWith(site.ky, (existing) => ({
         ...existing,
-        hooks: recordingHooks(existing?.hooks, calls),
+        hooks: {
+          ...recordingHooks(existing?.hooks, calls),
+          // A call's own label checked as a run's client checks it, so a
+          // label a run would refuse is refused here too.
+          init: [
+            ...(existing?.hooks?.init ?? []),
+            (callOptions) => {
+              callLabel(pacedLabel, callOptions, LABELS.paced);
+            },
+          ],
+        },
       })),
     },
     options.signal,
   );
-
-  const lines: string[] = [];
-  const says = {
-    log: (message: string) => lines.push(`    [log]  ${message}`),
-    warn: (message: string) => lines.push(`    [warn] ${message}`),
-  };
 
   // A handle over a store that keeps nothing, which is not the same as no
   // handle at all: the bag it hands out lives as long as this command, so what
@@ -402,14 +405,13 @@ export async function tryChannelDay(
     throw new GrabberError(`Nothing to ask for ${channel.xmltvId} on ${day}`);
   }
 
-  const pacedLabel = pacedLabels(site.site, says.warn);
   const deps = {
     http,
     state: await state.bag(),
     says,
     ...(options.signal ? { signal: options.signal } : {}),
-    // A request a pass or a parse makes of its own simply runs: there is no
-    // queue to pace it against, since this is the only thing happening. Its
+    // What a request, a pass or a parse asks for of its own simply runs: there
+    // is no queue to pace it against, since this is the only thing happening. Its
     // label is checked as a run checks it, so what works here works there,
     // though nothing here counts by it.
     paced: <T>(
@@ -440,6 +442,11 @@ export async function tryChannelDay(
         continue;
       }
 
+      if (emission.error !== undefined) {
+        // Failed, as a parse that throws fails it.
+        throw emission.error;
+      }
+
       if (emission.unchanged === true) {
         // Which a try cannot honour: there is nothing cached to keep, because
         // nothing here has a cache worth the name.
@@ -447,7 +454,9 @@ export async function tryChannelDay(
         continue;
       }
 
-      wanted.push(...emission.programmes);
+      for (const programme of emission.programmes) {
+        wanted.push(programme);
+      }
     }
 
     parsed = wanted;
@@ -457,7 +466,10 @@ export async function tryChannelDay(
     parsed = await resolved.config.parseDay(parseContext(channel, day, payload, deps));
   }
 
-  const programmes = built(parsed);
+  // As a run keeps them, so what is shown is what lands in the cache.
+  const programmes = keptProgrammes(parsed, channel.xmltvId, config.timeZone, (message) =>
+    says.warn(`${channel.xmltvId} ${day}: ${message}`),
+  );
   const out: string[] = [''];
 
   for (const call of calls) {

@@ -30,6 +30,13 @@ jobs:
       # the bundle is built here rather than on each leg of the matrix. The
       # output targets Node 22 either way.
       - run: npm run build
+      # The types as a project without TypeScript's Temporal lib reads them. This
+      # one's own type-check has the lib, so it would not notice a type that asks
+      # everybody else for it.
+      - name: Type-check the built types without the Temporal lib
+        run: >-
+          npx tsc --ignoreConfig --strict --noEmit --target es2023 --module nodenext --types node
+          dist/main.d.ts dist/cache/sqlite.d.ts dist/*/main.d.ts
       # The hooks are bypassable with --no-verify, so the messages are checked
       # here too. On a PR that is every commit it contributes; on a push to
       # main, the one that arrived.

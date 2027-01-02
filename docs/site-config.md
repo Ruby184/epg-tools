@@ -28,6 +28,7 @@ it cannot leave a half-built site's output in the cache.
 - [Batching](#batching-how-much-one-request-covers)
 - [Asking only when it is worth it](#asking-only-when-it-is-worth-it)
 - [A published guide as a source](#a-published-guide-as-a-source)
+- [A weekly timetable as a source](#a-weekly-timetable-as-a-source)
 - [Sites that answer in one pass](#sites-that-answer-in-one-pass)
 - [HTTP settings and proxies](#http-settings-and-proxies)
 - [Rate limits and backoff](#rate-limits-and-backoff)
@@ -41,7 +42,7 @@ it cannot leave a half-built site's output in the cache.
 | `cacheChannels` | `boolean \| { maxAgeDays? }` | off | Keep a **fetched** channel list in the cache, so the next command reads it instead of asking the source — see [keeping a fetched list](#keeping-a-fetched-list). `true` means a day. |
 | `conditionalGet` | `boolean` | off | Ask the source whether anything has changed, and keep what is cached when it says no — see [asking only when it is worth it](#asking-only-when-it-is-worth-it). No code changes in the site. |
 | `request` | `(ctx) => Promise<TRaw>` | **required**\* | Fetch one request's raw data. The context's shape comes from `batching`. |
-| `requestLabel` | `string` | `'request'`, or `'stream'` | What the site's own requests are counted as in `site:done`'s [`requestsBy`](./api.md#what-a-run-cost-and-what-the-merge-made-of-it): `request`'s, beside what a parse's [`paced`](#a-parse-that-needs-another-request) calls are labelled — `'listings'` beside `'detail'` — or, for a [stream](#a-pass-paces-its-own-requests), which has no planned requests, its `paced` calls that give no label. |
+| `requestLabel` | `string` | `'request'`, or `'stream'` | What the site's own requests are counted as in `site:done`'s [`requestsBy`](./api.md#what-a-run-cost-and-what-the-merge-made-of-it): `request`'s calls through `http`, beside what a parse's [calls](#a-parse-that-needs-another-request) are labelled — `'listings'` beside `'detail'` — or, for a [stream](#a-pass-paces-its-own-requests), which has no planned requests, its calls that give no label. |
 | `parseDay` | `(ctx) => ParsedProgramme[] \| Promise<…>` | **required**\* | Turn part of a response into one channel-day's programmes. Called once per channel-day. May return builders, plain objects, or a mix. |
 | `stream` | `(ctx) => AsyncIterable<StreamedChannelDay>` | — | \*Instead of `request` and `parseDay`: answer the whole window in one pass, yielding each channel-day as it is complete — see [sites that answer in one pass](#sites-that-answer-in-one-pass). Such a site is written with `defineStreamSiteConfig` rather than `defineSiteConfig`. |
 | `channelInfo` | `(channel, element) => XmltvChannel \| ChannelBuilder` | `defaultChannelInfo` — id, display name and logo | Build the `<channel>` element for a channel. |
@@ -49,11 +50,11 @@ it cannot leave a half-built site's output in the cache.
 | `transform` | `(programme, ctx) => XmltvProgramme \| null` | — | A last say over each of this site's programmes as the cache is **read** — see [fixing up one source](#fixing-up-one-source). |
 | `days` | `number` | the config's `days`, then `7` | Override how many days this site grabs. |
 | `dayZone` | `'source' \| 'run' \| 'utc' \| string` | `'source'` — the run's own calendar | Which calendar this site's channel-days are on: the run's (`'source'` or `'run'`), `'utc'` for a source keyed by UTC date, or an IANA zone — the one to name for a source whose times are on a fixed clock, so its contexts' [`at`](#requests-and-parsing) reads them there whatever the run's zone. A run on another calendar fetches the days of this one that cover its window and files their programmes into its own days as it merges — see [which day is today](./configuration.md#which-day-is-today). The XMLTV, Xtream and command adapters pass theirs through, so a zone there other than the run's is a calendar of the site's own rather than a way to move the guide's days: that is the run's [`timeZone`](./configuration.md#which-day-is-today). |
-| `concurrency` | `number` | `1` | How many requests this site may have in flight at once. |
-| `rateLimit` | `{ requests, perMs, strict? }` | unset — no pacing | How often this site may be asked. `strict` defaults to `true` (sliding window). |
+| `concurrency` | `number` | `1` | How many requests this site may have in flight at once: calls through its `http`, each until it is answered, and `paced` turns, each for all it does. |
+| `rateLimit` | `{ requests, perMs, strict? }` | unset — no pacing | How often this site may be asked: each attempt of a call through its `http`, a retry included, is one. `strict` defaults to `true` (sliding window). |
 | `backoff` | `false \| SiteBackoff` | on: `{ statuses: [429, 503], fallbackMs: 5000, maxMs: 60000, adapt: true }` | What to do when the source says slow down. |
 | `batching` | `BatchMode` or `{ mode, channelsPerRequest?, daysPerRequest? }` | `'none'` | How much of the channel × day grid one `request` covers. |
-| `ky` | ky `Options` or a ky **instance** | — | Base options for this site's own ky instance: `prefix`, `headers`, `hooks`, `retry`, `timeout`, `dispatcher`, … An instance a project already has is accepted in its place and extended rather than replaced. |
+| `ky` | ky `Options` or a ky **instance** | — | Base options for this site's own ky instance: `prefix`, `headers`, `hooks`, `retry`, `timeout`, `dispatcher`, … An instance a project already has is accepted in its place and extended rather than replaced. Its `timeout` is each attempt's, from when its [turn](#rate-limits-and-backoff) comes. |
 | `connection` | `{ proxy?, tls? }` | — | What this site's connections are made with — a proxy, TLS options. Needs the optional peer `undici` — see [HTTP settings and proxies](#http-settings-and-proxies). |
 | `staleness` | `Partial<StalenessPolicy>` | the config's policy | Per-site override of when a cached day is refetched — including `emptyMaxAgeDays`, worth raising for a source with genuinely empty channels in it. |
 
@@ -203,6 +204,9 @@ read back different by every run after the one that fetched it. And `--refresh`
 fetches the list whatever is cached, because asking the source is what that flag
 means.
 
+A merge or a server that may only read the cache uses a list it fetched without
+saving it, and says so; whoever needs the list next fetches it again.
+
 **When the source does not answer, the stored list is used, however old.** A
 source that answers `429` or is down for an hour should not take the site's
 whole lineup with it, so a site with a list stored is grabbed and merged with
@@ -302,10 +306,10 @@ What a `parseDay` call is given:
 | `date` | `Date` | The same day as UTC midnight. |
 | `timeZone` | `string` | The run's zone, the guide's clock — see [which day is today](./configuration.md#which-day-is-today). |
 | `dayZone` | `string` | The zone this site's days are on: `timeZone`, unless the site's `dayZone` names another. |
-| `at` | `(time, day?) => Date` | A [time of day](#times-of-day) on `day`, or on the day given. |
+| `at` | `(time, day?) => XmltvDate` | A [time of day](#times-of-day) on `day`, or on the day given. |
 | `programme` | `(start, title, options?) => ProgrammeBuilder` | A [builder bound to this channel-day](#building-programmes). |
-| `http` | `KyInstance` | The site's client — the very instance `request` was handed. See [a parse that needs another request](#a-parse-that-needs-another-request). |
-| `paced` | `<T>(task) => Promise<T>` | Run a request through the site's queue, so its `concurrency`, `rateLimit` and backoff apply to it. |
+| `http` | `KyInstance` | The site's client, as `request` was handed it, every call through it paced. See [a parse that needs another request](#a-parse-that-needs-another-request). |
+| `paced` | `<T>(task) => Promise<T>` | Run a task as one turn of the site's queue — several calls counted as one, or a fetch that does not go through `http`. |
 | `remember` | `(key, { until, miss? }, task) => Promise<T>` | What an earlier run kept under `key`, or `task`'s answer, kept until `until` — see [a programme's details, asked once](#a-programmes-details-asked-once). |
 | `state` | `Map<string, unknown>` | What this site [remembers between runs](#remembering-something-between-runs). |
 | `signal` | `AbortSignal \| undefined` | Already applied to `http`; here for work that does not go through it. |
@@ -336,8 +340,8 @@ and the list is sorted by `start`.
 
 `new Date(…)` there is right because that source gives instants, and
 `programme` writes one in the run's offset — `20:00 +0200` in a Bratislava run
-rather than `18:00 +0000`, the same instant either way. A `Date` that already
-says its offset is written as it says.
+rather than `18:00 +0000`, the same instant either way. An
+[`XmltvDate`](./xmltv.md#dates) that says its offset is written as it says.
 
 ### Times of day
 
@@ -350,6 +354,12 @@ parseDay({ payload, at, programme }) {
   return payload.items.map((item) => programme(at(item.time), item.title));
 }
 ```
+
+What it gives is an [`XmltvDate`](./xmltv.md#dates): `getTime()` and
+`toISOString()` read as a `Date`'s do, and `toDate()` gives a `Date` to code
+that takes one. In JSON and in a template string it is its XMLTV text, and put
+onto a string with `+` its milliseconds, so a request that wants ISO is given
+`at('00:00').toISOString()`.
 
 It takes `20:00`, `6:05` or `20:00:30`, and is precise to the second only where
 the time gives one. Hours past 23 run on into the next day, as listings that
@@ -366,15 +376,17 @@ the same clock under another name, such as a machine set to Prague, since zones
 are compared by their offsets rather than their names — and in any other run
 `at` still reads the source's clock rather than the run's, as do the days the
 site is asked for. A full local datetime, `2026-07-17 20:00`, is
-[`zonedXmltvDate`](./xmltv.md#named-zones)'s, given the same zone:
+[`XmltvDate.zoned`](./xmltv.md#named-zones)'s, given the same zone:
 
 ```ts
-programme(zonedXmltvDate(item.start, dayZone), item.title);
+programme(XmltvDate.zoned(item.start, dayZone), item.title);
 ```
 
 A failed `request` fails every channel-day it covered; one channel-day's
-`parseDay` error only drops that channel-day. A programme handed back without a
-`start` that is a real time — `new Date('')`, a field the source left empty —
+`parseDay` error only drops that channel-day. `programme` and `XmltvDate.from`
+both throw on `new Date('')`, which is what a field the source left empty comes
+to, so skip an item that may have no start before making its date. A [plain
+object](#building-programmes) handed back without a `start` that is a real time
 is left out of its channel-day, with a warning saying how many: no guide can
 place it, and the cache could not keep it.
 
@@ -417,10 +429,11 @@ worth knowing.
   that function would have put there is not put there on that run. What an
   earlier run stored is still in the bag, which is usually the point; a value
   that has to exist belongs where it is needed rather than assumed.
-- Whatever goes in must survive `JSON.stringify` — it is a cache file.
-- A store that remembers nothing (`NoCacheDriver`, a read-only filesystem) hands
-  over an empty `Map` at the start of every run. Nothing breaks; nothing carries
-  over.
+- Whatever goes in must survive `JSON.stringify` — it is a cache file. A date
+  kept there, `at('20:00')` say, reaches the next run as its text, which
+  `XmltvDate.parse` reads.
+- A store that remembers nothing, as `NoCacheDriver` does, hands over an empty
+  `Map` at the start of every run. Nothing breaks; nothing carries over.
 - Two `epg grab` processes over the same site do not queue behind each other, so
   the last one to finish is the one whose state is kept. It is a cache, not a
   database.
@@ -437,7 +450,7 @@ call for programmes already asked about. `remember` asks once and keeps the
 answer for the runs after:
 
 ```ts
-async parseDay({ payload, http, paced, remember, programme }) {
+async parseDay({ payload, http, remember, programme }) {
   return Promise.all(payload.items.map(async (item) => {
     const details = await remember(
       `detail:${item.id}|${item.start}`,
@@ -448,8 +461,7 @@ async parseDay({ payload, http, paced, remember, programme }) {
         miss: (error) => error instanceof HTTPError && error.response.status === 404,
       },
       async () => {
-        const full = await paced(({ signal }) =>
-          http.get(`detail/${item.id}`, { signal }).json<Detail>());
+        const full = await http.get(`detail/${item.id}`).json<Detail>();
 
         return { desc: full.description, cast: full.cast };   // only what the parse uses
       },
@@ -462,18 +474,20 @@ async parseDay({ payload, http, paced, remember, programme }) {
 ```
 
 It hands back what an earlier run kept under the key, or the task's answer,
-kept until `until` — a `Date` or epoch milliseconds, always given, since how
-long something is worth keeping is the site's to say. Only an answer is kept: a
-failure `miss` matches is kept as `null`, and any other is thrown and kept by
-nobody, so the next run asks again. A kept "none" is an answer only to an ask
-with a `miss` of its own; one without asks again, and its type has no `null`
-in it.
+kept until `until` — an `XmltvDate`, a `Date` or epoch milliseconds, always
+given, since how long something is worth keeping is the site's to say. Only an
+answer is kept: a failure `miss` matches is kept as `null`, and any other is
+thrown and kept by nobody, so the next run asks again. A kept "none" is an
+answer only to an ask with a `miss` of its own; one without asks again, and its
+type has no `null` in it.
 
 Two asks of one key while the first is still on its way are one task — a
 broadcast past midnight is in two days' listings — and each reads what that
-task came to with its own `miss`. A parse waiting on another's lets its slot go
-meanwhile, as it does for `paced`. A request cannot let its queue slot go, so
-one asks for itself instead.
+task came to with its own `miss`. A parse waiting on another's lets its slot of
+local work go meanwhile, as it does for [a call of its
+own](#a-parse-that-needs-another-request). Being every asker's,
+the task is never asked [conditionally](#asking-only-when-it-is-worth-it) on
+behalf of whichever request happened to ask first.
 
 Each caller is handed a copy, so changing what it was given changes nothing
 kept. Like `state`, a value must be plain; a `Date` or a `Map` is refused
@@ -494,14 +508,12 @@ week.
 ### A parse that needs another request
 
 Plenty of sources put the schedule in one response and the description of each
-programme behind its own, so `parseDay` gets the same `http` the request had,
-and `paced` to send a request through the site's queue:
+programme behind its own, so `parseDay` gets the same `http` the request had:
 
 ```ts
-async parseDay({ payload, programme, http, paced }) {
+async parseDay({ payload, programme, http }) {
   return Promise.all(payload.items.map(async (item) => {
-    const detail = await paced(({ signal }) =>
-      http.get(`detail/${item.id}`, { signal }).json<Detail>());
+    const detail = await http.get(`detail/${item.id}`).json<Detail>();
 
     return programme(new Date(item.start), item.title)
       .stop(new Date(item.end))
@@ -510,31 +522,33 @@ async parseDay({ payload, programme, http, paced }) {
 }
 ```
 
-`paced` is what makes such a request as polite as the grab around it: the
-site's `concurrency` counts it, its `rateLimit` spaces it, and a `429` it meets
-holds the site like any other. It queues **ahead** of the planned requests, so
-a channel-day already in hand is finished rather than joined by another. What
-it takes is the request rather than its result, because the queue has to own
-the making of it — which is also why the wait is out here rather than inside
-the client: a request that sat out a rate-limit window inside `ky` would have
-that wait counted against its `timeout` and be aborted for taking the turn it
-was told to wait for.
+Every call through a site's `http` goes through its queue, wherever it is made,
+so such a request is as polite as the grab around it: the site's `concurrency`
+counts it, its `rateLimit` spaces it, and a `429` it meets holds the site like
+any other. A parse's calls queue **ahead** of the planned requests, so a
+channel-day already in hand is finished rather than joined by another. The
+site's `timeout` is each attempt's, from when its turn comes until it is
+answered, so a wait for a rate-limit window is not counted against it; so is
+one given to a single call, `false` included. Reading the body is given up once
+it has waited as long on the source for any more of it — a download still
+arriving is never cut off. ky's `totalTimeout` is the call's whole budget, and
+counts the wait for its turn.
 
 While it waits, the parse gives up its share of the run's local work — the
 [`localConcurrency`](./configuration.md#how-caching-works) slots that parsing
 and writing take across every site — and takes it back when the answer comes,
-ahead of work that has not started. A site fetching a detail per programme
+ahead of work that has not started. Reading the answer's body is done on the
+slot it took back. A site fetching a detail per programme
 would otherwise fill every slot with parses waiting on its own pacing, and
 leave every other site's parses queued behind them.
 
-Give it a label, and the run's summary counts it apart from the requests it
-came out of:
+Give it a label, in ky's `context`, and the run's summary counts it apart from
+the requests it came out of:
 
 ```ts
-const detail = await paced(
-  ({ signal }) => http.get(`detail/${item.id}`, { signal }).json<Detail>(),
-  { label: 'detail' },
-);
+const detail = await http
+  .get(`detail/${item.id}`, { context: { label: 'detail' } })
+  .json<Detail>();
 ```
 
 `site:done`'s [`requestsBy`](./api.md#what-a-run-cost-and-what-the-merge-made-of-it)
@@ -546,12 +560,12 @@ says it beside the rest:
 5291 requests (request 49, detail 5242: 3242 × 404 and 3 × timeout) in 11m37s, 585s waiting
 ```
 
-Without a label a parse's are `paced`; the planned requests are `request`, or
-what the site's `requestLabel` calls them. A label is a word with a letter in
-it, or words joined by `.`, `_`, `/` or `-`. One that is not throws where
-`paced` is called, so a `.catch` meant for a missing detail does not swallow it
-with every detail — and is said once as a warning of the site's, for a `try`
-around the `await` that would.
+A call is one request however often ky retried it, though each attempt is a
+start of the site's `rateLimit`. Without a label a parse's calls are `paced`; a
+request's are `request`, or what the site's `requestLabel` calls them. A label
+is a word with a letter in it, or words joined by `.`, `_`, `/` or `-`. One
+that is not fails the call it was given to, and is said once as a warning of
+the site's, for a `catch` meant for a missing detail that would swallow it.
 
 A label names a kind of request — `detail`, `episodes` — not one request: each
 is a key of `requestsBy` and a name on the site's line, so a label made from a
@@ -559,13 +573,70 @@ url or an id makes one of each. A site whose requests come under more than 64
 labels is told so once, as a warning of its own, and every one is still
 counted.
 
-A request straight through `http` works too and still aborts with the run — it
-is simply not queued, so nothing paces it. Requests a `request` makes itself
-share the one slot it is already holding, which is the other reason a
-per-programme fan-out belongs here rather than there.
+`paced` is for what a single call is not: a turn of several calls — a token
+fetched and the call it unlocks, counted as one — and a fetch that does not go
+through `http` at all, a client of its own or plain `fetch`, which nothing else
+paces:
+
+```ts
+const detail = await paced(
+  ({ signal }) => fetch(`https://details.example.tv/${item.id}`, { signal }).then((r) => r.json()),
+  { label: 'detail' },
+);
+```
+
+It takes the request rather than its result, because the queue has to own the
+making of it, and goes ahead of the planned requests as a call does. Calls
+through `http` inside it are made under its turn. A label given to `paced` that
+is not one throws where `paced` is called, so a `.catch` on what it returns does
+not swallow it.
 
 How many responses a site holds while parsing them is its `concurrency`: one
 per unit, so a site set to fetch two at a time never has a third in memory.
+
+### A request that needs another
+
+A request's own calls through `http` are paced the same way, each counted under
+the site's `requestLabel`. The request holds no turn of the queue while its own
+code runs, so a site at `concurrency: 1`, the default, is never waiting on
+itself, and its `request:done` says when it was answered, every call and its
+wait included.
+
+One its answer calls for — a batch that left channels out, a page after the
+first — is best asked for through `paced`:
+
+```ts
+async request({ channels, day, http, paced }) {
+  const batch = await http.get('epg', { searchParams: { day } }).json<Record<string, unknown>>();
+
+  const missing = channels.filter((channel) => !(channel.siteId in batch));
+  const found = await Promise.all(
+    missing.map((channel) =>
+      paced(
+        ({ signal }) => http.get(`epg/${channel.siteId}`, { searchParams: { day }, signal }).json(),
+        { label: 'channel' },
+      ),
+    ),
+  );
+
+  missing.forEach((channel, index) => {
+    batch[channel.siteId] = found[index];
+  });
+
+  return batch;
+},
+```
+
+What it asks for goes ahead of the planned requests and is never asked
+conditionally, as the request's own calls may be under
+[`conditionalGet`](#asking-only-when-it-is-worth-it): a `304` to it would say
+nothing of the channel-days the request is for. Without a label it is counted
+as `paced`.
+
+A fetch a request makes without `http` — a client of its own, plain `fetch`, a
+command — is paced only inside `paced`. The site's `concurrency` still bounds
+how many requests it has under way, but nothing else spaces it by `rateLimit`
+or holds it on a `429`.
 
 ### A source that is not UTF-8
 
@@ -710,12 +781,15 @@ mix of the two — `parseDay` takes all three, and calls `.build()` for you.
 `programme.channel` is normalized to the channel's `xmltvId` either way, so a
 plain object need not repeat it.
 
-Only the builder writes an instant in the run's offset: a bare `Date` or a
-unix timestamp given to it reads locally, while a plain object's dates are
-written as they are, which for a `new Date(…)` is UTC. A `Date` parsed from a
-`+0000` string looks bare to it too, since the parser leaves UTC unmarked — so
-hand a source's string on as the string, or pass `timeZone: 'UTC'` in the
-builder's options.
+Only the builder writes a bare instant in the run's offset — a `Date`, a unix
+timestamp, or an [`XmltvDate`](./xmltv.md#dates) given no offset. A plain
+object's dates are `XmltvDate`s written as they say, and one given no offset is
+UTC: `XmltvDate.from(new Date(…)).inZone(timeZone)` writes it locally.
+
+The types refuse anything else there, but a site in JavaScript can still hand it
+back. A plain `Date` is written in the run's offset, as the builder would write
+it, and `null` is no date. Anything else is left out with a warning — the whole
+programme, where it is the `start`.
 
 The channel's `lang` is only a *default*: pass a language to any text method
 (`.desc(value, 'en')`) and that element carries it instead, for a programme
@@ -724,12 +798,12 @@ that is not in the channel's usual language.
 `programme(start, title, options?)` takes the two required fields positionally
 and the rest in `options`, a `ProgrammeOptions` — exported as a type from
 `epg-tools/grabber`, beside `ProgrammeBuilder` and `ChannelBuilder`. `start` is
-a `DateInput`: a `Date`, an XMLTV datetime string, or a number, which is unix
+a `DateInput`: an `XmltvDate`, a `Date`, a `Temporal.Instant` or
+`ZonedDateTime`, an XMLTV datetime string, or a number, which is unix
 **seconds** except at four, six or eight digits — `2025`, `202503`, `20250102`
 are read as the calendar date they spell, as the same string would be. A bare
 ISO timestamp out of a JSON API is none of those and **throws
-`XmltvDateError`** — it goes in as `new Date(item.start)`, exactly as it would
-in a plain object.
+`XmltvDateError`** — it goes in as `new Date(item.start)`.
 
 `start` is the only date that throws. An optional one the builder cannot read —
 `stop`, `date`, `pdc-start`, `vps-start`, a previously-shown `start` — is left
@@ -849,7 +923,13 @@ A text reporter renders them with Node's own `inspect`, so a `Map`, a `Set`, a
 `Date` or a cycle shows as itself. The JSON one has to produce JSON, so it uses
 `JSON.stringify` and its limits apply there — a `Set` becomes `{}`, and anything
 it cannot serialize at all is replaced by `"[unserializable]"` rather than
-ending the run.
+ending the run. A site in a [thread of its
+own](./configuration.md#sites-in-threads-of-their-own) has its fields copied to
+the run's thread, as `structuredClone` copies them: an object of a class keeps
+its fields, but not its class or the `toJSON` that would have written it, and an
+error its message, but no name or fields of its own. One that cannot be copied
+goes as JSON has it, an `XmltvDate` as its text, or as `"[unserializable]"` where
+JSON has nothing for it, as for a function.
 
 Neither is `console.log`, and that is the point: there is no `console` call
 anywhere in this package, because a `tv_grab_*` writes its guide to stdout and
@@ -888,8 +968,9 @@ channel-day, its `grabbedAt` and `programmeCount`, and absent where it holds
 nothing — since a stale channel-day is usually there and merely old enough to
 ask about again.
 
-And every mode gets `timeZone`, `dayZone`, [`at`](#times-of-day) and
-[`remember`](#a-programmes-details-asked-once), as a parse does. Under `'days'` and `'both'` there is no one day to assume, so `at` takes
+And every mode gets `timeZone`, `dayZone`, [`at`](#times-of-day),
+[`remember`](#a-programmes-details-asked-once) and
+[`paced`](#a-request-that-needs-another), as a parse does. Under `'days'` and `'both'` there is no one day to assume, so `at` takes
 the day as well — from the first day's midnight to the end of the last is the
 stretch a range API wants, on the clock of the site's days, where `from` and
 `to` are only UTC midnights:
@@ -1005,7 +1086,9 @@ What it asks with, in order: an `ETag` the source gave last time, then a
 themselves**, which is a fair thing to ask "has it changed since?" with and needs
 nothing remembered at all. Whatever a source answers with is kept in the cache
 [beside the listings](./api.md#what-a-site-remembers-between-runs) and is dropped
-when the channel-days it covered leave the window.
+when the channel-days it covered leave the window — or at once, where one of them
+failed: what is cached for that one is an earlier answer's, which a `304` would
+keep.
 
 **A validator is never sent where a 304 could not be honoured**, and each of
 those is a way one could do damage:
@@ -1026,8 +1109,8 @@ after a failure. Run it every few hours, as a guide that changes once a day
 deserves, and all but one of those runs costs a `304`.
 
 **Off by default, and worth understanding before turning it on.** It makes any
-304 from any request inside `request` mean "nothing changed for these
-channel-days" — true of a source whose channel-day comes from one request, wrong
+304 to a fetch `request` makes through its `http` mean "nothing changed for
+these channel-days" — true of a source whose channel-day comes from one request, wrong
 for one that pages through several. Send `context: { revalidate: false }` with a
 request that should never be asked conditionally:
 
@@ -1046,7 +1129,10 @@ async request({ channel, day, http }) {
 
 A request made from inside `parseDay` is never revalidated at all: a 304 on a
 detail page cannot mean "keep this channel-day" when the channel-day itself was
-just refetched.
+just refetched. Nor is one a request makes through
+[`paced`](#a-request-that-needs-another), or the task of a
+[`remember`](#a-programmes-details-asked-once), whose answer another request
+may share — so neither needs `revalidate: false`.
 
 A site doing its own revalidating can `throw new UnchangedError()` and get the
 same treatment — which is also how a [streaming site](#sites-that-answer-in-one-pass)
@@ -1479,6 +1565,120 @@ write, or the grabber's own `--configure` to write: there are three dialects of
 it among six working grabbers, and nobody has automated that walk in twenty
 years.
 
+## A weekly timetable as a source
+
+A loop channel, a barker, a local station that prints its week and publishes no
+guide: their listings are a timetable to read off, not data to fetch. Say what is
+on when, and each day asked for is written from it:
+
+```ts
+import { defineGridSite } from 'epg-tools/grabber';
+
+sites: [
+  defineGridSite({
+    site: 'loop',
+    channels: [{ siteId: 'promo', xmltvId: 'Promo.sk', name: 'Promo' }],
+    grid: ({ weekday }) =>
+      weekday <= 5
+        ? [
+            { at: '06:00', minutes: 960, title: 'Weekday loop' },
+            { at: '22:00', minutes: 480, title: 'Night loop', rerun: true },
+          ]
+        : [{ at: '08:00', minutes: 960, title: 'Weekend loop', desc: 'Highlights of the week.' }],
+  }),
+],
+```
+
+`grid` is asked once for each channel-day, with the `channel`, the `day` as
+`YYYY-MM-DD` — for a holiday or a one-off — its `weekday` as ISO counts it, `1`
+for Monday through `7` for Sunday, the run's `signal`, and the `payload` of [a
+`request`](#a-timetable-the-site-publishes). It answers with slots in any order,
+or a promise of them for a timetable read from a file. A slot is
+`at`, `minutes` and `title`, with a `desc`, and `premiere` and `rerun` for
+`<premiere/>` and `<previously-shown/>`.
+
+`at` is a time of day as [a parse's `at`](#times-of-day) reads one: on the site's
+`dayZone` clock, the run's unless it names another, and past `23:59`, up to
+`47:59`, for a night that runs on — `25:30` on Friday is half past one on
+Saturday morning. `minutes` are of time, not of the wall clock, so a slot running
+through the night the clocks change ends an hour earlier or later by them; a slot
+runs a day at most. One at a time the clock skips, the night it goes forward, is
+left out and noted: read as the hour after, it would start with that hour's own
+slot, and the guide would make one programme of the two.
+
+**A slot is filed under the day it starts**, as the published-guide adapters file
+a programme: Friday's `25:30` is Saturday's. So the grid is asked about the day
+before the window's first as well, for what it wrote past that midnight. A grid
+with nothing to say about it, one that throws for a date outside the timetable it
+keeps, has nothing there, and the day after is noted as maybe short of its first
+hours — as it is after a day of the window the grid failed for. What is wrong
+with a slot written past midnight is said by the day that files it, and not at
+all where that day is not written. A slot that began the evening before the
+window and is still on as it begins is in the guide once an earlier run has
+cached that evening, as [with any
+source](./configuration.md#across-the-day-boundary).
+
+**What cannot be placed is left out and said**, once a pass however many
+channel-days the grid gives it for: a slot with no title, an `at` that is no time
+of day or starts after the next day, `minutes` that are not a number, or a length
+that is none or more than a day. A `desc` that is not text, or a `premiere` or
+`rerun` that is not `true` or `false`, is left off its slot and said; a blank
+`desc`, or a `null` one of those three, is none. A channel-day the grid throws
+for, or answers with something other than a list, fails alone — `FAILED [loop]
+one.sk 2026-09-07: …`, as a channel-day whose `parseDay` throws — and the rest are
+written.
+
+Nothing is requested but what [a `request`](#a-timetable-the-site-publishes) asks
+for, and every run writes its whole window afresh — a cache write a channel-day,
+and a request a run — so an edited timetable shows on the next run rather than
+as the days cached before go stale. The default that does it,
+`staleness: { maxAgeDays: -Infinity, emptyMaxAgeDays: -Infinity }`, counts every
+entry as stale however lately it was written. A `staleness` of the site's own
+replaces it rather than adding to it, so `{ maxAgeDays: 1 }` alone is a cache
+again.
+
+### A timetable the site publishes
+
+A station that puts its week on a page has a timetable to fetch, and it is
+fetched as a basic site fetches: a `request`, whose answer every `grid` call is
+handed as its `payload`, as [`parseDay`](#requests-and-parsing) is.
+
+```ts
+defineGridSite({
+  site: 'tvr.sk',
+  channels: [{ siteId: 'tvr', xmltvId: 'TVR.sk' }],
+  ky: { prefix: 'https://www.tvr.sk' },
+  async request({ http }) {
+    // Whatever shape suits the grid: here, each weekday's slots.
+    return parseWeek(await http.get('program').text());
+  },
+  grid: ({ weekday, payload }) => payload[weekday] ?? [],
+});
+```
+
+It is called once a pass, before the grid is asked about anything, with what a
+`'both'`-batched request is given — every stale channel-day, `http`, `paced`,
+`state`, `remember` — and `payload` is typed from what it returns, as long as
+`request` is written above `grid`, as a basic site's is above its `parseDay`:
+TypeScript reads the options in order. Its calls through `http` are the site's:
+paced by its `concurrency` and `rateLimit`, held by a `429`, sent with its
+headers, proxy and retry, and counted in `site:done` as `'request'` unless
+`requestLabel` names them — and a `paced` call without a label as `'paced'`, as a
+basic request's is. A channel with a page of its own is a `Promise.all` over
+`channels` inside it, which the site's queue paces.
+
+Its types, written out, are `defineGridSite<TRaw, TData>` — what `request`
+returns first, as on `defineSiteConfig` — and `defineGridSite<TData>` for a grid
+without one, as on every other adapter. A `TRaw` named with no `request` to give
+it is refused rather than typing a `payload` that never comes.
+
+It failing fails every channel-day of the pass, as a request fails what it
+covered, and leaves what is cached as it was: a site that is down for a night
+leaves the guide its last good week rather than a gap. And since every run writes
+its window afresh, it is one request a run; a timetable worth keeping between
+runs is [`remember`](#a-programmes-details-asked-once)ed inside it, with an
+`until` that lets a changed one through.
+
 ## Sites that answer in one pass
 
 Some sources publish the lot in one document — a `xmltv.xml.gz`, a dump behind
@@ -1523,8 +1723,9 @@ What the grab does with each channel-day:
 |---|---|
 | one it **asked** for | written, counted and logged, exactly as a parsed one is |
 | one it did **not** ask for — already fresh, or a channel nobody asked about | ignored, and counted in one line at the end |
-| yielded **again** | added to what the earlier emission wrote, so a document that is not grouped by channel costs a second write rather than the programmes it already reported |
+| yielded **again** | added to what the earlier emission wrote, so a document that is not grouped by channel costs a second write rather than the programmes it already reported — unless it has been yielded with an `error`, which nothing after it undoes |
 | yielded as `{ channel, day, unchanged: true }` | left exactly as it is — see [asking only when it is worth it](#asking-only-when-it-is-worth-it). Counted in `unchanged`; a channel-day with nothing cached cannot be kept and is reported as a failure |
+| yielded as `{ channel, day, error }` | failed alone, as a channel-day whose `parseDay` throws: an `entry:failed` with that error, counted in `failed`, and what is cached for it left as it was. The rest of the pass goes on. After it was said to be unchanged it is kept no longer; after it was written it is failed all the same, though what was written stays — as it does when a stream throws after writing it |
 | **never** yielded, after a clean end | written **empty** — the source went through its whole answer and had nothing to say, which is what `parseDay` returning `[]` means too |
 
 That last row is the one to design around: **a stream that cannot finish must
@@ -1532,30 +1733,30 @@ throw.** Ending quietly is read as "that was the whole answer", so a download cu
 off half way would cache "nothing on" for every channel-day it never reached.
 Throwing fails exactly those and writes nothing — which, for anything built on
 Node streams, means being careful that a broken pipe surfaces as a rejection
-rather than as an end of iteration.
+rather than as an end of iteration. One channel-day the pass cannot have, where
+the rest can be had, is yielded with its `error` rather than thrown for: a throw
+fails every channel-day not yet yielded, and reports the whole pass as failed.
 
 ### A pass paces its own requests
 
 `concurrency`, `rateLimit` and `backoff` pace **requests**, and a pass is one
-task of the run rather than one request — so a fetch it makes is paced only if it
-goes through `paced`, the same helper [a parse
-has](#a-parse-that-needs-another-request):
+task of the run rather than one request: it holds no turn of the queue, and
+each call it makes through `http` waits for its own, as [a parse's
+does](#a-parse-that-needs-another-request):
 
 ```ts
-async *stream({ channelDays, http, paced }) {
+async *stream({ channelDays, http }) {
   for (const batch of batches(channelDays)) {
-    const airings = await paced(({ signal }) =>
-      http.post('schedules', { json: batch, signal }).json<Airing[]>());
+    const airings = await http.post('schedules', { json: batch }).json<Airing[]>();
 
     yield* mapped(airings);
   }
 }
 ```
 
-A source that answers in one document has one fetch and little to gain from it;
-one that pages, or asks per batch, has everything — this is the difference
-between a `rateLimit` the source actually sees and one it does not.
-`defineXmltvSite` sends its document fetch through it, so that request is spaced
+A fetch that does not go through `http` is paced only inside `paced`, the same
+helper a parse has. `defineXmltvSite` sends its document fetch through it, so
+that request is spaced
 against a channel list fetched before it in the same run — save in a [worker
 thread](./configuration.md#sites-in-threads-of-their-own), where a list settled
 before the grab went through a queue on the main thread rather than the
@@ -1563,10 +1764,9 @@ thread's own.
 
 Only the fetch belongs inside `paced`, not the work its answer feeds: a slot is
 one request to the source, and holding one for the length of a pass would be
-holding it for the length of the run. A pass's fetches are counted in
-`site:done`'s `requestsBy` under the label each `paced` call gives — as a
-parse's are — and the rest under the site's `requestLabel`, `stream` unless it
-gives one. A stream has no planned requests, so its fetches are what that
+holding it for the length of the run. A pass's calls are counted in
+`site:done`'s `requestsBy` under the label each gives — as a parse's are — and
+the rest under the site's `requestLabel`, `stream` unless it gives one. A stream has no planned requests, so its fetches are what that
 names: `requestLabel: 'document'` on a [published guide](#a-published-guide-as-a-source)
 names the one fetch of its document.
 
@@ -1717,6 +1917,12 @@ rateLimit: { requests: 20, perMs: 60_000 },   // 20 a minute
 rateLimit: { requests: 1, perMs: 250 },       // or plain spacing: one a quarter second
 ```
 
+A call through the site's `http` is in flight until it is answered: its body
+is read outside its slot, so a large one downloads beside the next call, and
+its time is not in `requestMs`. A download big enough to count belongs in
+[`paced`](#a-parse-that-needs-another-request), whose turn covers whatever runs
+inside it — which is how the XMLTV adapter fetches its document.
+
 The window **slides** (`strict: false` for the cheaper fixed one). That matters
 more than it sounds: a fixed window lets the full allowance go out at the end of
 one window and again at the start of the next — up to twice the rate over the
@@ -1754,15 +1960,16 @@ it went out on, what is queued is dropped, and a rate-limit hold is abandoned
 rather than waited out. A site's own code is the one part that has to help — the
 `signal` on both contexts is there to be passed to whatever it waits on.
 
-All of it applies to **every** request a site makes through the queue, not just
-the planned ones: the fetch of a channel list that has to be fetched, when a
-grab or a build fetches it ([with two
+All of it applies to **every** call a site makes through its `http`, wherever
+it is made, and to every [`paced`](#a-parse-that-needs-another-request) turn:
+the planned requests' calls, the fetch of a channel list that has to be
+fetched, when a grab or a build fetches it ([with two
 exceptions](#a-channel-list-that-has-to-be-fetched)), and a follow-up request a
-parse makes with
-[`paced`](#a-parse-that-needs-another-request). A queue task is one request and
-nothing more — parsing and writing hold no slot, and nor does a channel list
-that sends nothing — which is what lets a parse ask for one while the response
-it is parsing has already let its own go.
+parse makes. A queue task is one call and nothing more — a request's own code,
+parsing and writing hold no slot, and nor does a channel list that sends
+nothing — which is what lets a request or a parse make calls of its own. A
+fetch made without `http` — a client of the site's own, plain `fetch` — is
+paced only inside `paced`.
 Pass `backoff: false` to leave the whole business to `ky`.
 
 Both are per site, like everything else here: one source's rate limit never

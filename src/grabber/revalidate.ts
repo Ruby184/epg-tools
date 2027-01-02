@@ -57,9 +57,9 @@ export interface Validator {
   /**
    * The last day the request covered.
    *
-   * What a validator's lifetime hangs on: a run prunes cached days before its
-   * window, so the same comparison drops the validators whose channel-days have
-   * gone. One string, and no reverse index to keep.
+   * What a validator's lifetime hangs on: a run asks for no day before its
+   * window, so comparing this with the window's first day drops the validators
+   * nothing will ask with. One string, and no reverse index to keep.
    */
   lastDay: string;
 }
@@ -88,6 +88,16 @@ export interface Revalidation {
 export const revalidation = new AsyncLocalStorage<Revalidation>();
 
 /**
+ * `task` with no planned request's revalidation around it: a request of a
+ * request's own, or a task several contexts share, is not that request's to
+ * ask conditionally — a 304 to it would say nothing of the channel-days the
+ * request is for, and nothing at all to another context sharing the answer.
+ */
+export function unrevalidated<T>(task: () => T): T {
+  return revalidation.exit(task);
+}
+
+/**
  * How many urls' worth of validators a site keeps.
  *
  * A whole-document source needs one. A per-channel-day source's urls carry dates
@@ -101,10 +111,9 @@ export const MAX_VALIDATORS = 10_000;
 /**
  * Drop the validators whose channel-days have left the window.
  *
- * A run prunes cached days before `windowStart`, so a validator for a request
- * that covered nothing later is one whose entries have gone — and asking
- * conditionally about entries that are not there is exactly what `mayKeep`
- * refuses. Done as the group is loaded: one pass, oldest first, no second sweep.
+ * A run asks for no day before `windowStart`, so a validator for a request that
+ * covered nothing later is one nothing will ask with. Done as the group is
+ * loaded: one pass, oldest first, no second sweep.
  */
 export function pruneValidators(
   validators: TrackedMap<Validator>,
@@ -174,13 +183,13 @@ export function remember(url: string, response: Response): void {
 }
 
 /**
- * Take back what a request remembered, because it did not finish.
+ * Take back what a request remembered, because it did not finish, or one of its
+ * channel-days failed by itself.
  *
- * A validator stored for a download that was interrupted before its
- * channel-days were written would, on a later run where those days happen to be
- * cached from earlier, earn a 304 that keeps the *old* entries — for up to
- * `maxAgeDays`, which is the freeze `mayKeep` exists to prevent and cannot catch,
- * since those entries really are there.
+ * A validator stored for a download some channel-day of which was never written
+ * would, on a later run where that day happens to be cached from earlier, earn a
+ * 304 that keeps the *old* entry — for up to `maxAgeDays`, which is the freeze
+ * `mayKeep` exists to prevent and cannot catch, since that entry really is there.
  */
 export function forget(store: Revalidation): void {
   for (const url of store.touched) {

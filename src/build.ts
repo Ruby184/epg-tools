@@ -48,9 +48,6 @@ export interface RunOptions {
    * For a caller that has one already — a test, a long-lived process running
    * several builds, anything that would rather open a database once than once
    * per run. It is the caller's: nothing here closes what it did not open.
-   *
-   * A {@link build} sets this for itself, which is what makes its grab and its
-   * merge share one store instead of asking the config twice.
    */
   cache?: CacheStore;
   /**
@@ -163,8 +160,7 @@ async function driverFor(
  * A driver may hold something open — a database handle, a connection — and a
  * cache made for one run is that run's to close. One handed in through
  * {@link RunOptions.cache} is not: the caller opened it and may well use it
- * again, which is exactly how a `build` gives its grab and its merge the same
- * store.
+ * again.
  */
 async function cacheFor(
   config: EpgConfig,
@@ -221,20 +217,9 @@ const saysOf = (emit: Emit): Says => ({
   warn: (message, data) => emit({ type: 'merge:warning', message, ...(data ? { data } : {}) }),
 });
 
-/** Said once per site that lost channels to another, with how many. */
-const droppedBy =
-  (emit: Emit) =>
-  (site: string, count: number): void => {
-    emit({
-      type: 'site:note',
-      site,
-      message: `${String(count)} channel(s) left to another site by \`cover\``,
-    });
-  };
-
 /** What {@link settled} leaves a run to grab, and a build to merge. */
 interface Settled {
-  /** Every site whose list resolved, narrowed by the selection and by `cover`. */
+  /** Every site whose list resolved, narrowed by `cover` and by the selection. */
   sites: AnySiteConfig[];
   /**
    * The sites whose list could not be resolved, and why — for the grab and not
@@ -244,6 +229,8 @@ interface Settled {
   failures: { site: string; error: unknown }[];
   /** What `derived` declared about these lists, as the selection left it. */
   derived: DerivedChannel[] | undefined;
+  /** What it was told of: the channels `cover` left, before the selection. */
+  channels: GrabberChannel[];
   /**
    * The sessions the lists were fetched through, for the grab to carry on with
    * — and to let go of once it is done.
@@ -253,8 +240,9 @@ interface Settled {
 
 /**
  * The channel lists a run goes by, settled before any site is asked for a day:
- * resolved once, `derived` asked about them, the selection applied, and
- * `cover`'s choices made.
+ * resolved once, `cover`'s choices made, `derived` asked about what they left,
+ * and the selection applied — which is the order a merge has them in, so that
+ * a build writes the guide a grab and then a merge would.
  *
  * Before the grab, which is the point of each: a channel the selection leaves
  * out is never fetched, and one `cover` leaves to another site is never asked
@@ -355,12 +343,18 @@ async function settling(
     sessions,
   );
 
-  // After the lists, because a `derived` function is a function *of* them. The
-  // selection then narrows what was resolved, which is the same answer as
-  // narrowing on the way out of each site: what a site stores is its whole list
-  // either way.
+  const left = narrowed(config)
+    ? await covered(sites, config.merge?.cover, { now, ...saysOf(emit) })
+    : sites;
+  const channels = left.flatMap((site) => site.channels as GrabberChannel[]);
+
+  // After the lists, because a `derived` function is a function *of* them, and
+  // after `cover`: a channel that two sites offer is there once, where one of
+  // them is to grab it. The selection then narrows what was resolved, which is
+  // the same answer as narrowing on the way out of each site: what a site
+  // stores is its whole list either way.
   const declarations = await configured(config.derived, {
-    channels: sites.flatMap((site) => site.channels as GrabberChannel[]),
+    channels,
     now,
     timeZone,
     ...saysOf(emit),
@@ -371,23 +365,31 @@ async function settling(
     ...(config.channels ? { channels: config.channels } : {}),
     ...(declarations ? { derived: declarations } : {}),
   });
-  const selected = selection
-    ? sites.map((site) => ({
-        ...site,
-        channels: (site.channels as GrabberChannel[]).filter((channel) =>
-          selection.select.has(channel.xmltvId),
-        ),
-      }))
-    : sites;
-  const kept = narrowed(config)
-    ? await covered(selected, config.merge?.cover, { now, ...saysOf(emit) }, droppedBy(emit))
-    : selected;
+  const selected = (site: AnySiteConfig): GrabberChannel[] =>
+    (site.channels as GrabberChannel[]).filter(
+      (channel) => selection === undefined || selection.select.has(channel.xmltvId),
+    );
+  const kept = left.map((site) => ({ ...site, channels: selected(site) }));
+
+  // Said once per site that lost channels to another, with how many of those
+  // that were selected.
+  for (const [at, site] of sites.entries()) {
+    const lost = selected(site).length - kept[at]!.channels.length;
+
+    if (lost > 0) {
+      emit({
+        type: 'site:note',
+        site: site.site,
+        message: `${String(lost)} channel(s) left to another site by \`cover\``,
+      });
+    }
+  }
 
   // Here, before the grab: a mistyped id should cost a sentence, not every
   // request of a run that was always going to come up short.
   const missing = unmatched(
     selection,
-    kept.flatMap((site) => (site.channels as GrabberChannel[]).map((channel) => channel.xmltvId)),
+    kept.flatMap((site) => site.channels.map((channel) => channel.xmltvId)),
   );
 
   if (missing.length > 0) {
@@ -397,7 +399,7 @@ async function settling(
     });
   }
 
-  return { sites: kept, failures, derived: selection?.derived ?? declarations, sessions };
+  return { sites: kept, failures, derived: selection?.derived ?? declarations, channels, sessions };
 }
 
 /**
@@ -459,7 +461,7 @@ function reported(options: RunOptions): Pick<RunOptions, 'reporter'> {
 }
 
 /**
- * The grab half of a run, over sites ready to grab — and the prune after it.
+ * The grab half of a run, over sites ready to grab.
  *
  * Handed options that already report where the config says, rather than a
  * config to work that out from: `build` adds the config's `events` once, for
@@ -474,7 +476,8 @@ async function grabInto(
 ): Promise<GrabSummary> {
   const timeZone = zoneOf(config, options);
   const startDay = startDayOf(options, now, timeZone);
-  const summary = await grabWith(
+
+  return grabWith(
     settling.sites,
     {
       cache,
@@ -501,24 +504,34 @@ async function grabInto(
       session.pacing.dispose();
     }
   });
+}
 
+/** What follows a grab: the days no run needs any more, out of the cache. */
+async function pruneOldDays(
+  config: EpgConfig,
+  cache: CacheStore,
+  options: RunOptions,
+  now: Date,
+): Promise<void> {
   // Nothing more is asked of the cache once the run is off: pruning a window
   // the grab never finished filling would take days it might still have
   // wanted.
-  if (config.cache?.prune !== false && options.signal?.aborted !== true) {
-    // Never prune inside the window we just grabbed: a negative offset puts
-    // the window start before today, and those days must survive — as must the
-    // day before it, for a site keeping a calendar whose window starts there.
-    const today = dayIn(now, timeZone);
-    const before = earliestDay(config.sites, startDay < today ? startDay : today, timeZone);
-    const removed = await cache.prune({ before });
-
-    if (removed > 0) {
-      emitter(options)({ type: 'prune:done', removed, before });
-    }
+  if (config.cache?.prune === false || options.signal?.aborted === true) {
+    return;
   }
 
-  return summary;
+  // Never prune inside the window we just grabbed: a negative offset puts
+  // the window start before today, and those days must survive — as must the
+  // day before it, which the guide reads for what is still on as it begins.
+  const timeZone = zoneOf(config, options);
+  const startDay = startDayOf(options, now, timeZone);
+  const today = dayIn(now, timeZone);
+  const before = earliestDay(config.sites, startDay < today ? startDay : today, timeZone);
+  const removed = await cache.prune({ before });
+
+  if (removed > 0) {
+    emitter(options)({ type: 'prune:done', removed, before });
+  }
 }
 
 /** Grab all sites into the cache (only stale/missing channel-days are fetched). */
@@ -542,23 +555,15 @@ export async function runGrab(source: ConfigSource, given: RunOptions = {}): Pro
       // a `cover` that takes channels away. Every site resolves its own list
       // anyway, so this is the same work done early enough to act on, and a
       // `cacheChannels` site answers from the cache both times.
-      if (config.channels === undefined && !narrowed(config)) {
-        return grabInto(
-          config,
-          { sites: config.sites, failures: [], sessions: new Map() },
-          cache,
-          options,
-          now,
-        );
-      }
+      const settling =
+        config.channels === undefined && !narrowed(config)
+          ? { sites: config.sites, failures: [], sessions: new Map() }
+          : await settled(config, cache, options, now, emitter(options));
+      const summary = await grabInto(config, settling, cache, options, now);
 
-      return grabInto(
-        config,
-        await settled(config, cache, options, now, emitter(options)),
-        cache,
-        options,
-        now,
-      );
+      await pruneOldDays(config, cache, options, now);
+
+      return summary;
     }),
   );
 }
@@ -627,6 +632,24 @@ export async function* guideStream(
  * cached.
  */
 export async function build(source: ConfigSource, given: RunOptions = {}): Promise<GrabSummary> {
+  return buildWith(source, given, (guide, config) =>
+    writeGuide({
+      ...guide,
+      output: config.output,
+      ...(config.compress !== undefined ? { compress: config.compress } : {}),
+    }),
+  );
+}
+
+/**
+ * {@link build}, its guide written by `write` rather than where the config says —
+ * which is all a `tv_grab_*` program does differently.
+ */
+export async function buildWith(
+  source: ConfigSource,
+  given: RunOptions,
+  write: (guide: BuildGuideOptions, config: EpgConfig) => Promise<void>,
+): Promise<GrabSummary> {
   // Resolved once and passed on: a factory may read the environment or fetch,
   // and the grab and the merge that follows it must agree on one answer.
   const config = await resolveConfigSource(source);
@@ -651,14 +674,21 @@ export async function build(source: ConfigSource, given: RunOptions = {}): Promi
     withCache(config, options, async (cache) => {
       // Settled once for both halves, which have to agree about what exists.
       const settling = await settled(config, cache, options, now, emitter(options));
-      // Without the selection, which the lists already went through, and
-      // without `events`, which `options` already reports to: a half handed
-      // either would act on it a second time — the same warning about the same
-      // missing channels, every event twice.
-      const { channels: _applied, events: _reported, ...rest } = config;
+      // Without what the lists already went through, and without `events`, which
+      // `options` already reports to: a half handed any of them would act on it a
+      // second time — the same warning about the same missing channels, a `cover`
+      // asked about its own answer, every event twice.
+      const { channels: _applied, derived: _asked, events: _reported, ...rest } = config;
+      const { meta } = config;
       const resolved: EpgConfig = {
         ...rest,
+        ...(config.merge ? { merge: { ...config.merge, cover: 'all' } } : {}),
         ...(settling.derived ? { derived: settling.derived } : {}),
+        // Asked by the merge, and told what `derived` was: the channels before the
+        // selection, which `sites` no longer has.
+        ...(typeof meta === 'function'
+          ? { meta: (context) => meta({ ...context, channels: settling.channels }) }
+          : {}),
         sites: settling.sites,
       };
       const summary = await grabInto(resolved, settling, cache, options, now);
@@ -667,8 +697,17 @@ export async function build(source: ConfigSource, given: RunOptions = {}): Promi
       // is not written by a run that is going to reject.
       kept.rethrow();
 
-      if (options.signal?.aborted !== true) {
-        await runMerge(resolved, { ...options, now, cache });
+      // Before the guide is written, which reads none of those days: one that
+      // cannot be written would otherwise keep them all, a day more with each
+      // run. A day that cannot be removed fails the run, but only once the guide
+      // is written. By every site's calendar, that of one whose list failed this
+      // time among them.
+      try {
+        await pruneOldDays(config, cache, options, now);
+      } finally {
+        if (options.signal?.aborted !== true) {
+          await write(guideOptions(resolved, options, now, cache), config);
+        }
       }
 
       return summary;

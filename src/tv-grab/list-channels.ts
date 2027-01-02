@@ -1,7 +1,7 @@
 import type { EpgConfig } from '../config.js';
 import { resolveTimeZone } from '../core/days.js';
-import { channelElement, resolveChannels } from '../grabber/channels.js';
-import type { GrabberChannel } from '../grabber/types.js';
+import { channelElement, covered, resolveChannels } from '../grabber/channels.js';
+import type { AnySiteConfig, GrabberChannel } from '../grabber/types.js';
 import { derivedChannelElement, resolveDeclarations } from '../merge/derive.js';
 import { configured } from '../merge/select.js';
 import { mergeChannels } from '../merge/main.js';
@@ -26,16 +26,19 @@ async function collectChannels(
   config: EpgConfig,
 ): Promise<{ channels: XmltvChannel[]; context: GuideContext }> {
   const byId = new Map<string, XmltvChannel>();
-  const all: GrabberChannel[] = [];
-
   const timeZone = resolveTimeZone(config.timeZone);
+  const asking = { now: new Date(), timeZone, log: () => {}, warn: () => {} };
+  const listed: AnySiteConfig[] = [];
 
   for (const site of config.sites) {
-    const channels: GrabberChannel[] = await resolveChannels(site, { timeZone });
+    listed.push({ ...site, channels: await resolveChannels(site, { timeZone }) });
+  }
 
-    all.push(...channels);
+  // As a run has them: what `cover` leaves of the lists.
+  const sites = await covered(listed, config.merge?.cover, asking);
 
-    for (const channel of channels) {
+  for (const site of sites) {
+    for (const channel of site.channels as GrabberChannel[]) {
       const info = channelElement(site, channel);
       const existing = byId.get(channel.xmltvId);
 
@@ -53,11 +56,8 @@ async function collectChannels(
   // lineup the grab does not have is how a consumer maps a channel that never
   // arrives.
   const context: GuideContext = {
-    channels: all,
-    now: new Date(),
-    timeZone,
-    log: () => {},
-    warn: () => {},
+    ...asking,
+    channels: sites.flatMap((site) => site.channels as GrabberChannel[]),
   };
   const declarations = await configured(config.derived, context);
 

@@ -9,7 +9,7 @@ export const LABELS = {
   channels: 'channels',
   /** A planned request, where the site gives no `requestLabel`. */
   request: 'request',
-  /** A parse's `ctx.paced` call, where it gives no label. */
+  /** A request's or a parse's `ctx.paced` call, where it gives no label. */
   paced: 'paced',
   /** A stream's `ctx.paced` call, where neither it nor the site's `requestLabel` names one. */
   stream: 'stream',

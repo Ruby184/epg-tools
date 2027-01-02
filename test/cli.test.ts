@@ -805,6 +805,107 @@ describe('epg', () => {
       expect(() => JSON.parse(stdout) as unknown).not.toThrow();
     });
 
+    it('counts what `cover` leaves, and asks a derived function about that', async () => {
+      const dir = await tempDir();
+      const config = await configFile(
+        dir,
+        `const offering = (site, name) => ({
+        site,
+        channels: [
+          { xmltvId: 'bbcone.uk', siteId: '1', name },
+          { xmltvId: 'bbcone.uk.plus1', siteId: '2', name: 'One a day late' },
+          { xmltvId: 'adult.uk', siteId: '3', name: 'Adult' },
+        ],
+        async request() { return {}; },
+        parseDay: () => [],
+      });
+
+      export default {
+        sites: [offering('one.example', 'BBC One'), offering('other.example', 'BBC 1 London')],
+        // The first to the other site, and the rest to nobody.
+        merge: { cover: ({ xmltvId, offers }) => (xmltvId === 'bbcone.uk' ? offers.slice(-1) : []) },
+        // One for each time a channel is there, and twice is a mistake.
+        derived: ({ channels }) =>
+          channels.map(({ xmltvId }) => ({ xmltvId: xmltvId + '.plus1', from: xmltvId, offset: 60 })),
+        days: 1,
+        output: ${JSON.stringify(join(dir, 'guide.xml'))},
+        cache: { dir: ${JSON.stringify(join(dir, 'cache'))} },
+      };`,
+      );
+      const file = join(dir, 'd.m3u');
+
+      await writeFile(
+        file,
+        [
+          '#EXTM3U',
+          '#EXTINF:-1 tvg-id="bbcone.uk.plus1",By its id\nhttp://e/1',
+          '#EXTINF:-1,BBC 1 London +1\nhttp://e/2',
+          '#EXTINF:-1,BBC One\nhttp://e/3',
+          '#EXTINF:-1,BBC One +1\nhttp://e/4',
+          '#EXTINF:-1 tvg-id="adult.uk",Adult\nhttp://e/5\n',
+        ].join('\n'),
+      );
+
+      const { code, stdout, stderr } = await run(['channels', '-c', config, '--against', file]);
+
+      expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
+      // By the names the guide gives them, and those of a site `cover` left out.
+      expect(stdout).toContain('~ BBC 1 London +1\n      looks like bbcone.uk.plus1 (BBC 1 London');
+      expect(stdout).toContain('~ BBC One\n      looks like bbcone.uk (BBC One)');
+      expect(stdout).toContain('~ BBC One +1\n      looks like bbcone.uk.plus1 (BBC 1 London +1)');
+      expect(stdout).toContain('Adult (adult.uk)\n      nothing produces this');
+      expect(stdout).toContain('5 wanted, 1 matched by id, 3 by name, 1 with nothing');
+    });
+
+    it('knows a derived channel by any site’s name for its source, and says the guide’s', async () => {
+      const dir = await tempDir();
+      const config = await configFile(
+        dir,
+        `const offering = (site, name) => ({
+        site,
+        channels: [{ xmltvId: 'bbcone.uk', siteId: '1', name }],
+        async request() { return {}; },
+        parseDay: () => [],
+      });
+
+      export default {
+        sites: [offering('one.example', 'BBC One'), offering('other.example', 'BBC 1 London')],
+        derived: [
+          { xmltvId: 'bbcone.uk.plus1', from: 'bbcone.uk', offset: 60 },
+          { xmltvId: 'bbcone.uk.plus3', from: 'bbcone.uk', offset: 180 },
+          { xmltvId: 'bbcone.west.uk', from: 'bbcone.uk', offset: 180, name: 'BBC One West' },
+        ],
+        days: 1,
+        output: ${JSON.stringify(join(dir, 'guide.xml'))},
+        cache: { dir: ${JSON.stringify(join(dir, 'cache'))} },
+      };`,
+      );
+      const file = join(dir, 'e.m3u');
+
+      await writeFile(
+        file,
+        '#EXTM3U\n#EXTINF:-1,BBC One +1\nhttp://e/1\n#EXTINF:-1,BBC 1 London +1\nhttp://e/2\n' +
+          '#EXTINF:-1,BBC One +2\nhttp://e/3\n#EXTINF:-1,BBC 1 London +3\nhttp://e/4\n',
+      );
+
+      const { code, stdout } = await run(['channels', '-c', config, '--against', file, '--write']);
+
+      expect(code).toBe(0);
+      expect(stdout).toContain('~ BBC One +1\n      looks like bbcone.uk.plus1 (BBC One +1)');
+      expect(stdout).toContain('~ BBC 1 London +1\n      looks like bbcone.uk.plus1 (BBC One +1)');
+      // A shift nothing declares is still one to declare, and gets no id — as
+      // one declared twice over gets none until somebody says which.
+      expect(stdout).toContain('~ BBC One +2\n      a +2h shift of bbcone.uk');
+      expect(stdout).toContain(
+        '? BBC 1 London +3\n      matches bbcone.uk.plus3, bbcone.west.uk equally',
+      );
+      expect(await readFile(file, 'utf8')).toBe(
+        '#EXTM3U\n#EXTINF:-1 tvg-id="bbcone.uk.plus1",BBC One +1\nhttp://e/1\n' +
+          '#EXTINF:-1 tvg-id="bbcone.uk.plus1",BBC 1 London +1\nhttp://e/2\n' +
+          '#EXTINF:-1,BBC One +2\nhttp://e/3\n#EXTINF:-1,BBC 1 London +3\nhttp://e/4\n',
+      );
+    });
+
     it('fills a playlist`s tvg-id in place', async () => {
       const dir = await tempDir();
       const config = await siteConfig(dir);
@@ -2006,6 +2107,25 @@ describe('epg', () => {
     expect(moved.stderr).toContain('Unknown command: prune — it is epg cache prune now');
   });
 
+  it('keeps yesterday where no day is named, for what is on as today begins', async () => {
+    const dir = await tempDir();
+    const config = await plainConfig(dir);
+
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-07-16T12:00:00Z') });
+
+    try {
+      await run(['build', '--config', config, '--quiet', '--offset', '-2', '--days', '3']);
+
+      const { code, stdout } = await run(['cache', 'prune', '--config', config]);
+
+      expect(code).toBe(0);
+      // Of the 14th, 15th and 16th, the first.
+      expect(stdout).toBe('Pruned 1 cached entry before 2026-07-15\n');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('merges from the cache without grabbing', async () => {
     const dir = await tempDir();
     const config = await plainConfig(dir);
@@ -2399,7 +2519,12 @@ describe('--explain', () => {
           { xmltvId: 'one.example.tv', siteId: '1', name: 'One' },
           { xmltvId: 'two.example.tv', siteId: '2', name: 'Two' },
         ],
-        async request({ day }) { return { day }; },
+        // A source answering at once, from no network: each call is counted.
+        ky: { retry: 0, fetch: async () => new Response('{}') },
+        async request({ day, http }) {
+          await http.get('http://source.invalid/epg');
+          return { day };
+        },
         parseDay: ({ channel, day }) => channel.siteId === '2' ? [] : [{
           channel: channel.xmltvId,
           start: new Date(day + 'T06:00:00.000Z'),

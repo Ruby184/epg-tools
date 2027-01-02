@@ -150,10 +150,10 @@ export interface CacheStore {
 }
 
 /**
- * One programme as a record: a plain object whose dates are XMLTV strings rather
- * than `Date`s, so neither the offset the source wrote them in nor how precise it
- * was is lost on the way through `JSON.stringify`. What the `json` and `ndjson`
- * codecs keep, made and read back by `toRecord` and `fromRecord`.
+ * One programme as a record: a plain object whose dates are XMLTV strings, each
+ * with the offset its source wrote it in and as many digits. What the `json` and
+ * `ndjson` codecs keep: what `JSON.stringify` makes of a programme — its dates
+ * writing themselves — and what `fromRecord` reads back.
  */
 export type StoredProgramme = Record<string, unknown>;
 
@@ -443,8 +443,9 @@ export interface CacheManagerOptions {
   invalidate?: (meta: StoredEntryMeta, key: ChannelDayKey) => boolean;
   /**
    * Where the manager says it removed an entry whose programmes could not be
-   * read — a line cut short, an edit — so that day is grabbed again by the
-   * next run, and is missing from anything built from the cache until then.
+   * read — a line cut short, an edit — so that day is grabbed again by the next
+   * run that covers it, and is missing from anything built from the cache until
+   * then.
    *
    * Only that: an entry removed for a schema this version does not read, or by
    * {@link invalidate}, is what an upgrade or a config asked for, and comes by

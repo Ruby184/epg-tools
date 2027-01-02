@@ -14,6 +14,7 @@ import type {
   WireStation,
 } from '../../src/grabber/schedules-direct/wire.js';
 import { ChannelBuilder } from '../../src/xmltv/builder.js';
+import { XmltvDate } from '../../src/xmltv/date.js';
 
 const STATION: WireStation = {
   stationID: '20454',
@@ -587,7 +588,7 @@ describe('a programme', () => {
       // writer — which every Perl grabber's output goes through — writes the
       // largest unit a duration divides into.
       expect(programme.length).toEqual({ units: 'minutes', value: 50 });
-      expect(programme.stop).toEqual(new Date('2026-09-12T21:00:00Z'));
+      expect(programme.stop).toEqual(XmltvDate.from(new Date('2026-09-12T21:00:00Z')));
     });
 
     it('takes a film`s runtime from where the service keeps it', () => {
@@ -660,11 +661,11 @@ describe('a programme', () => {
         schedulesDirectProgramme(AIRING, { ...undated, movie: { year: '1957' } }, station)!,
       ).build();
 
-      expect(film.date).toEqual(new Date('1957-01-01T00:00:00Z'));
+      expect(film.date).toEqual(XmltvDate.parse('1957'));
     });
 
     it('prefers the first broadcast to the year when it has both', () => {
-      expect(built({}, { movie: { year: '1957' } }).date).toEqual(new Date('2013-11-08T00:00:00Z'));
+      expect(built({}, { movie: { year: '1957' } }).date).toEqual(XmltvDate.parse('20131108'));
     });
 
     it('writes a season the service numbered without an episode', () => {

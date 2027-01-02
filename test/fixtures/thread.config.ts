@@ -3,9 +3,9 @@
  * its site. Each site is one case in `test/thread.test.ts`.
  */
 
+import { XmltvDate } from '../../src/xmltv/date.js';
 import { defineConfig } from '../../src/config.js';
 import type { SiteConfig } from '../../src/grabber/main.js';
-import { xmltvDate } from '../../src/xmltv/main.js';
 
 /** An error as an HTTP client throws one: a name of its own, a code, and a cause. */
 class HTTPError extends Error {
@@ -15,28 +15,36 @@ class HTTPError extends Error {
 
 const one = [{ xmltvId: 'one', siteId: '1' }];
 
+/** A source answering at once, from no network: a site's call is made, and counted. */
+const answering = {
+  retry: 0,
+  fetch: async () => new Response('{}', { headers: { 'content-type': 'application/json' } }),
+};
+
 const sites: SiteConfig<unknown>[] = [
   {
     // A programme in +0200, a note with data a thread cannot be handed, and
     // something remembered for the next run.
     site: 'offset.example',
     channels: one,
-    async request() {
-      return {};
+    ky: answering,
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay({ day, programme, log, state }) {
       log('parsed', { day, format: () => 'a function' });
       state.set('last', day);
 
-      return [programme(xmltvDate(`${day.replaceAll('-', '')}200000 +0200`), 'Evening')];
+      return [programme(XmltvDate.from(`${day.replaceAll('-', '')}200000 +0200`), 'Evening')];
     },
   },
   {
     // Its own channel list is a function; the run may have settled another.
     site: 'channels.example',
     channels: () => [{ xmltvId: 'own', siteId: 'own' }],
-    async request() {
-      return {};
+    ky: answering,
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay({ day, programme }) {
       return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
@@ -45,10 +53,17 @@ const sites: SiteConfig<unknown>[] = [
   {
     site: 'failing.example',
     channels: one,
-    async request() {
-      throw new HTTPError('Request failed with status code 503', {
-        cause: new TypeError('fetch failed'),
-      });
+    // Its one call refused by its client, with an error of the client's own.
+    ky: {
+      retry: 0,
+      fetch: async () => {
+        throw new HTTPError('Request failed with status code 503', {
+          cause: new TypeError('fetch failed'),
+        });
+      },
+    },
+    async request({ http }) {
+      return http.get('http://source.invalid/epg').json();
     },
     parseDay: () => [],
   },
@@ -143,6 +158,61 @@ const sites: SiteConfig<unknown>[] = [
       log('circular', fields);
 
       return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
+    },
+  },
+  {
+    // Three channels with nothing on.
+    site: 'quiet.example',
+    channels: ['one', 'two', 'three'].map((id) => ({ xmltvId: id, siteId: id })),
+    async request() {
+      return {};
+    },
+    parseDay: () => [],
+  },
+  {
+    // A note with a field that throws as it is read, beside one no thread can
+    // be handed.
+    site: 'unreadable-note.example',
+    channels: one,
+    async request() {
+      return {};
+    },
+    parseDay({ day, programme, log }) {
+      log('unreadable', {
+        format: () => 'a function',
+        get title() {
+          throw new Error('no reading this');
+        },
+      });
+
+      return [programme(new Date(`${day}T06:00:00.000Z`), 'Morning')];
+    },
+  },
+  {
+    // One of its own dates in a note, beside what a thread can be handed and
+    // JSON cannot keep, and more of what none can be handed remembered for the
+    // next run.
+    site: 'dated.example',
+    channels: one,
+    async request() {
+      return {};
+    },
+    parseDay({ at, programme, log, state }) {
+      log('prime time', {
+        start: at('20:00'),
+        cause: new TypeError('no end given'),
+        seen: new Map([['one', 1]]),
+        before: state.get('last'),
+      });
+      // Not what the types take, and what a site in JavaScript may pass.
+      log('times', [at('20:00')] as never);
+      log('next', at('20:00') as never);
+      log('asking', new URL('http://source.invalid/epg?page=2') as never);
+      log(at('20:00') as never);
+      state.set('last', at('20:00'));
+      state.set('next', new URL('http://source.invalid/epg?page=2'));
+
+      return [programme(at('20:00'), 'Evening')];
     },
   },
 ];

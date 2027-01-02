@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { CacheManager, MemoryCacheDriver } from '../src/cache/main.js';
 import type { CacheStore } from '../src/cache/types.js';
+import { errorMessage } from '../src/core/error.js';
 import type { EpgEventInput } from '../src/core/events.js';
 import { grab, ReporterError, StateKey, type AnySiteConfig } from '../src/grabber/main.js';
 import { grabWith } from '../src/grabber/grab.js';
 import { openSession } from '../src/grabber/session.js';
-import { getXmltvOffset } from '../src/xmltv/main.js';
 import config from './fixtures/thread.config.js';
 
 // Real worker threads, started on the source by the flags this project runs
@@ -86,7 +86,7 @@ describe('sites in worker threads', () => {
 
     const [programme] = (await cache.read({ site: 'offset.example', channelId: 'one', day: DAY }))!;
 
-    expect(getXmltvOffset(programme!.start)).toBe(120);
+    expect(programme!.start.offset ?? 0).toBe(120);
   });
 
   it('neither makes nor sends what the run’s reporter does not want', async () => {
@@ -201,6 +201,93 @@ describe('sites in worker threads', () => {
     expect((events.at(-1) as Extract<EpgEventInput, { type: 'grab:done' }>).requestsBy).toEqual(
       counted,
     );
+  });
+
+  describe('what settling a list on this thread left unsaved', () => {
+    /**
+     * A site as `build` hands it on, what its list learnt refused by the store
+     * `refusals` times — the first as the list was settled — then its day
+     * grabbed in a thread.
+     */
+    async function settledThenGrabbed(name: string, refusals: number) {
+      const cache = new CacheManager({ driver: new MemoryCacheDriver() });
+      const setState = cache.setState.bind(cache);
+      let refused = 0;
+
+      cache.setState = async (...args) => {
+        if (refused < refusals) {
+          refused++;
+          throw new Error('database is locked');
+        }
+
+        return setState(...args);
+      };
+
+      const [found] = sites(name);
+      const session = openSession(found!, cache);
+
+      (await session.state.bag()).set('token', 'from the list');
+      await expect(session.state.save()).rejects.toThrow('database is locked');
+
+      const events: EpgEventInput[] = [];
+
+      try {
+        const summary = await grabWith(
+          [found!],
+          {
+            cache,
+            now: NOW,
+            startDay: DAY,
+            days: 1,
+            threads: 1,
+            configModule: CONFIG,
+            reporter: (event) => events.push(event),
+          },
+          new Map([[name, session]]),
+        );
+
+        return {
+          summary,
+          kept: (await cache.getState(name, StateKey.SITE))?.data,
+          // How the site's turn ended, and what it was said to have failed for.
+          ended: events.flatMap((event): Array<string | number> =>
+            event.type === 'site:failed'
+              ? [errorMessage(event.error)]
+              : event.type === 'site:done'
+                ? [event.sitesFailed]
+                : [],
+          ),
+        };
+      } finally {
+        session.pacing.dispose();
+      }
+    }
+
+    it('is saved before its thread reads the store', async () => {
+      const { summary, kept, ended } = await settledThenGrabbed('offset.example', 1);
+
+      // The thread's own beside it, which would be alone had it read none.
+      expect(kept).toEqual([
+        ['token', 'from the list'],
+        ['last', DAY],
+      ]);
+      expect(summary).toMatchObject({ fetched: 1, sitesFailed: 0 });
+      expect(ended).toEqual([0]);
+    });
+
+    it('fails the site where it still cannot be, as it would on this thread', async () => {
+      const { summary, ended } = await settledThenGrabbed('channels.example', Infinity);
+
+      expect(summary).toMatchObject({ fetched: 1, sitesFailed: 1 });
+      expect(ended).toEqual(['database is locked', 1]);
+    });
+
+    it('fails it once, where its thread could save nothing either', async () => {
+      const { summary, ended } = await settledThenGrabbed('offset.example', Infinity);
+
+      expect(summary).toMatchObject({ fetched: 1, sitesFailed: 1 });
+      expect(ended).toEqual(['database is locked', 1]);
+    });
   });
 
   it('says what a site its thread never ran cost, as a site on this thread would', async () => {

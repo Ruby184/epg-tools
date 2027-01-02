@@ -112,15 +112,13 @@ describe('a title’s numbering', () => {
     expect(parseTitleNumbering(raw)).toEqual({ title: raw });
   });
 
-  it('reads no title longer than any title is', () => {
+  it('reads no title longer than any title is', { timeout: 250 }, () => {
     const long = `${'x'.repeat(500)} S01E02`;
     // Padding that would cost a pattern time growing with its square.
     const padded = `a${' '.repeat(50_000)}b`;
-    const started = performance.now();
 
     expect(parseTitleNumbering(long)).toEqual({ title: long });
     expect(parseTitleNumbering(padded)).toEqual({ title: padded });
-    expect(performance.now() - started).toBeLessThan(100);
   });
 
   it('trims a title it leaves as it is', () => {

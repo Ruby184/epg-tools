@@ -10,7 +10,7 @@
 import { DEFAULT_STALENESS } from '../cache/main.js';
 import type { StalenessPolicy } from '../cache/types.js';
 import { sameClock } from '../xmltv/zone.js';
-import { dayIn, dayRange, daysCovering, resolveTimeZone } from '../core/days.js';
+import { addDays, dayIn, dayRange, daysCovering, resolveTimeZone } from '../core/days.js';
 import { errorMessage } from '../core/error.js';
 import { resolveBatching, type ResolvedBatching } from './planner.js';
 import { LABELS } from './labels.js';
@@ -90,7 +90,7 @@ export function isStreamSite(config: AnySiteConfig): config is StreamSiteConfig<
 }
 
 /** What arrived instead, so a message about a mandatory member can name it. */
-function received(value: unknown): string {
+export function received(value: unknown): string {
   if (value === null) {
     return 'null';
   }
@@ -239,7 +239,7 @@ export function pacedLabels(
 
     if (counted === undefined) {
       try {
-        counted = labelOf(site, label, "a paced request's label");
+        counted = labelOf(site, label, "a request's label");
       } catch (error) {
         refuse(`a label that is ${(error as RefusedLabel).mistake}`, error);
       }
@@ -253,6 +253,37 @@ export function pacedLabels(
 
     return counted;
   };
+}
+
+/**
+ * What a site's own requests are counted as: its `requestLabel`, checked —
+ * see {@link labelOf} — or `stream` for a site that streams and `request` for
+ * one that does not.
+ */
+export function requestLabelOf(config: AnySiteConfig): string {
+  return config.requestLabel === undefined
+    ? defaultRequestLabel(config)
+    : labelOf(config.site, config.requestLabel, 'requestLabel');
+}
+
+/** What a site's own requests are counted as where it names nothing: `stream`, or `request`. */
+export function defaultRequestLabel(config: AnySiteConfig): string {
+  return isStreamSite(config) ? LABELS.stream : LABELS.request;
+}
+
+/**
+ * A call's label: its own, as ky's `context.label` gives it, checked by
+ * `labelOf` — or `fallback` where it gives none. What a run's client reads,
+ * and `epg try`'s, so the two refuse the same labels.
+ */
+export function callLabel(
+  labelOf: ReturnType<typeof pacedLabels>,
+  callOptions: { context?: Record<string, unknown> | undefined },
+  fallback: string,
+): string {
+  const own = callOptions.context?.label;
+
+  return own === undefined ? fallback : labelOf({ label: own as string }, fallback);
 }
 
 /**
@@ -321,10 +352,7 @@ export function resolveSite(
     resolveTimeZone(config.dayZone, `Site "${config.site}" dayZone`);
   }
 
-  const requestLabel =
-    config.requestLabel === undefined
-      ? undefined
-      : labelOf(config.site, config.requestLabel, 'requestLabel');
+  const requestLabel = requestLabelOf(config);
 
   const common = {
     site: config.site,
@@ -365,7 +393,7 @@ export function resolveSite(
       // channel-day. So the planner needs no idea that this site is different.
       batching: resolveBatching({ mode: 'both' }),
       isStreaming: true,
-      requestLabel: requestLabel ?? LABELS.stream,
+      requestLabel,
       config,
     };
   }
@@ -391,7 +419,7 @@ export function resolveSite(
     ...common,
     batching: resolveBatching(config.batching),
     isStreaming: false,
-    requestLabel: requestLabel ?? LABELS.request,
+    requestLabel,
     config,
   };
 }
@@ -476,10 +504,10 @@ export function siteWindow(
 }
 
 /**
- * The first day a run still needs of any of its sites — `day` on the run's own
- * calendar, or earlier where a site keeping another calendar starts its window
- * the day before, which a prune must not take even once it is no longer asked
- * for.
+ * The first day a guide starting on `day` reads of any of its sites, which a
+ * prune must not take: the day before, for what is still on as `day` begins —
+ * on the run's own calendar, or as a site keeping another has it, which may
+ * start a day earlier still.
  */
 export function earliestDay(
   sites: readonly AnySiteConfig[],
@@ -489,7 +517,7 @@ export function earliestDay(
   let earliest = day;
 
   for (const site of sites) {
-    const first = siteWindow(site, day, 1, timeZone)[0]!;
+    const first = addDays(siteWindow(site, day, 1, timeZone)[0]!, -1);
 
     if (first < earliest) {
       earliest = first;

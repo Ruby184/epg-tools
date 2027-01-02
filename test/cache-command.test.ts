@@ -1,5 +1,6 @@
 import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { CacheManager, MemoryCacheDriver, STATE_SCHEMA } from '../src/cache/main.js';
 import type {
   CacheManagerOptions,
@@ -26,7 +27,11 @@ class Sink extends Writable {
 }
 
 function programme(channel: string, title: string): XmltvProgramme {
-  return { channel, start: new Date('2026-07-17T18:00:00.000Z'), title: [{ value: title }] };
+  return {
+    channel,
+    start: XmltvDate.from(new Date('2026-07-17T18:00:00.000Z')),
+    title: [{ value: title }],
+  };
 }
 
 /** A cache with a little of everything in it, and how to read it. */

@@ -163,7 +163,8 @@ export class CacheManager implements CacheStore, AsyncDisposable {
       if (found.status === 'corrupt') {
         this.#warn?.(
           `${key.channelId} ${key.day}: removed from the cache, its programmes unreadable ` +
-            `(${errorMessage(found.error)}) — the day is grabbed again by the next run`,
+            `(${errorMessage(found.error)}) — the day is grabbed again by the next run ` +
+            `that covers it`,
           key,
         );
       }

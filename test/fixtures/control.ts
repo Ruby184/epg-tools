@@ -191,6 +191,10 @@ export async function startControl(): Promise<Control> {
   const server: Server = createServer((socket) => {
     let held = '';
 
+    // A program stopped before it has read its answer resets the connection,
+    // which is what a test of stopping one asks for, and no fault of its own.
+    socket.on('error', () => {});
+
     socket.on('data', (chunk) => {
       held += chunk.toString('utf8');
 

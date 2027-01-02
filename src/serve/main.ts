@@ -7,8 +7,8 @@
  * hold the process open.
  *
  * What a consumer actually gets, and why a poll is cheap, is documented there:
- * one metadata sweep decides the ETag, and a guide is generated only for a
- * request that has no matching one.
+ * one metadata sweep, over the channel lists in hand, decides the ETag, and a
+ * guide is generated only for a request that has no matching one.
  */
 
 import { createServer } from 'node:http';
@@ -333,9 +333,11 @@ export {
 } from './handler.js';
 export type {
   GuideAnswer,
+  GuideChannelProgrammes,
   GuideHandler,
   GuideHandlerOptions,
   GuideHealth,
+  GuideProgrammesQuery,
   GuideRequest,
   GuideRoute,
   Replying,

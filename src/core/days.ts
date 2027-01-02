@@ -8,11 +8,11 @@
  * the same whatever the answer.
  */
 
-import { XmltvDateError } from '../xmltv/date.js';
-import { setXmltvZone, xmltvZoneOffset, zonedXmltvDate } from '../xmltv/zone.js';
+import { XmltvDate, XmltvDateError } from '../xmltv/date.js';
+import { xmltvZoneOffset } from '../xmltv/zone.js';
 
 /** Format a Date as a UTC `YYYY-MM-DD` day string. */
-export function toDayString(date: Date): string {
+export function toDayString(date: Date | XmltvDate): string {
   return date.toISOString().slice(0, 10);
 }
 
@@ -60,7 +60,10 @@ export function* dayRange(start: Date | string, days: number): Generator<string>
  * which is also why a run resolves its zone once rather than asking per day.
  */
 export function localTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+
+  // What it calls an empty `TZ`, and then refuses as a zone: the clock is UTC's.
+  return zone === 'Etc/Unknown' ? 'UTC' : zone;
 }
 
 /**
@@ -95,7 +98,7 @@ export function resolveTimeZone(timeZone: string | undefined, field = 'timeZone'
  * still the day before in UTC, and a run that took that for today would refetch
  * the day that has just ended and leave its window a day short.
  */
-export function dayIn(instant: Date, timeZone = localTimeZone()): string {
+export function dayIn(instant: Date | XmltvDate, timeZone = localTimeZone()): string {
   return toDayString(new Date(instant.getTime() + xmltvZoneOffset(timeZone, instant) * 60_000));
 }
 
@@ -121,10 +124,10 @@ function zonedTime(
   hours: number,
   minutes: number,
   seconds?: number,
-): Date {
+): XmltvDate {
   const two = (n: number) => String(n).padStart(2, '0');
 
-  return zonedXmltvDate(
+  return XmltvDate.zoned(
     `${addDays(day, Math.floor(hours / 24))} ${two(hours % 24)}:${two(minutes)}` +
       (seconds === undefined ? '' : `:${two(seconds)}`),
     timeZone,
@@ -171,7 +174,7 @@ export function timeOfDay(
  * past midnight write it: `25:30` is half past one the next morning. Precise to
  * the minute, or to the second where the time gives one.
  */
-export function wallClock(day: string, time: string, dayZone: string, timeZone: string): Date {
+export function wallClock(day: string, time: string, dayZone: string, timeZone: string): XmltvDate {
   // A string checked for, since this is handed whatever a source sent: a
   // `null` or a number out of JSON is a time it did not give, and says so in
   // the same words as one it gave wrong.
@@ -187,7 +190,7 @@ export function wallClock(day: string, time: string, dayZone: string, timeZone: 
 
   const instant = zonedTime(day, dayZone, fields.hours, fields.minutes, fields.seconds);
 
-  return dayZone === timeZone ? instant : setXmltvZone(instant, timeZone);
+  return dayZone === timeZone ? instant : instant.inZone(timeZone);
 }
 
 /**

@@ -1,3 +1,4 @@
+import type { XmltvDate } from '../xmltv/date.js';
 import type { SerializeOptions } from '../xmltv/serialize.js';
 import type { XmltvChannel, XmltvDocumentMeta, XmltvProgramme } from '../xmltv/types.js';
 import type { CacheStore } from '../cache/types.js';
@@ -242,9 +243,9 @@ export interface FillGapsOptions {
 /** Where one block sits, for {@link FillGapsOptions.title} and `programme`. */
 export interface FillGapsContext {
   xmltvId: string;
-  /** The whole gap this block is one of. */
-  gapStart: Date;
-  gapEnd: Date;
+  /** The whole gap this block is one of, in the offset the block is written in. */
+  gapStart: XmltvDate;
+  gapEnd: XmltvDate;
   /** Which block this is within that gap, from 0. */
   index: number;
 }
@@ -270,6 +271,12 @@ export interface FillGapsContext {
  *   "Krimiseriál o …" is not the same thing said again.
  * - `{ contained: fn }` — the same, after `fn`: for a source that ends its
  *   descriptions with a suffix of its own to take off first.
+ * - `'country'` — `country` only: one country, however it is written —
+ *   "Germany" and "DE", "USA" and "United States" — read with `countryCode`
+ *   in the text's own `lang` and in English. Within a language, as the rest
+ *   are, so a source's translations stay; an output profile's `countries`
+ *   writes one country once. A text it cannot read is compared as
+ *   `'caseless'` compares one.
  * - a function — the same when it answers the same for both.
  */
 export type TextUnion =
@@ -277,6 +284,7 @@ export type TextUnion =
   | 'caseless'
   | 'match'
   | 'contained'
+  | 'country'
   | { contained: (value: string) => string }
   | ((value: string) => string);
 
@@ -303,7 +311,7 @@ export interface MergeUnion {
   category?: TextUnion;
   /** `'caseless'` unless said. */
   keyword?: TextUnion;
-  /** `'caseless'` unless said. */
+  /** `'country'` unless said. */
   country?: TextUnion;
 }
 
@@ -352,9 +360,9 @@ export interface MergeOptions {
    */
   clipOverlaps?: boolean;
   /**
-   * Leave out programmes that start outside the guide's own window. Off by
-   * default: a source that hands back a few hours past the last day is giving
-   * you something, not making a mistake.
+   * Leave out programmes that start outside the guide's own window, the one
+   * still on as it begins included. Off by default: a source that hands back a
+   * few hours past the last day is giving you something, not making a mistake.
    */
   clampToWindow?: boolean;
   /**
@@ -429,7 +437,7 @@ export interface DerivedChannel {
   from: string;
   /**
    * How far along, in minutes. `60` is a `+1` channel; a negative value shifts
-   * earlier.
+   * earlier, and `0` is the same channel under a second id.
    *
    * Minutes because that is what {@link timeshiftOf} reads out of a name, and
    * whole minutes because a broadcast schedule has no finer idea of an offset.
@@ -443,9 +451,9 @@ export interface DerivedChannel {
    * appended — `Sky One` becomes `Sky One +1` — which is the name a playlist
    * uses, so the channel matches by name as well as by id.
    *
-   * Only when the offset is a whole number of hours. Otherwise the source's name
-   * is inherited unchanged and the merge warns, since two channels with one
-   * display name is how a consumer maps the wrong one.
+   * Only when the shift in all is a whole number of hours, and not `0`. Otherwise
+   * the source's name is inherited unchanged and the merge warns, since two
+   * channels with one display name is how a consumer maps the wrong one.
    */
   name?: string;
   /** An icon of its own. Defaults to the source's. */
@@ -463,11 +471,12 @@ export interface DerivedChannel {
 /**
  * What a function in the configuration is told about the run asking it.
  *
- * The channels every site resolved to, before anything is derived from them,
- * and the run's own `now`. With the same `log` and `warn` a `merge.transform`
- * is given, and going to the same place: a declaration that decides *not* to
- * shift something — a channel whose `+1` the provider dropped — is worth a
- * line, and it is the only line anyone will get about it.
+ * The channels the sites resolved to, as `merge.cover` leaves them and before
+ * anything is derived from them, and the run's own `now`. With the same `log`
+ * and `warn` a `merge.transform` is given, and going to the same place: a
+ * declaration that decides *not* to shift something — a channel whose `+1` the
+ * provider dropped — is worth a line, and it is the only line anyone will get
+ * about it.
  */
 export interface GuideContext extends Says {
   channels: readonly GrabberChannel[];
@@ -489,7 +498,7 @@ export interface GuideContext extends Says {
  * ```ts
  * derived: ({ channels }) =>
  *   channels
- *     .filter((channel) => channel.data?.timeshift === true)
+ *     .filter((channel) => (channel.data as { timeshift?: boolean } | undefined)?.timeshift)
  *     .map((channel) => ({ xmltvId: `${channel.xmltvId}.plus1`, from: channel.xmltvId, offset: 60 })),
  * ```
  */
@@ -507,8 +516,8 @@ export type DerivedChannels =
  *
  * ```ts
  * meta: ({ channels }) => ({
- *   'source-info-name': `${channels.length} channels`,
- *   date: xmltvDate(new Date()),
+ *   sourceInfoName: `${channels.length} channels`,
+ *   date: XmltvDate.from(new Date()),
  * }),
  * ```
  */
@@ -570,7 +579,7 @@ export interface BuildGuideOptions {
    * cost no requests: each reads its source's cached days again.
    *
    * A function instead of a list is asked once per run, with the channels the
-   * sites resolved to — see {@link DerivedChannels}.
+   * sites resolved to, as `merge.cover` leaves them — see {@link DerivedChannels}.
    */
   derived?: DerivedChannels;
   /**

@@ -24,6 +24,7 @@ import {
   grabEvery,
   defineConfig,
   defineCommandSite,
+  defineGridSite,
   defineSchedulesDirectSite,
   defineSiteConfig,
   defineTvGrabCommandSite,
@@ -36,6 +37,7 @@ import {
 } from '../src/main.js';
 import type {
   GrabberChannel,
+  GridSlot,
   CacheCodec,
   CacheDriver,
   CacheDriverFactory,
@@ -50,17 +52,13 @@ import type {
   StoredEntryMeta,
   StoredStateMeta,
 } from '../src/main.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { envReader } from '../src/core/answers.js';
 import {
   parseXmltvFile,
   parseXmltvString,
-  setXmltvZone,
   xmltvZone,
-  zonedXmltvDate,
   writeXmltvStream,
-  formatXmltvDate,
-  parseXmltvDate,
-  xmltvDate,
   ProgrammeBuilder,
   XmltvDocumentBuilder,
   parseTitleNumbering,
@@ -122,7 +120,7 @@ const byChannels = defineSiteConfig({
     const item = payload.items.find((i) => i.channelId === channel.siteId);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -143,7 +141,7 @@ const byDays = defineSiteConfig({
     const item = payload.items.find((i) => i.day === day);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -165,7 +163,7 @@ const byPairs = defineSiteConfig({
     const item = payload.items.find((i) => i.channelId === channel.siteId && i.day === day);
     return (item?.programmes ?? []).map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -301,7 +299,7 @@ const fetchedChannels = defineSiteConfig({
   parseDay({ channel, payload }) {
     return payload.items.map((p) => ({
       channel: channel.xmltvId,
-      start: new Date(p.start),
+      start: XmltvDate.from(new Date(p.start)),
       title: [{ value: p.title }],
     }));
   },
@@ -404,6 +402,33 @@ export const fromAGrabber = defineTvGrabCommandSite({
   site: 'fi.tv_grab',
   command: 'tv_grab_fi',
   configFile: 'fi.conf',
+});
+
+// --- docs/site-config.md: A weekly timetable as a source --------------------
+export const fromATimetable = defineGridSite({
+  site: 'loop',
+  channels: [{ siteId: 'promo', xmltvId: 'Promo.sk', name: 'Promo' }],
+  grid: ({ weekday }) =>
+    weekday <= 5
+      ? [
+          { at: '06:00', minutes: 960, title: 'Weekday loop' },
+          { at: '22:00', minutes: 480, title: 'Night loop', rerun: true },
+        ]
+      : [{ at: '08:00', minutes: 960, title: 'Weekend loop', desc: 'Highlights of the week.' }],
+});
+
+// --- docs/site-config.md: A timetable the site publishes --------------------
+declare function parseWeek(html: string): Record<number, GridSlot[]>;
+
+export const fromAPublishedTimetable = defineGridSite({
+  site: 'tvr.sk',
+  channels: [{ siteId: 'tvr', xmltvId: 'TVR.sk' }],
+  ky: { prefix: 'https://www.tvr.sk' },
+  async request({ http }) {
+    // Whatever shape suits the grid: here, each weekday's slots.
+    return parseWeek(await http.get('program').text());
+  },
+  grid: ({ weekday, payload }) => payload[weekday] ?? [],
 });
 
 // --- docs/site-config.md: From Schedules Direct -----------------------------
@@ -594,6 +619,34 @@ export const labelled = defineSiteConfig<{ items: { id: string; start: string; t
   },
 );
 
+// --- docs/site-config.md: A request that needs another ----------------------
+export const batchWithFollowUps = defineSiteConfig({
+  site: 'example.tv',
+  channels: [],
+  batching: 'channels',
+  async request({ channels, day, http, paced }) {
+    const batch = await http.get('epg', { searchParams: { day } }).json<Record<string, unknown>>();
+
+    const missing = channels.filter((channel) => !(channel.siteId in batch));
+    const found = await Promise.all(
+      missing.map((channel) =>
+        paced(
+          ({ signal }) =>
+            http.get(`epg/${channel.siteId}`, { searchParams: { day }, signal }).json(),
+          { label: 'channel' },
+        ),
+      ),
+    );
+
+    missing.forEach((channel, index) => {
+      batch[channel.siteId] = found[index];
+    });
+
+    return batch;
+  },
+  parseDay: () => [],
+});
+
 // The mode decides which caps are accepted, and the shape of the context.
 export const wrongCap = defineSiteConfig({
   site: 'example.tv',
@@ -738,7 +791,7 @@ export const namedAfterTheLineup = defineConfig({
   meta: ({ channels, now }) => ({
     generatorInfoName: 'epg-tools',
     sourceInfoName: `Example TV — ${String(channels.length)} channels`,
-    date: xmltvDate(now),
+    date: XmltvDate.from(now),
   }),
 });
 
@@ -1057,16 +1110,22 @@ export const asEvents = document.toEvents();
 export const asStream = document.toStream();
 
 // --- docs/xmltv.md: Dates ---------------------------------------------------
-export const roundTripped = (): string => {
-  const d = parseXmltvDate('20260717 +0200'); // day precision, +02:00 preserved
-  return `${formatXmltvDate(d)} ${formatXmltvDate(xmltvDate(d, { precision: 14 }))}`;
+export const roundTripped = (): unknown[] => {
+  const d = XmltvDate.parse('20260717 +0200'); // day precision, +02:00 kept
+
+  return [
+    d.text, // '20260717 +0200' — not normalized to UTC
+    d.format({ precision: 14 }), // '20260717000000 +0200'
+    JSON.stringify({ start: d }), // '{"start":"20260717 +0200"}'
+    d.toZonedDateTime().day, // 17 — on the clock it was written on (Node.js 26)
+  ];
 };
 
 // --- docs/site-config.md: Building programmes (a source's wall clock) -------
 export const localStart = (
-  programme: (start: Date, title: string) => ProgrammeBuilder,
+  programme: (start: XmltvDate, title: string) => ProgrammeBuilder,
   item: { start: string; title: string },
-): ProgrammeBuilder => programme(zonedXmltvDate(item.start, 'Europe/Bratislava'), item.title);
+): ProgrammeBuilder => programme(XmltvDate.zoned(item.start, 'Europe/Bratislava'), item.title);
 
 // --- docs/site-config.md: a parse helper of a site's own --------------------
 /**
@@ -1088,16 +1147,16 @@ export function withDetail(
 }
 
 // --- docs/xmltv.md: Named zones ---------------------------------------------
-export const zoned = (epochSeconds: number): Date[] => [
-  zonedXmltvDate('2026-07-17 20:00', 'Europe/Bratislava'), // 18:00Z, written +0200
-  zonedXmltvDate('20261225183000', 'Europe/Bratislava'), // 17:30Z, written +0100
+export const zoned = (epochSeconds: number): XmltvDate[] => [
+  XmltvDate.zoned('2026-07-17 20:00', 'Europe/Bratislava'), // 18:00Z, written +0200
+  XmltvDate.zoned('20261225183000', 'Europe/Bratislava'), // 17:30Z, written +0100
 
   // A source that stamps every datetime `CET` means a place, not an offset: the
   // same three letters are +0200 in July and +0100 in December.
-  parseXmltvDate('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') }),
+  XmltvDate.parse('20260717200000 CET', { CET: xmltvZone('Europe/Bratislava') }),
 
   // A source that gives an instant, where the guide should still read locally.
-  setXmltvZone(new Date(epochSeconds * 1000), 'Europe/Bratislava'),
+  XmltvDate.from(epochSeconds).inZone('Europe/Bratislava'),
 ];
 
 // --- docs/configuration.md: Choosing per channel ---------------------------
@@ -1225,6 +1284,16 @@ export async function mountedOnAnAppOfMyOwn(): Promise<void> {
 
   void state?.ok;
   void state?.counts.present;
+
+  // The guide as data, a few channels at a time.
+  for await (const { channel, programmes } of handler.programmes({
+    channels: ['jednotka.sk', 'dvojka.sk'],
+    from: new Date(),
+    to: new Date(Date.now() + 3 * 3_600_000),
+  })) {
+    void channel.displayName;
+    void programmes[0]?.title;
+  }
 
   void (await asFetch(new Request('https://pi.local/epg.xml'))).status;
   void answered.status;

@@ -19,6 +19,7 @@
  * examples.
  */
 
+import { XmltvDate } from './date.js';
 import { parseXmltvStream, type ParseStreamOptions } from './parse.js';
 import type { XmltvChannel, XmltvExtraElement, XmltvProgramme, XmltvWarning } from './types.js';
 
@@ -274,9 +275,14 @@ const ELEMENT_NAMES: Record<string, string> = {
  * the serializer keeps it, so what is inside is the provider's business.
  */
 function walkExtensions(findings: Findings, on: string, value: unknown): void {
-  // A `Date` is an object with no fields worth walking, and every date in the
-  // model is one.
-  if (value === null || typeof value !== 'object' || value instanceof Date) {
+  // A date — an XmltvDate or a plain `Date` — is an object with no fields
+  // worth walking, and every date in the model is one.
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    value instanceof Date ||
+    value instanceof XmltvDate
+  ) {
     return;
   }
 

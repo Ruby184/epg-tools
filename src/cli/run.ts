@@ -145,10 +145,10 @@ cache commands:
   epg cache stats [site]                  How much is cached, per site
   epg cache state <site> [group]          What a site remembers between runs:
                         its groups, or what one holds
-  epg cache prune                         Remove cached days older than today
+  epg cache prune                         Remove cached days older than yesterday
       --format <how>    show, stats, state: text (default) or json
       --keys            state with a group: only the keys it holds
-      --before <day>    prune: remove days before YYYY-MM-DD (default: today)
+      --before <day>    prune: remove days before YYYY-MM-DD (default: yesterday)
 
 init-grabber options:
       --description <s> What --description prints (default: the country and name)
@@ -434,7 +434,7 @@ async function validateGuide(
 
 /**
  * The flags each `epg cache` subcommand acts on, beyond {@link EVERY_CACHE_COMMAND}.
- * `prune`'s default day is today, which the `--timezone` says.
+ * `prune`'s default day goes by today, which the `--timezone` says.
  */
 const CACHE_FLAGS: Record<CacheCommand, ReadonlySet<string>> = {
   show: new Set(['format', 'indent']),
@@ -544,8 +544,8 @@ async function cacheCommand(
     case 'state':
       return await showState(reading, site!, second, values.keys === true);
     case 'prune': {
-      // Today, or the day before it for a site keeping a calendar whose window
-      // starts there — which the guide still reads once it has been grabbed.
+      // Not today: the day before is still read by today's guide, for what is on
+      // as today begins.
       const before =
         values.before ??
         earliestDay(config.sites, dayIn(new Date(), config.timeZone), config.timeZone);

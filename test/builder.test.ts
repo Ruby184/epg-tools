@@ -3,21 +3,17 @@ import { pipeline } from 'node:stream/promises';
 import { describe, expect, it } from 'vitest';
 import {
   ChannelBuilder,
-  getXmltvOffset,
-  getXmltvPrecision,
   ProgrammeBuilder,
   XmltvDocumentBuilder,
   XmltvSerializeStream,
-  parseXmltvDate,
   parseXmltvString,
   parseOnscreenEpisodeNum,
   parseXmltvNsEpisodeNum,
   serializeChannel,
   serializeProgramme,
-  setXmltvZone,
   writeXmltvStream,
-  zonedXmltvDate,
 } from '../src/xmltv/main.js';
+import { XmltvDate } from '../src/xmltv/date.js';
 import type { NumberedOptions } from '../src/xmltv/main.js';
 
 async function collect(input: Parameters<typeof writeXmltvStream>[0]): Promise<string> {
@@ -36,7 +32,7 @@ describe('ProgrammeBuilder', () => {
 
     expect(programme).toEqual({
       channel: 'one.tv',
-      start: parseXmltvDate('20260717200000 +0000'),
+      start: XmltvDate.parse('20260717200000 +0000'),
       title: [{ value: 'News' }],
     });
   });
@@ -73,9 +69,9 @@ describe('ProgrammeBuilder', () => {
       .build();
 
     expect(programme.start.getTime()).toBe(1_216_081_800_000);
-    expect(getXmltvOffset(programme.stop!)).toBe(120);
+    expect(programme.stop!.offset ?? 0).toBe(120);
     // A bare-year <date> keeps year precision, so it re-emits as "1999".
-    expect(getXmltvPrecision(programme.date!)).toBe(4);
+    expect(programme.date!.precision).toBe(4);
     expect(serializeProgramme(programme)).toContain('<date>1999</date>');
     expect(serializeProgramme(programme)).toContain('stop="20080715033000 +0200"');
   });
@@ -106,7 +102,7 @@ describe('ProgrammeBuilder', () => {
     }).build();
 
     expect(chained).toEqual(viaConstructor);
-    expect(chained.stop).toEqual(parseXmltvDate(stop));
+    expect(chained.stop).toEqual(XmltvDate.parse(stop));
     expect(chained.clumpidx).toBe('0/2');
   });
 
@@ -866,8 +862,8 @@ describe('a builder given a zone', () => {
       .build();
 
     return {
-      start: [programme.start.toISOString(), getXmltvOffset(programme.start)],
-      stop: getXmltvOffset(programme.stop!),
+      start: [programme.start.toISOString(), programme.start.offset ?? 0],
+      stop: programme.stop!.offset ?? 0,
     };
   }
 
@@ -879,7 +875,7 @@ describe('a builder given a zone', () => {
   it('leaves a date that says its own offset as it says', () => {
     // Prague's offset is Bratislava's, so a zone of its own is told apart by
     // being somewhere else.
-    expect(written(zonedXmltvDate('2026-07-17 14:00', 'America/New_York')).start).toEqual([
+    expect(written(XmltvDate.zoned('2026-07-17 14:00', 'America/New_York')).start).toEqual([
       EVENING,
       -240,
     ]);
@@ -890,16 +886,29 @@ describe('a builder given a zone', () => {
 
   it('leaves a zone whose offset is zero as it says, as it does any other', () => {
     // London in winter is +0000, and still London rather than a bare instant.
-    expect(written(zonedXmltvDate('2026-01-17 18:00', 'Europe/London')).start).toEqual([
+    expect(written(XmltvDate.zoned('2026-01-17 18:00', 'Europe/London')).start).toEqual([
       '2026-01-17T18:00:00.000Z',
       0,
     ]);
-    expect(written(setXmltvZone(new Date(EVENING), 'UTC')).start).toEqual([EVENING, 0]);
+    expect(written(XmltvDate.from(new Date(EVENING)).inZone('UTC')).start).toEqual([EVENING, 0]);
   });
 
-  it('takes a Date parsed from +0000 for a bare one, the parser leaving UTC unmarked', () => {
-    expect(written(parseXmltvDate('20260717180000 +0000')).start).toEqual([EVENING, 120]);
+  it('leaves a parsed +0000 as it says, and writes one parsed with no offset in the zone’s', () => {
+    // The text said +0000, so it is not a bare instant — the zero-offset trap is gone.
+    expect(written(XmltvDate.parse('20260717180000 +0000')).start).toEqual([EVENING, 0]);
+    expect(written(XmltvDate.parse('20260717180000')).start).toEqual([EVENING, 120]);
+    expect(written(XmltvDate.from(new Date(EVENING))).start).toEqual([EVENING, 120]);
   });
+
+  it.skipIf(typeof Temporal === 'undefined')(
+    'writes a Temporal.Instant in the zone’s offset, and a ZonedDateTime in its own',
+    () => {
+      expect(written(Temporal.Instant.from(EVENING)).start).toEqual([EVENING, 120]);
+      expect(
+        written(Temporal.ZonedDateTime.from('2026-07-17T14:00[America/New_York]')).start,
+      ).toEqual([EVENING, -240]);
+    },
+  );
 
   it('keeps a programme in UTC when its zone is UTC', () => {
     expect(written(new Date(EVENING), 'UTC')).toEqual({ start: [EVENING, 0], stop: 0 });
@@ -915,7 +924,29 @@ describe('a builder given a zone', () => {
       .stop(new Date('2026-07-17T19:00:00.000Z'), { offset: 60 })
       .build();
 
-    expect(getXmltvOffset(programme.stop!)).toBe(60);
+    expect(programme.stop!.offset ?? 0).toBe(60);
+  });
+
+  it('writes as many digits as a call asks for, in its zone too', () => {
+    // Twenty seconds in, so none of these falls on the digits asked for.
+    const at = Date.parse('2026-07-17T18:30:20.000Z') / 1000;
+    const written = (timeZone: string) =>
+      new ProgrammeBuilder({ channel: 'one', start: at, title: 'News', timeZone })
+        .stop(at, { precision: 12 })
+        .pdcStart(at, { precision: 10 })
+        .vpsStart(at, { precision: 8 })
+        .build();
+
+    const { start, stop, pdcStart, vpsStart } = written(BRATISLAVA);
+
+    expect([start, stop, pdcStart, vpsStart].map(String)).toEqual([
+      '20260717203020 +0200',
+      '202607172030 +0200',
+      '2026071720 +0200',
+      '20260717 +0200',
+    ]);
+    // Half an hour from where the instant's own hour began.
+    expect(String(written('Asia/Kolkata').pdcStart)).toBe('2026071800 +0530');
   });
 
   it('writes the other dates a programme has in it too, but not <date>', () => {
@@ -931,16 +962,29 @@ describe('a builder given a zone', () => {
       .date(new Date('2026-07-17T00:00:00.000Z'))
       .build();
 
-    expect(getXmltvOffset(programme.pdcStart!)).toBe(120);
-    expect(getXmltvOffset(programme.vpsStart!)).toBe(120);
-    expect(getXmltvOffset(programme.previouslyShown!.start!)).toBe(120);
-    expect(getXmltvOffset(programme.date!)).toBe(0);
+    expect(programme.pdcStart!.offset ?? 0).toBe(120);
+    expect(programme.vpsStart!.offset ?? 0).toBe(120);
+    expect(programme.previouslyShown!.start!.offset ?? 0).toBe(120);
+    expect(programme.date!.offset ?? 0).toBe(0);
+  });
+
+  it('writes a year given as a number as that year, in no zone', () => {
+    const programme = new ProgrammeBuilder({
+      channel: 'one',
+      start: new Date(EVENING),
+      title: 'News',
+      timeZone: BRATISLAVA,
+    })
+      .previouslyShown({ start: 2019 })
+      .build();
+
+    expect(String(programme.previouslyShown!.start)).toBe('2019 +0000');
   });
 
   it('is UTC without one, as it was', () => {
     const programme = ProgrammeBuilder.of('one', new Date(EVENING), 'News').build();
 
-    expect(getXmltvOffset(programme.start)).toBe(0);
+    expect(programme.start.offset ?? 0).toBe(0);
   });
 });
 
@@ -1006,6 +1050,14 @@ describe('a value the builder cannot use', () => {
     expect(() => ProgrammeBuilder.of('one', '20260717203000', 'Show').date('20')).toThrow();
   });
 
+  it.each(['2015', '20150717'])('writes the date %s as it is, whatever the offset', (date) => {
+    const { date: made } = ProgrammeBuilder.of('one', '20260717203000', 'Show')
+      .date(date, { offset: 60 })
+      .build();
+
+    expect(String(made)).toBe(`${date} +0000`);
+  });
+
   it('leaves the field out and says so where there is a `warn`', () => {
     const said: string[] = [];
     const built = new ProgrammeBuilder({
@@ -1054,7 +1106,7 @@ describe('XmltvDocumentBuilder', () => {
       .build();
 
     expect(doc.meta).toEqual({
-      date: parseXmltvDate('20260717000000 +0000'),
+      date: XmltvDate.parse('20260717000000 +0000'),
       sourceInfoName: 'Example TV',
       sourceInfoUrl: 'https://example.com',
       sourceDataUrl: 'https://example.com/data',
@@ -1251,7 +1303,7 @@ describe('XmltvDocumentBuilder', () => {
 
   it('assembles a whole document that round-trips through writeXmltvStream + parse', async () => {
     const built = new XmltvDocumentBuilder()
-      .meta({ generatorInfoName: 'epg-tools', date: parseXmltvDate('20260717000000 +0000') })
+      .meta({ generatorInfoName: 'epg-tools', date: XmltvDate.parse('20260717000000 +0000') })
       .channel(
         new ChannelBuilder({ id: 'one.tv', displayName: 'One', lang: 'en' }).icon(
           'https://example.com/one.png',
@@ -1313,7 +1365,7 @@ describe('the whole supported tree', () => {
 
     const built = new ProgrammeBuilder({
       channel: 'one.example.tv',
-      start: parseXmltvDate('20260807060000 +0000'),
+      start: XmltvDate.parse('20260807060000 +0000'),
       title: 'Show',
       lang: 'en',
     })
@@ -1386,7 +1438,7 @@ describe('the whole supported tree', () => {
   });
 
   it('treats an empty extras map as having said nothing', () => {
-    const base = { channel: 'c', start: parseXmltvDate('20260807060000 +0000'), title: 'T' };
+    const base = { channel: 'c', start: XmltvDate.parse('20260807060000 +0000'), title: 'T' };
 
     const withEmpties = new ProgrammeBuilder(base)
       .url('https://example.tv/one', { extraAttributes: {} })
@@ -1416,7 +1468,7 @@ describe('the whole supported tree', () => {
   });
 
   it('treats an attribute with no value as one that was not mentioned', () => {
-    const base = { channel: 'c', start: parseXmltvDate('20260807060000 +0000'), title: 'T' };
+    const base = { channel: 'c', start: XmltvDate.parse('20260807060000 +0000'), title: 'T' };
 
     // Extras built from optional data, as JavaScript or revived JSON can hold.
     const p = new ProgrammeBuilder(base)
@@ -1442,7 +1494,7 @@ describe('the whole supported tree', () => {
   it('lets a subtitles language name its own lang, over the subtitles-level one', () => {
     const base = {
       channel: 'c',
-      start: parseXmltvDate('20260807060000 +0000'),
+      start: XmltvDate.parse('20260807060000 +0000'),
       title: 'T',
       lang: 'en',
     };
@@ -1456,7 +1508,7 @@ describe('the whole supported tree', () => {
   });
 
   it('does not let a missing value overwrite the other source', () => {
-    const base = { channel: 'c', start: parseXmltvDate('20260807060000 +0000'), title: 'T' };
+    const base = { channel: 'c', start: XmltvDate.parse('20260807060000 +0000'), title: 'T' };
 
     // The positional argument wins where it says something, and stays out of
     // the way where it has no value.
@@ -1478,7 +1530,7 @@ describe('the whole supported tree', () => {
     // Bypassing the builder: the guard belongs in the serializer too.
     const xml = serializeProgramme({
       channel: 'c',
-      start: parseXmltvDate('20260807060000 +0000'),
+      start: XmltvDate.parse('20260807060000 +0000'),
       title: [{ value: 'T' }],
       extraAttributes: { uniqueID: 'u1', eit: null as unknown as string },
     });

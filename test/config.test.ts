@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { XmltvDate } from '../src/xmltv/date.js';
 import { defineConfig, resolveConfigSource, type EpgConfig } from '../src/config.js';
 import { ResolvedUnion } from '../src/merge/union.js';
 import {
@@ -217,7 +218,7 @@ describe('a config as it is loaded', () => {
     expect(
       (union as ResolvedUnion).apply({
         channel: 'X',
-        start: new Date(0),
+        start: XmltvDate.from(new Date(0)),
         title: [{ value: 'Priatelia I.' }, { value: 'Priatelia' }],
       }).title,
     ).toEqual([{ value: 'Priatelia I.' }]);

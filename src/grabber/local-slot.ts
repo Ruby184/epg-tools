@@ -1,5 +1,7 @@
 /**
- * A `localWork` slot that its work lets go of while it waits on the network.
+ * A parse's slot of `localWork`, which it lets go of while it waits on the
+ * network: on a call of its own through `http` or `paced`, or on another's ask
+ * of `remember`.
  *
  * `localWork` bounds what never leaves the machine — a parse, and the write it
  * is for — because that is what holds open files and live programme lists. A

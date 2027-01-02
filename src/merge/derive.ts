@@ -14,8 +14,7 @@
 import { timeshiftName } from '../channels/match.js';
 import { GrabberError } from '../core/error.js';
 import type { Says } from '../core/events.js';
-import { getXmltvOffset, getXmltvPrecision, xmltvDate } from '../xmltv/main.js';
-import type { XmltvDate } from '../xmltv/main.js';
+import { XmltvDate } from '../xmltv/date.js';
 import type { XmltvChannel, XmltvProgramme } from '../xmltv/types.js';
 import type { DerivedChannel } from './types.js';
 import type { DerivedEntry, RegistryEntry } from './registry.js';
@@ -39,51 +38,8 @@ const MINUTE_MS = 60_000;
  */
 const MAX_OFFSET_MINUTES = 1440;
 
-/**
- * How many milliseconds a precision's last digit stands for — when it stands
- * for a fixed number of them.
- *
- * A date published to the year or the month says nothing of fixed length, so
- * there is no shift that leaves it meaning what it meant.
- */
-function unitOf(precision: number): number | undefined {
-  switch (precision) {
-    case 14:
-      return 1000;
-    case 12:
-      return MINUTE_MS;
-    case 10:
-      return 3_600_000;
-    case 8:
-      return 86_400_000;
-    default:
-      return undefined;
-  }
-}
-
-/**
- * One date, moved — keeping what it said about itself.
- *
- * The **instant** moves, never the wall clock: a calendar add would be an hour
- * out on the two nights a year the clocks change, which would unsort the list
- * and stop a repeated programme being recognized as the one it repeats.
- *
- * The source offset is carried across, so a guide published in `+0200` stays in
- * `+0200` rather than drifting to UTC halfway down the document. Precision is
- * carried only when the shift is a whole multiple of what the last digit stands
- * for — a source that published `2026080720` means "the 20:00 hour", and a
- * thirty-minute shift of that has no honest spelling at that precision, so it
- * is said in full instead of rendering as the hour it was.
- */
-function shift(date: XmltvDate, offsetMs: number): XmltvDate {
-  const precision = getXmltvPrecision(date);
-  const unit = unitOf(precision);
-
-  return xmltvDate(new Date(date.getTime() + offsetMs), {
-    offset: getXmltvOffset(date),
-    ...(precision < 14 && unit !== undefined && offsetMs % unit === 0 ? { precision } : {}),
-  });
-}
+/** The year 9999: how a source says a programme has no end. */
+const NO_END = Date.UTC(9999, 0, 1);
 
 /**
  * One channel-day's programmes as the derived channel has them.
@@ -97,19 +53,27 @@ function shift(date: XmltvDate, offsetMs: number): XmltvDate {
  * `start`, `stop` and the PDC/VPS starts move. Nothing else does: `date` is the
  * year the programme was made, and `previously-shown` describes a real earlier
  * airing on a real other channel.
+ *
+ * Read as `XmltvDate.from` reads them: a site's `transform` written in
+ * JavaScript can hand back a plain `Date`, which has no `shift`.
  */
 export function shiftProgrammes(
   list: readonly XmltvProgramme[],
   offsetMs: number,
   xmltvId: string,
 ): XmltvProgramme[] {
+  // No end is no end an hour on, and XMLTV has no year after it. Asked this way
+  // round, an Invalid Date is no such thing, and `from` refuses it.
+  const moved = (date: XmltvDate): XmltvDate =>
+    date.getTime() >= NO_END ? date : XmltvDate.from(date).shift(offsetMs);
+
   return list.map((programme) => ({
     ...programme,
     channel: xmltvId,
-    start: shift(programme.start, offsetMs),
-    ...(programme.stop === undefined ? {} : { stop: shift(programme.stop, offsetMs) }),
-    ...(programme.pdcStart === undefined ? {} : { pdcStart: shift(programme.pdcStart, offsetMs) }),
-    ...(programme.vpsStart === undefined ? {} : { vpsStart: shift(programme.vpsStart, offsetMs) }),
+    start: moved(programme.start),
+    ...(programme.stop === undefined ? {} : { stop: moved(programme.stop) }),
+    ...(programme.pdcStart === undefined ? {} : { pdcStart: moved(programme.pdcStart) }),
+    ...(programme.vpsStart === undefined ? {} : { vpsStart: moved(programme.vpsStart) }),
   }));
 }
 
@@ -153,7 +117,7 @@ export function derivedChannelElement(
     // recognizer would read back. Worth saying: a guide with two channels under
     // one name is one a consumer can map the wrong way round.
     says?.warn(
-      `${declaration.xmltvId} keeps the display name of ${declaration.from}: ` +
+      `${declaration.xmltvId} keeps the display name of ${inherited.id}: ` +
         `${offsetMinutes} minutes has no name to say it with`,
     );
   }
@@ -242,8 +206,8 @@ export interface ResolvedDerived {
  *
  * The one resolver, shared by everything that needs to know what `derived`
  * means: the merge, which goes on to read and shift; the channels report, which
- * only needs the ids and names; and an XMLTV grabber's channel list. They agree
- * because they ask the same function.
+ * needs none of their programmes; and an XMLTV grabber's channel list. They
+ * agree because they ask the same function.
  *
  * `produced` is what the guide already has, and `duplicated` the ids more than
  * one entry answers to — only possible under `channelStrategy: 'keep-all'`.
@@ -265,7 +229,7 @@ export function resolveDeclarations(
       refuse(`${declaration.xmltvId} shifts itself`);
     }
 
-    if (!Number.isInteger(declaration.offset) || declaration.offset === 0) {
+    if (!Number.isInteger(declaration.offset)) {
       refuse(
         `${declaration.xmltvId} shifts by ${declaration.offset}, which is not a whole number of minutes`,
       );
@@ -312,9 +276,9 @@ export function resolveDeclarations(
 }
 
 /**
- * What each declaration would call itself, for the callers that need the list of
- * channels rather than their programmes — the channels report, and an XMLTV
- * grabber's `--list-channels`.
+ * What each declaration would call itself, and which channel it is how many
+ * minutes on, for the channels report, which needs the list of channels rather
+ * than their programmes.
  *
  * `named` is every channel the guide has, and what it calls itself. The default
  * name is built from the *root's*, so a chain reads `Sky One +2` rather than
@@ -323,7 +287,7 @@ export function resolveDeclarations(
 export function derivedChannelList(
   declarations: readonly DerivedChannel[],
   named: ReadonlyMap<string, string | undefined>,
-): { xmltvId: string; name?: string }[] {
+): { xmltvId: string; name?: string; rootId: string; offset: number }[] {
   const produced = new Set(named.keys());
 
   return resolveDeclarations(declarations, produced, new Set()).map(
@@ -331,7 +295,12 @@ export function derivedChannelList(
       const root = named.get(rootId);
       const name = derivedDisplayName(root, declaration, offsetMinutes) ?? root;
 
-      return { xmltvId: declaration.xmltvId, ...(name === undefined ? {} : { name }) };
+      return {
+        xmltvId: declaration.xmltvId,
+        ...(name === undefined ? {} : { name }),
+        rootId,
+        offset: offsetMinutes,
+      };
     },
   );
 }

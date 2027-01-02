@@ -21,7 +21,7 @@
  * ```
  */
 
-import { dayIn, resolveTimeZone, timeOfDay, wallTimeIn } from '../core/days.js';
+import { addDays, dayIn, diffDays, resolveTimeZone, timeOfDay, wallTimeIn } from '../core/days.js';
 import { GrabberError } from '../core/error.js';
 
 /**
@@ -32,19 +32,22 @@ import { GrabberError } from '../core/error.js';
  * question that can be answered from outside by looking.
  */
 export interface GuideCached {
-  /** Channel-days the cache holds for the window. `0` is nothing to serve. */
+  /** Channel-days the cache holds for the window, `0` with nothing of it cached. */
   present: number;
   /** How many it would hold if every site had answered for every day. */
   expected: number;
-  /** The newest `grabbedAt` among them, or `undefined` with nothing cached. */
+  /**
+   * The newest `grabbedAt` among them and those of the day before the window, or
+   * `undefined` with nothing of the window cached.
+   */
   grabbedAt?: Date;
 }
 
 /** What a schedule is asked with. See {@link NextGrab}. */
 export interface GrabScheduleContext {
   /**
-   * The moment to schedule from: when the server started, or when the grab
-   * before it finished.
+   * The moment to schedule from: when the server started, when the last grab
+   * finished or, after the schedule failed, when it is asked again.
    */
   from: Date;
   /**
@@ -84,6 +87,9 @@ export interface GrabScheduleContext {
  * scheduling: nothing further is planned and the server carries on serving. A
  * promise is awaited, so a schedule may ask {@link GrabScheduleContext.cached}
  * what there is to serve before it decides.
+ *
+ * A schedule that throws, or answers with something that is not a time, is
+ * reported as `serve:grabFailed` and asked again a minute later.
  */
 export type NextGrab = (
   context: GrabScheduleContext,
@@ -113,8 +119,8 @@ export interface GrabEveryOptions {
    * idea of "nightly at four". And it cannot duplicate work: the condition for
    * running early is that the cache is empty.
    *
-   * Only at startup. A cache still empty after a grab has *failed*, and how
-   * soon to try again is a retry policy rather than a schedule.
+   * Only before the first grab. A cache still empty after one has *failed*, and
+   * how soon to try again is a retry policy rather than a schedule.
    */
   whenEmpty?: boolean;
   /**
@@ -129,12 +135,17 @@ export interface GrabEveryOptions {
 /** A duration, as digits and an optional unit. */
 const DURATION = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/;
 
+const DAY_MS = 86_400_000;
+
+/** What intervals longer than a day are counted from, so that `7d` is every Monday. */
+const MONDAY = '1970-01-05';
+
 const UNITS: Readonly<Record<string, number>> = {
   ms: 1,
   s: 1000,
   m: 60_000,
   h: 3_600_000,
-  d: 86_400_000,
+  d: DAY_MS,
 };
 
 /**
@@ -194,8 +205,11 @@ export function resolveTimeOfDay(at: string, label: string): number {
  *
  * An interval alone drifts — restart at three in the afternoon and that is when
  * you grab from then on, which is wrong when a source publishes overnight. A
- * time of day alone can only mean once a day. Together the next run is the
- * earliest `anchor + n × interval` still ahead of the moment it is asked about.
+ * time of day alone can only mean once a day. Together they step through the day
+ * from that time and start over at it: `7h` from 04:00 is 04:00, 11:00, 18:00 and
+ * 01:00, then 04:00 again. With a time of day, an interval longer than a day
+ * starts over every so many days instead, counted from Monday 5 January 1970:
+ * `2d` is every other day and `7d` every Monday, whenever the server was started.
  *
  * The anchor is a wall-clock time rather than a fixed instant, so a daily
  * schedule keeps its hour across a daylight-saving change instead of sliding by
@@ -207,6 +221,8 @@ export function grabEvery(interval: number | string, options: GrabEveryOptions =
   const every = resolveInterval(interval, 'grab.every');
   const at = options.at === undefined ? undefined : resolveTimeOfDay(options.at, 'grab.at');
   const whenEmpty = options.whenEmpty ?? true;
+  /** How many days apart its steps start over at `at`. */
+  const days = Math.ceil(every / DAY_MS);
   // Only one given here is checked here: left out, it is the server's, which
   // the server has checked already.
   const zone =
@@ -226,17 +242,31 @@ export function grabEvery(interval: number | string, options: GrabEveryOptions =
       return from;
     }
 
-    // That time of day on the day `from` falls on, in the zone's own calendar,
-    // so the anchor follows the calendar rather than being a fixed instant —
-    // and asked of the zone rather than added to its midnight, since a night
-    // the clocks change is not 24 hours long.
+    // The last day the steps started over on. Each time is asked of the zone
+    // rather than added up, since a night the clocks change is not 24 hours
+    // long, and the days are counted from a fixed one, since a restart or a grab
+    // that ends past midnight would move any other.
     const timeZone = zone ?? serverZone;
-    const anchor = wallTimeIn(dayIn(from, timeZone), timeZone, at);
-    const elapsed = from.getTime() - anchor;
+    const anchorOn = (day: string) => wallTimeIn(day, timeZone, at);
+    const now = from.getTime();
+    let last = dayIn(from, timeZone);
 
-    // Before today's anchor, so that is the next one. After it, the following
-    // multiple — and `+ 1` rather than a ceiling because landing exactly on one
-    // means that one has just been served.
-    return elapsed < 0 ? anchor : anchor + (Math.floor(elapsed / every) + 1) * every;
+    while (anchorOn(last) > now || diffDays(last, MONDAY) % days !== 0) {
+      last = addDays(last, -1);
+    }
+
+    const next = anchorOn(addDays(last, days));
+
+    // Whole days have no step between, and one counted in hours would come an
+    // hour before `next` as the clocks go back.
+    if (every % DAY_MS === 0) {
+      return next;
+    }
+
+    // `+ 1` rather than a ceiling because landing exactly on a step means that
+    // one has just been served.
+    const step = anchorOn(last) + (Math.floor((now - anchorOn(last)) / every) + 1) * every;
+
+    return Math.min(step, next);
   };
 }

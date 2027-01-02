@@ -66,7 +66,18 @@ export async function* parseM3uStream(
     options?.signal?.throwIfAborted();
 
     buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    buf = yield* scanner.consume(buf, false);
+
+    // Stepped through rather than `yield*`, which waits for each event on its
+    // way out of a generator that never has one to wait for.
+    const events = scanner.consume(buf, false);
+    let step = events.next();
+
+    while (!step.done) {
+      yield step.value;
+      step = events.next();
+    }
+
+    buf = step.value; // the unconsumed remainder
   }
 
   yield* scanner.consume(buf + decoder.decode(), true);
