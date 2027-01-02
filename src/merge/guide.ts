@@ -1069,9 +1069,12 @@ export async function prepareGuide(
       read.sources.map((source) => readSource(source, read.xmltvId, day)),
     );
     // What is on as the guide begins as well, of a site on another calendar: the
-    // days read for this one have it, and the day before may go unread.
+    // days read for this one have it, and the day before may go unread. Not what a
+    // channel ahead of its source is done with by then. One behind it opens with
+    // more than these days have, which is the day before's to say.
+    const from = Math.max(windowStart, opens);
     const listed = cached.map(({ own, earlier }) => [
-      ...earlier.filter(({ stop }) => stop !== undefined && stop.getTime() > windowStart),
+      ...earlier.filter(({ stop }) => stop !== undefined && stop.getTime() > from),
       ...own,
     ]);
     const begun = listed.some((list) => list.some(({ start }) => start.getTime() <= opens));

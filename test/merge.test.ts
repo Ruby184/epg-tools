@@ -2837,6 +2837,24 @@ describe.skipIf(!xmltvReady)('generateGuide', () => {
       }
     });
 
+    it('is not what a channel an hour ahead is done with, on another calendar', async () => {
+      const late = on('15 00:40', '15 06:00', 'Night');
+
+      // Film is still on as the guide begins, and an hour ahead is over by then.
+      expect(
+        await guide([news, on('14 23:30', '15 00:40', 'Film'), late], [morning], {
+          sites: [newYork],
+          derived: [{ xmltvId: 'X.minus1', from: 'X', offset: -60 }],
+        }),
+      ).toEqual([
+        '14 23:30 – 15 00:40 Film',
+        '15 00:40 – 15 06:00 Night',
+        '15 06:00 – 15 12:00 Morning',
+        'X.minus1 14 23:40 – 15 05:00 Night',
+        'X.minus1 15 05:00 – 15 11:00 Morning',
+      ]);
+    });
+
     it('is there with nothing in the day itself, and is nothing with nothing left of the one before', async () => {
       expect(await guide([news, film, night], undefined)).toEqual(fromFilmOn.slice(0, 2));
       expect(await guide([news, film, night], [])).toEqual(fromFilmOn.slice(0, 2));
