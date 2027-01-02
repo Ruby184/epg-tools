@@ -4,7 +4,7 @@ import { parseXmltv, writeXmltv } from '@iptv/xmltv';
 import { test } from 'vitest';
 import { writeXmltvStream, XmltvSerializeStream } from '../src/xmltv/main.js';
 import type { XmltvChannel, XmltvParseEvent, XmltvProgramme } from '../src/xmltv/main.js';
-import { speedup, TIMEOUT, tracked } from './harness.js';
+import { speedup, TIMEOUT, tracked, written } from './harness.js';
 import { guideToXml, makeGuide } from './fixture.js';
 
 const guide = makeGuide(20, 3, 24); // 20 channels × 3 days × 24 = 1440 programmes
@@ -73,14 +73,12 @@ test(
   async ({ annotate, bench }) => {
     const results = await bench.compare(
       ...tracked(bench, 'epg-tools writeXmltvStream', async () => {
-        let out = '';
-
-        for await (const chunk of writeXmltvStream({
-          channels: guide.channels,
-          programmes: guide.programmes,
-        })) {
-          out += chunk;
-        }
+        await written(
+          writeXmltvStream({
+            channels: guide.channels,
+            programmes: guide.programmes,
+          }),
+        );
       }),
       ...tracked(bench, 'epg-tools XmltvSerializeStream (Node Transform)', async () => {
         await pipeline(

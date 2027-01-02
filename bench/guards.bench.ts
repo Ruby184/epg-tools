@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { parseXmltvStream, writeXmltvStream } from '../src/xmltv/main.js';
-import { TIMEOUT } from './harness.js';
+import { TIMEOUT, written } from './harness.js';
 import { guideToXml, INSTRUCTIONS, makeGuide } from './fixture.js';
 
 /**
@@ -82,42 +82,36 @@ test(
   async ({ bench }) => {
     const result = await bench.compare(
       bench(WRITE, async () => {
-        let out = '';
-
-        for await (const chunk of writeXmltvStream({
-          channels: guide.channels,
-          programmes: guide.programmes,
-        })) {
-          out += chunk;
-        }
+        await written(
+          writeXmltvStream({
+            channels: guide.channels,
+            programmes: guide.programmes,
+          }),
+        );
       }),
       // The list is read once up front (a prolog one has to be in hand before the
       // header) and a guide with none allocates nothing for them at all, so a gap
       // here means the placing moved into the per-element path.
       bench(WRITE_INSTRUCTIONS, async () => {
-        let out = '';
-
-        for await (const chunk of writeXmltvStream({
-          processingInstructions: INSTRUCTIONS,
-          channels: guide.channels,
-          programmes: guide.programmes,
-        })) {
-          out += chunk;
-        }
+        await written(
+          writeXmltvStream({
+            processingInstructions: INSTRUCTIONS,
+            channels: guide.channels,
+            programmes: guide.programmes,
+          }),
+        );
       }),
       // An output profile is opt-in, and a guide written without one must not pay
       // for the feature existing. An empty profile is the worst case for that —
       // every guard runs and none of them has anything to say. A gap means the
       // per-element path grew work that belongs in `resolveProfile`.
       bench(EMPTY_PROFILE, async () => {
-        let out = '';
-
-        for await (const chunk of writeXmltvStream(
-          { channels: guide.channels, programmes: guide.programmes },
-          { profile: {} },
-        )) {
-          out += chunk;
-        }
+        await written(
+          writeXmltvStream(
+            { channels: guide.channels, programmes: guide.programmes },
+            { profile: {} },
+          ),
+        );
       }),
       // And the real thing: reorders episode-nums, derives a missing one,
       // normalises a dd_progid, rewrites every category through the genre table
@@ -125,14 +119,12 @@ test(
       // is expected — what would not be is *scaling* differently, which is what a
       // per-element resolve would look like.
       bench(TVHEADEND, async () => {
-        let out = '';
-
-        for await (const chunk of writeXmltvStream(
-          { channels: guide.channels, programmes: guide.programmes },
-          { profile: 'tvheadend' },
-        )) {
-          out += chunk;
-        }
+        await written(
+          writeXmltvStream(
+            { channels: guide.channels, programmes: guide.programmes },
+            { profile: 'tvheadend' },
+          ),
+        );
       }),
     );
 

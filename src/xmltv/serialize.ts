@@ -1073,6 +1073,7 @@ export interface XmltvSerializeStream {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class XmltvSerializeStream extends Transform {
   readonly #options: SerializeStreamOptions | undefined;
   /** Base root attributes accumulated from `meta` events (constructor wins). */

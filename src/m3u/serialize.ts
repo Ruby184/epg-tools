@@ -305,6 +305,7 @@ export interface M3uSerializeStream {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class M3uSerializeStream extends Transform {
   readonly #options: M3uSerializeStreamOptions | undefined;
   /** Base attributes accumulated from `header` events (the option wins). */

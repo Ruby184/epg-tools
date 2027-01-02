@@ -60,6 +60,7 @@ export class XmltvDate {
    * would make a plain object of a date without a word: they stop at the
    * symbol, and throw.
    */
+  // oxlint-disable-next-line eslint/no-unused-private-class-members
   private readonly _: object;
 
   private constructor(
