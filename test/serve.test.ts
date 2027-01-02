@@ -15,7 +15,7 @@ import type { EpgConfig } from '../src/config.js';
 import type { EpgEventMap } from '../src/core/events.js';
 import type { SiteConfig } from '../src/grabber/types.js';
 import { outputFingerprint, serveGuide, type GuideServer } from '../src/serve/main.js';
-import type { GuideCached, NextGrab } from '../src/serve/schedule.js';
+import { grabEvery, type GuideCached, type NextGrab } from '../src/serve/schedule.js';
 import { parseXmltvString } from '../src/xmltv/main.js';
 import type { XmltvProgramme } from '../src/xmltv/types.js';
 import { toDayString } from '../src/core/days.js';
@@ -52,6 +52,7 @@ let servers: GuideServer[] = [];
 let dirs: string[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(servers.map((server) => server.close()));
   await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
   servers = [];
@@ -1618,6 +1619,10 @@ describe('serveGuide grabbing on a schedule', () => {
     return serve(config, cache, { ...options, now: new Date() });
   }
 
+  /** A clock the test moves. */
+  const byHand = () =>
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: NOW });
+
   it('grabs at startup when the schedule asks for now, into the served cache', async () => {
     const cache = cacheWith({});
     const log = collect();
@@ -1673,6 +1678,24 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(seen[1]!.grabbedAt).toBeInstanceOf(Date);
   });
 
+  it('serves the date of the last grab though a schedule counted on from it', async () => {
+    const cache = cacheWith({ one: [programme('one', 6)] });
+    await cache.seed('2026-09-03T04:00:00.000Z');
+
+    const grab = vi.fn<NextGrab>(async ({ cached }) => {
+      const { grabbedAt } = await cached();
+
+      return grabbedAt!.setHours(28);
+    });
+    const server = await serve(configFor(['one']), cache, { grab });
+
+    await grab.mock.results[0]!.value;
+
+    const { headers } = await fetch(server.url);
+
+    expect(headers.get('last-modified')).toBe('Thu, 03 Sep 2026 04:00:00 GMT');
+  });
+
   it('asks again after each run, with the count of those already finished', async () => {
     const cache = cacheWith({});
     const log = collect();
@@ -1692,15 +1715,30 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(seen).toEqual([0, 1, 2, 3]);
   });
 
-  it('stops scheduling when the schedule answers with nothing', async () => {
-    const cache = cacheWith({});
+  // `null` is what croner's `nextRun` says when there is no next time. Types
+  // would refuse it.
+  it.each([undefined, null])('stops scheduling when the schedule answers %s', async (nothing) => {
+    byHand();
+
     const log = collect();
+    const grab = (() => nothing) as NextGrab;
 
-    await serveNow(grabbable(), cache, { grab: () => undefined, reporter: log.reporter });
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
+  });
 
-    expect(log.of('grab:done')).toHaveLength(0);
+  it.each([false, null])('has no schedule in a config that says %s', async (off) => {
+    byHand();
+
+    const log = collect();
+    const config = { ...grabbable(), serve: { grab: off as unknown as NextGrab } };
+
+    await serveNow(config, cacheWith({}), { reporter: log.reporter });
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
   });
 
   it('keeps serving when a grab throws, and reports it', async () => {
@@ -1727,24 +1765,66 @@ describe('serveGuide grabbing on a schedule', () => {
     expect(await response.text()).toContain('<channel id="one">');
   });
 
-  it('does not grab again after it has been closed', async () => {
-    const cache = cacheWith({});
+  it.each<[string, NextGrab]>([
+    ['whose next is tomorrow', ({ from }) => from.getTime() + 86_400_000],
+    ['whose next is far away', ({ from }) => from.getTime() + 60 * 86_400_000],
+    [
+      'that failed',
+      () => {
+        throw new Error('no answer');
+      },
+    ],
+  ])('leaves no timer once closed, after a schedule %s', async (_what, grab) => {
+    byHand();
+
+    const server = await serveNow(grabbable(), cacheWith({}), { grab });
+
+    expect(vi.getTimerCount()).toBe(1);
+    await server.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['answers', 'fails'])('plans nothing once closed, when its schedule %s', async (then) => {
+    byHand();
+
     const log = collect();
-    const server = await serveNow(grabbable(), cache, {
-      grab: ({ from }) => from.getTime() + 5,
+    const { promise, resolve, reject } = Promise.withResolvers<Date>();
+    const server = await serveNow(grabbable(), cacheWith({}), {
+      grab: () => promise,
       reporter: log.reporter,
     });
 
-    await vi.waitFor(() => expect(log.of('grab:done').length).toBeGreaterThan(0));
     await server.close();
 
-    const after = log.of('grab:done').length;
+    if (then === 'answers') {
+      resolve(new Date(NOW.getTime() + 60_000));
+    } else {
+      reject(new Error('the cache is closed'));
+    }
 
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(0);
 
-    // A timer left running is exactly what this catches: the schedule above
-    // would have fired several more times in that window.
-    expect(log.of('grab:done')).toHaveLength(after);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(log.of('serve:grabFailed')).toHaveLength(0);
+  });
+
+  it('plans nothing when it is closed by whoever is told that its schedule failed', async () => {
+    byHand();
+
+    const { promise, reject } = Promise.withResolvers<Date>();
+    const server = await serveNow(grabbable(), cacheWith({}), {
+      grab: () => promise,
+      reporter: ({ type }) => {
+        if (type === 'serve:grabFailed') {
+          void server.close();
+        }
+      },
+    });
+
+    reject(new Error('no answer'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('stops a grab in flight rather than waiting it out', async () => {
@@ -1816,5 +1896,76 @@ describe('serveGuide grabbing on a schedule', () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     expect(log.of('grab:done')).toHaveLength(1);
+  });
+
+  it.each<[string, () => unknown, string]>([
+    [
+      'throws',
+      () => {
+        throw new Error('no answer');
+      },
+      'no answer',
+    ],
+    ['answers with an invalid date', () => new Date('soon'), 'Invalid grab answer: Invalid Date'],
+    ['answers with Infinity', () => Infinity, 'Invalid grab answer: Infinity'],
+    ['answers with false', () => false, 'Invalid grab answer: false'],
+  ])('asks again, a minute later, a schedule that %s', async (_what, fails, said) => {
+    byHand();
+
+    const log = collect();
+    const grab = vi.fn<NextGrab>().mockImplementationOnce(fails as NextGrab);
+
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
+    expect(log.messages.join('\n')).toContain(`asked again in a minute: ${said}`);
+
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(grab).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    // From the moment it is asked again, and with no grab counted.
+    expect(grab).toHaveBeenCalledTimes(2);
+    expect(grab.mock.lastCall![0]).toMatchObject({ from: new Date(), runs: 0 });
+  });
+
+  it('fills an empty cache though it could not be read as the server started', async () => {
+    byHand();
+
+    const cache = cacheWith({});
+    const log = collect();
+
+    vi.spyOn(cache, 'getMetas').mockRejectedValueOnce(new Error('database is locked'));
+    await serveNow(grabbable(), cache, {
+      grab: grabEvery('1d', { at: '04:00', timeZone: 'UTC' }),
+      reporter: log.reporter,
+    });
+    expect(log.of('serve:grabFailed')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(log.of('grab:done')).toHaveLength(1));
+  });
+
+  it.each<[string, number, (from: Date, wait: number) => number]>([
+    ['further off than one timer can', 60 * 86_400_000, (from, wait) => from.getTime() + wait],
+    // Which moves the date it was given as well.
+    [
+      'set on the date it was given',
+      3_600_000,
+      (from, wait) => from.setTime(from.getTime() + wait),
+    ],
+  ])('waits for a time %s', async (_what, wait, next) => {
+    byHand();
+
+    const log = collect();
+    const grab = vi.fn<NextGrab>(({ from, runs }) => (runs === 0 ? next(from, wait) : undefined));
+
+    await serveNow(grabbable(), cacheWith({}), { grab, reporter: log.reporter });
+    await vi.advanceTimersByTimeAsync(wait - 1);
+    expect(log.of('grab:done')).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(grab).toHaveBeenCalledTimes(2));
+    expect(log.of('grab:done')).toHaveLength(1);
+    // And the one after is asked for from there.
+    expect(grab.mock.lastCall![0].from.getTime()).toBeGreaterThanOrEqual(NOW.getTime() + wait);
   });
 });

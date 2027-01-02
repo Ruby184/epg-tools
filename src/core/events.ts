@@ -571,7 +571,9 @@ export type EpgEventInput =
   /** A request that could not be answered — the merge threw, or worse. */
   | { type: 'serve:failed'; path: string; error: unknown }
   /**
-   * A scheduled grab that threw.
+   * A scheduled grab that threw, or a schedule that failed to say when the next
+   * is. That one is asked again in a minute, and why it failed is the error's
+   * `cause`.
    *
    * Distinct from `site:failed`, which is one site of a run that otherwise
    * finished. This is the run never happening at all — a config factory that

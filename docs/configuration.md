@@ -1077,7 +1077,9 @@ Called once at startup and again after each grab **finishes** — after, so a gr
 that overruns its own interval can never stack another behind itself. Return a
 `Date` or an epoch millisecond count; return something at or before `from` to
 run as soon as possible, and `undefined` to stop scheduling and carry on
-serving. `runs` is how many have already finished, `0` at startup.
+serving. `runs` is how many have already finished, `0` at startup. A schedule
+that throws, or answers with something that is not a time, is reported as
+`serve:grabFailed` and asked again a minute later.
 
 `cached()` is the one thing a schedule cannot find out for itself: the cache
 *file* exists from the moment the server opens it, so whether there is anything

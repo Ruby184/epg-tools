@@ -46,8 +46,8 @@ export interface GuideCached {
 /** What a schedule is asked with. See {@link NextGrab}. */
 export interface GrabScheduleContext {
   /**
-   * The moment to schedule from: when the server started, or when the grab
-   * before it finished.
+   * The moment to schedule from: when the server started, when the last grab
+   * finished or, after the schedule failed, when it is asked again.
    */
   from: Date;
   /**
@@ -87,6 +87,9 @@ export interface GrabScheduleContext {
  * scheduling: nothing further is planned and the server carries on serving. A
  * promise is awaited, so a schedule may ask {@link GrabScheduleContext.cached}
  * what there is to serve before it decides.
+ *
+ * A schedule that throws, or answers with something that is not a time, is
+ * reported as `serve:grabFailed` and asked again a minute later.
  */
 export type NextGrab = (
   context: GrabScheduleContext,
@@ -116,8 +119,8 @@ export interface GrabEveryOptions {
    * idea of "nightly at four". And it cannot duplicate work: the condition for
    * running early is that the cache is empty.
    *
-   * Only at startup. A cache still empty after a grab has *failed*, and how
-   * soon to try again is a retry policy rather than a schedule.
+   * Only before the first grab. A cache still empty after one has *failed*, and
+   * how soon to try again is a retry policy rather than a schedule.
    */
   whenEmpty?: boolean;
   /**

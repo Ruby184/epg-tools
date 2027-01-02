@@ -87,17 +87,28 @@ const DEFAULT_CONCURRENCY = 2;
 /**
  * The shortest gap allowed *between* two scheduled grabs.
  *
- * A schedule is asked again only once a grab has finished, so a working one
- * paces itself and never reaches this. It is here for the one that does not — a
- * function that always answers with a time already past — which without a floor
- * would grab back to back for as long as the server ran.
+ * A grab is planned only once the one before it has finished, so a working
+ * schedule paces itself and never reaches this. It is here for the one that
+ * does not — a function that always answers with a time already past — which
+ * without a floor would grab back to back for as long as the server ran.
  *
  * A second rather than a few milliseconds because a grab already costs tens of
  * them, and a floor under that throttles nothing. It is not charged to the
- * first call: a schedule asking to run at startup is asking for something it
+ * first grab: a schedule asking to run at startup is asking for something it
  * cannot repeat, since there is no run behind it to loop with.
  */
 const MIN_GRAB_GAP_MS = 1000;
+
+/**
+ * How long after a schedule failed it is asked again.
+ *
+ * Soon enough for a server that started before its cache was up, and seldom
+ * enough not to fill the log over a schedule that never works.
+ */
+const ASK_AGAIN_MS = 60_000;
+
+/** The longest a timer waits: set for longer, it fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * What answering a request for the guide takes, wherever the request came from.
@@ -1827,15 +1838,39 @@ export async function createGuideHandler(
   };
 
   /**
+   * Grab once `delay` is over, and plan the one after.
+   *
+   * Not `unref`'d: a server whose only remaining work is the next grab is
+   * still a server that should be running.
+   */
+  const grabIn = (delay: number): void => {
+    if (delay > MAX_TIMEOUT_MS) {
+      timer = setTimeout(() => grabIn(delay - MAX_TIMEOUT_MS), MAX_TIMEOUT_MS);
+
+      return;
+    }
+
+    timer = setTimeout(() => {
+      running = grabNow().finally(() => {
+        running = undefined;
+        planNext();
+      });
+    }, delay);
+  };
+
+  /**
    * Ask the schedule when to run, and set the timer it asks for.
    *
-   * Only ever called once nothing is running — at startup, and from the
-   * `finally` of the grab before — so two can never overlap and there is no
-   * overlap to detect. A grab that overruns its own interval simply pushes the
-   * next question later, and the schedule answers from the finish time.
+   * Only ever called once nothing is running — at startup, from the `finally`
+   * of the grab before, and a minute after a schedule failed — so two can never
+   * overlap and there is no overlap to detect. A grab that overruns its own
+   * interval simply pushes the next question later, and the schedule answers
+   * from the finish time.
    */
-  const planNext = (from: Date): void => {
-    if (schedule === undefined || stopped) {
+  const planNext = (from = Date.now()): void => {
+    // No schedule, which a config in plain JavaScript may say with `false` or
+    // `null`.
+    if (!schedule || stopped) {
       return;
     }
 
@@ -1843,44 +1878,49 @@ export async function createGuideHandler(
     // before deciding, and that is a sweep. Nothing waits on this: the server
     // is already answering requests, and all that is pending is a timer.
     void (async () => {
-      let next: Date | number | undefined;
-
       try {
-        next = await schedule({
-          from,
+        const next = await schedule({
+          from: new Date(from),
           runs,
-          cached: () => cachedFor(from),
+          cached: () => cachedFor(new Date(from)),
           timeZone,
         });
-      } catch (error) {
-        // A schedule that threw has said nothing about when to run again, and
-        // guessing on its behalf would be the wrong hour forever. Reported
-        // rather than thrown: the process must not end over it, and a server
-        // that cannot plan is still a server that can serve.
-        if (!stopped) {
-          emit({ type: 'serve:grabFailed', error });
+
+        // `close` may have happened while it was deciding, and a timer set
+        // after that is one nobody will clear. And `null` is how some cron
+        // libraries say there is no next time.
+        if (next == null || stopped) {
+          return;
         }
 
-        return;
+        // `?.`, because a schedule in plain JavaScript can answer with anything.
+        const at = typeof next === 'number' ? next : next.getTime?.();
+
+        if (!Number.isFinite(at)) {
+          throw new TypeError(
+            `Invalid grab answer: ${String(next)} (expected a Date, a number of epoch milliseconds, or undefined to stop)`,
+          );
+        }
+
+        grabIn(Math.max(runs === 0 ? 0 : MIN_GRAB_GAP_MS, at - from));
+      } catch (error) {
+        // A schedule that failed has said nothing about when to run, and
+        // guessing on its behalf would be the wrong hour forever, so it is
+        // asked again. Reported rather than thrown: the process must not end
+        // over it, and a server that cannot plan is still a server that can
+        // serve.
+        if (!stopped) {
+          // Before the report, as whoever is told may close the server.
+          timer = setTimeout(planNext, ASK_AGAIN_MS);
+          emit({
+            type: 'serve:grabFailed',
+            error: new Error(
+              'the schedule did not say when the next grab is, and is asked again in a minute',
+              { cause: error },
+            ),
+          });
+        }
       }
-
-      // `close` may have happened while it was deciding, and a timer set after
-      // that is one nobody will clear.
-      if (next === undefined || stopped) {
-        return;
-      }
-
-      const at = typeof next === 'number' ? next : next.getTime();
-      const delay = Math.max(runs === 0 ? 0 : MIN_GRAB_GAP_MS, at - from.getTime());
-
-      // Not `unref`'d: a server whose only remaining work is the next grab is
-      // still a server that should be running.
-      timer = setTimeout(() => {
-        running = grabNow().finally(() => {
-          running = undefined;
-          planNext(new Date());
-        });
-      }, delay);
     })();
   };
 
@@ -1898,12 +1938,13 @@ export async function createGuideHandler(
       present: print.present,
       expected: print.expected,
       // Not the epoch: with nothing cached the newest `grabbedAt` is zero, and
-      // a date from 1970 reads like a fact rather than like an absence.
-      ...(print.present > 0 ? { grabbedAt: print.lastModified } : {}),
+      // a date from 1970 reads like a fact rather than like an absence. And a
+      // copy, as a schedule may set it to count on from there.
+      ...(print.present > 0 ? { grabbedAt: new Date(print.lastModified) } : {}),
     };
   };
 
-  planNext(options.now ?? new Date());
+  planNext(options.now?.getTime());
 
   let closing: Promise<void> | undefined;
 
