@@ -323,7 +323,12 @@ function guarded(
         try {
           reader ??= source.getReader();
 
-          const read = await reader.read();
+          let read = await reader.read();
+
+          // A part of no bytes, which a byte stream refuses: read on past it.
+          while (!read.done && read.value.byteLength === 0) {
+            read = await reader.read();
+          }
 
           waiting = undefined;
 
@@ -336,15 +341,9 @@ function guarded(
             // never answered at all.
             controller.byobRequest?.respond(0);
           } else {
-            // Handed on as its own: a byte stream takes its buffer over, and
-            // one a view shares with others is copied rather than taken.
-            const chunk = read.value as Uint8Array<ArrayBuffer>;
-
-            controller.enqueue(
-              chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
-                ? chunk
-                : chunk.slice(),
-            );
+            // A copy: a byte stream takes the buffer over, which may be a pool's,
+            // or one the source goes on using.
+            controller.enqueue(new Uint8Array(read.value));
           }
         } catch (error) {
           fail(error);

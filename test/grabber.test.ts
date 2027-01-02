@@ -6469,6 +6469,43 @@ describe('every call through a site’s client', () => {
     expect(sent['/after']! - sent['/first']!).toBeLessThan(350);
   });
 
+  it('reads a body whose source keeps its parts, and one with a part of no bytes', async () => {
+    const kept = new TextEncoder().encode('{"kept":true}');
+    const caught: unknown[] = [];
+    const read: unknown[] = [];
+
+    await grab(
+      [
+        makeConfig({
+          ky: {
+            retry: 0,
+            fetch: async () =>
+              new Response(ReadableStream.from([kept.subarray(0, 0), kept, kept.subarray(0, 0)]), {
+                headers: json,
+              }),
+          },
+          async request({ http }) {
+            for (let time = 0; time < 2; time++) {
+              await http
+                .get(`${ANSWERING}epg`)
+                .json()
+                .then(
+                  (body) => read.push(body),
+                  (error: unknown) => caught.push(error),
+                );
+            }
+          },
+        }),
+      ],
+      { cache: new MemoryCache(), now: NOW },
+    );
+
+    expect(caught).toEqual([]);
+    expect(read).toEqual([{ kept: true }, { kept: true }]);
+    // Not taken over by the stream it was read through.
+    expect(kept.byteLength).toBe(13);
+  });
+
   it('lets a site read a body with a BYOB reader of its own, to the end', async () => {
     let read = 0;
 
