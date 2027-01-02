@@ -22,7 +22,7 @@ import { Readable, pipeline as pipe } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import PQueue from 'p-queue';
 import { resolveConfigSource, type ConfigSource, type EpgConfig } from '../config.js';
-import { createCacheStore } from '../build.js';
+import { createCacheStore, runGrab } from '../build.js';
 import type { CacheEntryMeta, CacheStore, ChannelDayKey } from '../cache/types.js';
 import { dayRange, dayIn, addDays, resolveTimeZone } from '../core/days.js';
 import { errorMessage } from '../core/error.js';
@@ -1797,24 +1797,11 @@ export async function createGuideHandler(
    * serving what it already has.
    */
   const grabNow = async (): Promise<void> => {
-    // Before the import, not after it: `close` aborts whatever `grabbing`
-    // holds, and on the first run that import is a real module load. A
-    // controller published only afterwards leaves a window in which stopping
-    // the server aborts nothing and then waits out the whole grab.
     const stops = new AbortController();
 
     grabbing = stops;
 
-    const { runGrab } = await import('../build.js');
-
     try {
-      // `close` may have happened while that import was resolving, and an
-      // aborted signal is not enough on its own: `runGrab` opens the cache and
-      // resolves the config before it looks at one.
-      if (stopped) {
-        return;
-      }
-
       await runGrab(config, {
         // This server's own store rather than one of its own: `RunOptions.cache`
         // is the caller's and is left open. A second store would be wasteful for
