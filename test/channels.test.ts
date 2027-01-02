@@ -255,6 +255,12 @@ describe('matchChannels', () => {
     },
   );
 
+  it.each(['La 1ª', 'La 1º'])('reads the letter raised in %s as beside the name', (name) => {
+    const [match] = matchChannels([{ name, value: 'want' }], [of('la1.es', 'La 1')]);
+
+    expect(match?.kind).toBe('name');
+  });
+
   it('keeps a plus, which `Canal+` is not `Canal` without', () => {
     const [match] = matchChannels([{ name: 'Canal+', value: 'want' }], [of('canal', 'Canal')]);
 

@@ -73,7 +73,8 @@ function normalize(name: string): string {
       // Letters of any script stay: without them `Россия 24` and `Мир 24` are
       // both `24`. So do marks, which are the vowels of a Hindi or a Thai name.
       // What is raised is beside the name, and goes: `BBC One ᴴᴰ`, `HBO HD ³`.
-      .replace(/[^\p{Ll}\p{Lo}\p{Mn}\p{Mc}\p{Nd}+]+/gu, ' ')
+      // `ª` and `º` are raised too, though Unicode has them as letters: `La 1ª`.
+      .replace(/(?:[^\p{Ll}\p{Lo}\p{Mn}\p{Mc}\p{Nd}+]|[ªº])+/gu, ' ')
       .trim()
       .replace(/\s+/g, ' ')
   );
