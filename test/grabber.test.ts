@@ -3816,6 +3816,7 @@ describe('asking whether anything has changed', () => {
 
   it('forgets a validator whose download did not finish', async () => {
     let version = 'W/"v1"';
+    const heard = Promise.withResolvers<void>();
     const source = await server((request, response) => {
       response.writeHead(200, { etag: version, 'content-type': 'application/json' });
 
@@ -3827,12 +3828,22 @@ describe('asking whether anything has changed', () => {
       // Headers and an ETag arrive — so the hook remembers v2 — and then the
       // body stops half way.
       response.write('{"ok":');
-      response.destroy();
+      void heard.promise.then(() => response.destroy());
     });
 
     try {
       const cache = new MemoryCache();
-      const config = conditional(source.url);
+      const config = conditional(source.url, {
+        async request({ http }) {
+          const response = await http.get('guide');
+
+          if (response.headers.get('etag') === 'W/"v2"') {
+            heard.resolve();
+          }
+
+          return response.json();
+        },
+      });
 
       await grab([config], { cache, now: NOW });
       expect(cache.state.get('example.com|validators')?.data).toMatchObject([
@@ -3846,12 +3857,110 @@ describe('asking whether anything has changed', () => {
       const summary = await grab([config], { cache, now: NOW });
 
       expect(summary.failed).toBe(1);
-      expect(cache.state.get('example.com|validators')?.data).toMatchObject([
-        [expect.any(String), { etag: 'W/"v1"' }],
-      ]);
+      expect(cache.state.get('example.com|validators')?.data).toEqual([]);
     } finally {
       await source.close();
     }
+  });
+
+  describe('after one channel-day of an answer failed by itself', () => {
+    /** Whether the run is the one it fails in. */
+    let broken = false;
+
+    /** A site whose one document covers its window, read by a stream. */
+    function streaming(url: string): StreamSiteConfig {
+      return {
+        site: 'example.com',
+        channels: [channel('one.example')],
+        days: 1,
+        conditionalGet: true,
+        ky: { prefix: url, retry: 0 },
+        async *stream({ channelDays, http }) {
+          await http.get('guide').json();
+
+          for (const { channel: ch, day } of channelDays) {
+            yield { channel: ch, day, programmes: [programme(`${day}T06:00:00.000Z`)] };
+          }
+        },
+      };
+    }
+
+    it.each<[string, (url: string, cache: MemoryCache) => SiteConfig<unknown> | StreamSiteConfig]>([
+      [
+        'its parse threw',
+        (url) =>
+          conditional(url, {
+            parseDay({ day }) {
+              if (broken) {
+                throw new Error('cannot be read');
+              }
+
+              return [programme(`${day}T06:00:00.000Z`)];
+            },
+          }),
+      ],
+      [
+        'the stream yielded an error for it',
+        (url) => ({
+          ...streaming(url),
+          async *stream(ctx) {
+            for await (const emission of streaming(url).stream(ctx)) {
+              const { channel: ch, day } = emission;
+
+              yield broken ? { channel: ch, day, error: new Error('cannot be read') } : emission;
+            }
+          },
+        }),
+      ],
+      [
+        'what the stream yielded for it could not be written',
+        (url, cache) => {
+          const write = cache.write.bind(cache);
+
+          vi.spyOn(cache, 'write').mockImplementation(async (...entry) => {
+            if (broken) {
+              throw new Error('disk full');
+            }
+
+            return write(...entry);
+          });
+
+          return streaming(url);
+        },
+      ],
+    ])('asks for it outright, not whether it has changed: %s', async (_how, siteOf) => {
+      let etag = 'W/"v1"';
+      const source = await server((request, response) => {
+        const held = request.headers['if-none-match'] === etag;
+
+        response.writeHead(held ? 304 : 200, { etag, 'content-type': 'application/json' });
+        response.end(held ? undefined : '{}');
+      });
+
+      try {
+        const cache = new MemoryCache();
+        const config = siteOf(source.url, cache);
+
+        broken = false;
+        await grab([config], { cache, now: NOW });
+
+        etag = 'W/"v2"';
+        broken = true;
+        expect(await grab([config], { cache, now: NOW })).toMatchObject({ failed: 1 });
+
+        // What is cached is v1's still. Told that v2 has not changed since, it
+        // would be kept until the source had a v3.
+        broken = false;
+        expect(await grab([config], { cache, now: NOW })).toMatchObject({
+          fetched: 1,
+          unchanged: 0,
+        });
+        // And v2, once it is cached, is asked about as any other.
+        expect(await grab([config], { cache, now: NOW })).toMatchObject({ unchanged: 1 });
+      } finally {
+        await source.close();
+      }
+    });
   });
 
   it('is off unless the site asks, and adds no headers when it has not', async () => {

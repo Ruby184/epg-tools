@@ -1202,6 +1202,8 @@ export class SiteRun {
         try {
           await this.#store(config, channel, day, payload);
         } catch (error) {
+          // What is cached for it is an earlier answer's still — see `forget`.
+          forget(asking);
           this.#fail(channel, day, error);
         }
       }),
@@ -1248,11 +1250,20 @@ export class SiteRun {
     /** Its channels and days, as its events say them: made once, where one is wanted. */
     let span: { channels: string[]; days: string[] } | undefined;
 
+    /**
+     * One channel-day failed by itself: what is cached for it is an earlier
+     * answer's still — see `forget`.
+     */
+    const fail = (channel: GrabberChannel, day: string, error: unknown): void => {
+      forget(asking);
+      this.#fail(channel, day, error);
+    };
+
     const write = (pair: Pair, programmes: ParsedProgramme[]): void => {
       wrote.add(`${pair.channel.xmltvId}|${pair.day}`);
       writes.push(
         this.#storeStreamed(pair.channel, pair.day, programmes).catch((error: unknown) => {
-          this.#fail(pair.channel, pair.day, error);
+          fail(pair.channel, pair.day, error);
         }),
       );
     };
@@ -1305,7 +1316,7 @@ export class SiteRun {
                     // Failed alone, as a parse that throws fails its channel-day:
                     // what is cached for it stays, and the pass goes on.
                     failed.add(id);
-                    this.#fail(pair.channel, pair.day, emission.error);
+                    fail(pair.channel, pair.day, emission.error);
                   } else if (emission.unchanged === true) {
                     // Nothing to write: the pass says what is cached still
                     // stands. Held until the stream ends, since a pass that then
@@ -1330,7 +1341,7 @@ export class SiteRun {
                     if (kept !== -1) keeping.splice(kept, 1);
 
                     failed.add(id);
-                    this.#fail(channel, day, emission.error);
+                    fail(channel, day, emission.error);
                   } else {
                     ignored++;
                   }

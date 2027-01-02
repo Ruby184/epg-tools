@@ -183,13 +183,13 @@ export function remember(url: string, response: Response): void {
 }
 
 /**
- * Take back what a request remembered, because it did not finish.
+ * Take back what a request remembered, because it did not finish, or one of its
+ * channel-days failed by itself.
  *
- * A validator stored for a download that was interrupted before its
- * channel-days were written would, on a later run where those days happen to be
- * cached from earlier, earn a 304 that keeps the *old* entries — for up to
- * `maxAgeDays`, which is the freeze `mayKeep` exists to prevent and cannot catch,
- * since those entries really are there.
+ * A validator stored for a download some channel-day of which was never written
+ * would, on a later run where that day happens to be cached from earlier, earn a
+ * 304 that keeps the *old* entry — for up to `maxAgeDays`, which is the freeze
+ * `mayKeep` exists to prevent and cannot catch, since that entry really is there.
  */
 export function forget(store: Revalidation): void {
   for (const url of store.touched) {

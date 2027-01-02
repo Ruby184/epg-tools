@@ -1086,7 +1086,9 @@ What it asks with, in order: an `ETag` the source gave last time, then a
 themselves**, which is a fair thing to ask "has it changed since?" with and needs
 nothing remembered at all. Whatever a source answers with is kept in the cache
 [beside the listings](./api.md#what-a-site-remembers-between-runs) and is dropped
-when the channel-days it covered leave the window.
+when the channel-days it covered leave the window — or at once, where one of them
+failed: what is cached for that one is an earlier answer's, which a `304` would
+keep.
 
 **A validator is never sent where a 304 could not be honoured**, and each of
 those is a way one could do damage:
