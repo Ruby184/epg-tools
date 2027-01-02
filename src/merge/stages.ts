@@ -142,7 +142,10 @@ export function byChannel(): Stage<GuideBatch, ChannelProgrammes> {
     let programmes: XmltvProgramme[] = [];
 
     for await (const batch of batches) {
-      programmes.push(...batch.programmes);
+      // One at a time: a call takes only so many arguments.
+      for (const programme of batch.programmes) {
+        programmes.push(programme);
+      }
 
       if (batch.last) {
         yield { channel: batch.channel, programmes };

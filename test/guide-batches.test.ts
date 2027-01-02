@@ -524,6 +524,21 @@ describe('the stages', () => {
     expect(found).toEqual([{ channel: 'one', titles: ['late'] }]);
   });
 
+  it('gather a channel of more programmes than a call takes arguments', async () => {
+    const many = Array.from({ length: 200_000 }, () => batches[0]!.programmes[0]!);
+    const found: number[] = [];
+
+    async function* large(): AsyncGenerator<GuideBatch> {
+      yield { channel: one, programmes: many, last: true };
+    }
+
+    for await (const { programmes } of byChannel()(large())) {
+      found.push(programmes.length);
+    }
+
+    expect(found).toEqual([200_000]);
+  });
+
   it('hand a source back untouched when there is nothing to do', () => {
     const given = source();
 

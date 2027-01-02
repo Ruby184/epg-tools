@@ -454,7 +454,9 @@ export async function tryChannelDay(
         continue;
       }
 
-      wanted.push(...emission.programmes);
+      for (const programme of emission.programmes) {
+        wanted.push(programme);
+      }
     }
 
     parsed = wanted;
