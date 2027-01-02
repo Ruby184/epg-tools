@@ -163,7 +163,7 @@ const ANSWERS = new Map<string, string | undefined>();
  */
 export function countryCode(name: string, options: CountryOptions = {}): string | undefined {
   const languages = options.languages ?? [ENGLISH];
-  const asked = `${languages.join(',')}\0${name}`;
+  const asked = [...languages, name].join('\0');
 
   if (ANSWERS.has(asked)) {
     return ANSWERS.get(asked);
@@ -210,18 +210,17 @@ export function hasCountryNames(language: string): boolean {
   return languageOf(language) !== undefined;
 }
 
-/** `name` read as a code, two letters or three, or in each of `languages`. */
-function read(name: string, languages: readonly string[]): string | undefined {
-  if (/^[a-z]{2,3}$/iu.test(name)) {
-    const upper = name.toUpperCase();
-    const code = upper.length === 3 ? ALPHA_3.get(upper) : (ALIASES.get(upper) ?? upper);
+/** `text` read as a code, or as a name in each of `languages`. */
+function read(text: string, languages: readonly string[]): string | undefined {
+  const coded = codeOf(text);
 
-    if (code !== undefined && isCurrent(code)) {
-      return code;
-    }
+  // Three letters that are not all capitals may be a name as well, which goes
+  // before the code: "Nga" is Russia in Vietnamese, and NGA is Nigeria.
+  if (coded !== undefined && (text.length === 2 || text === text.toUpperCase())) {
+    return coded;
   }
 
-  const key = nameKey(name);
+  const key = nameKey(text);
 
   for (const language of languages) {
     const code =
@@ -233,7 +232,19 @@ function read(name: string, languages: readonly string[]): string | undefined {
     }
   }
 
-  return undefined;
+  return coded;
+}
+
+/** The country of today `text` is the code of, two letters or three, in any case. */
+function codeOf(text: string): string | undefined {
+  if (!/^[a-z]{2,3}$/iu.test(text)) {
+    return undefined;
+  }
+
+  const upper = text.toUpperCase();
+  const code = upper.length === 3 ? ALPHA_3.get(upper) : (ALIASES.get(upper) ?? upper);
+
+  return code !== undefined && isCurrent(code) ? code : undefined;
 }
 
 /**
@@ -262,19 +273,17 @@ function isCurrent(code: string): boolean {
 
 /**
  * What two names are compared by: case, spacing, accents, `&`, apostrophes
- * and full stops aside. Accents on Latin letters only — a vowel sign in
- * Devanagari or Khmer is a combining mark too, and the difference between
+ * and full stops aside. Accents on Latin and Greek letters only — a vowel sign
+ * in Devanagari or Khmer is a combining mark too, and the difference between
  * Togo and Tonga in Hindi.
  */
 function nameKey(name: string): string {
   return name
     .normalize('NFD')
-    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
+    .replace(/([\p{Script=Latin}\p{Script=Greek}])\p{M}+/gu, '$1')
     .toLowerCase()
-    .replace(/&/gu, ' and ')
-    .replace(/['’.]/gu, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
+    .replace(/&/gu, 'and')
+    .replace(/[\s'’.]+/gu, '');
 }
 
 /** A tag's language subtag — `sk` for `SK`, `sk-SK` and `slk` alike — or nothing for no tag. */

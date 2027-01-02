@@ -408,8 +408,9 @@ function single(
 
 /**
  * `<category>` and `<country>`, which a profile rewrites rather than only
- * choosing from: the rewrite first, then the count, so `keep` counts distinct
- * genres and countries rather than a source's spellings of them.
+ * choosing from: the rewrite first, then the count, so `keep` counts what is
+ * written — each form of a genre or a country that is asked for — rather than
+ * a source's spellings of it.
  */
 function rewritten(
   s: Shaping,

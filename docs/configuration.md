@@ -571,9 +571,10 @@ came, and so does a code `Intl` has no name for in a language asked, with no
 in.
 
 Like `categories`, it runs before `keep`, which is handed what it wrote: so
-`keep: { 'programme/country': 2 }` counts countries rather than spellings of
-them, and not at all where `drop` leaves countries out. Another order, or
-fewer of the forms, is a picker's — the code last rather than first:
+`keep: { 'programme/country': 2 }` counts the elements written rather than a
+source's spellings — two countries in one form, or one in two — and not at all
+where `drop` leaves countries out. Another order, or fewer of the forms, is a
+picker's — the code last rather than first:
 
 ```ts
 keep: {
